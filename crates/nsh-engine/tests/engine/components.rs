@@ -1669,16 +1669,13 @@ setTimeout(async () => {
 mount(() => <Text>{shown()}</Text>);
 "#;
 
-/// Android's backend, and a platform built outside NSH that says so
-/// (`Environment::clipboard_images`), hold text only on the clipboard.
+/// A platform built outside NSH that says so
+/// (`Environment::clipboard_images`) holds text only on the clipboard.
 #[test]
 fn clipboard_images_are_unavailable_where_the_clipboard_holds_text_only() {
-    // Android by its OS alone, as an environment that names only the OS
-    // has it; a platform built outside NSH by what it says.
-    for (os, platform, clipboard_images) in [
-        (nsh_engine::Os::Android, None, None),
-        (nsh_engine::Os::Ios, Some("miniprogram"), Some(false)),
-    ] {
+    {
+        let (os, platform, clipboard_images) =
+            (nsh_engine::Os::Ios, Some("miniprogram"), Some(false));
         let (_engine, rx) = start_in(
             CLIPBOARD_IMAGE_TEXT_ONLY,
             Environment {
@@ -1712,6 +1709,37 @@ fn clipboard_images_are_unavailable_where_the_clipboard_holds_text_only() {
         assert!(batches.iter().any(|b| shows(b, wanted)), "{os:?} {wanted}");
         assert_eq!(commands, 0, "an image call reached the platform on {os:?}");
     }
+}
+
+/// Android's backend reads and writes clipboard images (`ClipboardReads.java`):
+/// its image calls reach the platform.
+#[test]
+fn android_clipboard_images_reach_the_platform() {
+    let (_engine, rx) = start_in(
+        CLIPBOARD_IMAGE_TEXT_ONLY,
+        Environment {
+            os: nsh_engine::Os::Android,
+            ..Environment::default()
+        },
+    );
+    let (mut wrote, mut read) = (false, false);
+    until(&rx, |batch| {
+        for item in &batch.items {
+            match item {
+                MountItem::Command {
+                    id: ROOT_ID,
+                    command: Command::SetClipboardImage(_),
+                } => wrote = true,
+                MountItem::Command {
+                    id: ROOT_ID,
+                    command: Command::ReadClipboardImage { .. },
+                } => read = true,
+                _ => {}
+            }
+        }
+        wrote && read
+    });
+    assert!(wrote && read, "writeImage {wrote}, readImage {read}");
 }
 
 const CLIPBOARD_REFUSED: &str = r#"import { mount, signal, Text } from "nsh";
@@ -7060,6 +7088,48 @@ fn the_tab_bar_is_the_systems_component_on_ios_and_android() {
             "{os:?}"
         );
         assert_eq!(value("selectedIndex"), Some(serde_json::json!(0)), "{os:?}");
+    }
+}
+
+/// The bar's own view is what takes a press: its container passes one on.
+/// A bar out of sight (`hidden`, or hidden by a pushed page's
+/// `hidesBottomBarWhenPushed`) leaves the strip it had, and a control the
+/// app draws there hears the press.
+#[test]
+fn the_tab_bars_container_takes_no_press_of_its_own() {
+    use nsh_core::platform::Os;
+
+    for os in [Os::Ios, Os::Android] {
+        let (_engine, rx) = start_in(
+            TAB_BAR,
+            Environment {
+                os,
+                ..Environment::default()
+            },
+        );
+        let batches = until(&rx, |batch| batch.items.iter().any(is_tab_bar));
+        let container = batches
+            .iter()
+            .flat_map(|batch| &batch.items)
+            .find_map(|item| match item {
+                MountItem::Component { id, .. } if is_tab_bar(item) => Some(*id),
+                _ => None,
+            })
+            .expect("the system bar's container");
+        let props = batches
+            .iter()
+            .flat_map(|batch| &batch.items)
+            .filter_map(|item| match item {
+                MountItem::ViewProps { id, props } if *id == container => Some(props),
+                _ => None,
+            })
+            .next_back()
+            .expect("the container's box-none reaches the platform");
+        assert_eq!(
+            props.pointer_events,
+            nsh_core::PointerEvents::BoxNone,
+            "{os:?}"
+        );
     }
 }
 

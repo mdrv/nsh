@@ -531,14 +531,21 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         return;
     }
     // Presented over the main window by its insertion, earlier in the
-    // batch: it leaves the surface's modals.
-    crate::navigation::release(surface, id);
+    // batch: it leaves the main window first, so the surface's focus
+    // scoping as it leaves the modals no longer reaches it.
     if view.parent().is_some() {
         view.unparent();
     }
+    crate::navigation::release(surface, id);
+    // A modal presented after it in the main window turned its `can-focus`
+    // off (`ScreenNav::scope_focus`), which only resets the children of a
+    // window's root, never the root: GTK would refuse a click's focus to
+    // every field in this window.
+    view.set_can_focus(true);
     let options = &open.options;
     let window = gtk::Window::new();
     window.add_css_class("nsh-window");
+    crate::surface::reveal_on_frames(window.upcast_ref());
     let main = main_window(surface);
     if let Some(app) = main.as_ref().and_then(|w| w.application()) {
         window.set_application(Some(&app));
@@ -625,6 +632,8 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
     crate::key_focus::watch(surface, window);
     // The app's shortcuts, with the focus in its content first.
     crate::keymap::attach(surface, view);
+    // File drops into this window when any view listens to `onFileDrop`.
+    crate::file_drop::attach(surface, view);
     // The keyboard scrolls its scroll views.
     crate::scroll::watch_keys(surface, window, view);
     // The mouse's back button goes back in it, as Escape does.
@@ -696,11 +705,18 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
         gdk_surface.connect_enter_monitor(move |_, _| f());
         if let Some(toplevel) = gdk_surface.downcast_ref::<gdk::Toplevel>() {
             let f = follow(weak.clone());
-            toplevel.connect_state_notify(move |_| f());
+            toplevel.connect_state_notify(move |_| {
+                f();
+                // Minimized, suspended or focused: the app's state.
+                crate::system::lifecycle_changed();
+            });
         }
     });
     let weak = Rc::downgrade(surface);
     window.connect_map(move |_| {
+        // The host's window never shows: the app's own windows tell whether
+        // it is in the background (`lifecycle()`).
+        crate::system::lifecycle_changed();
         let weak = weak.clone();
         // After GTK set the surface's own input region.
         glib::idle_add_local_once(move || {
@@ -709,6 +725,7 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
             }
         });
     });
+    window.connect_unmap(|_| crate::system::lifecycle_changed());
     let weak = Rc::downgrade(surface);
     window.connect_close_request(move |_| {
         let Some(surface) = weak.upgrade() else {
@@ -848,6 +865,18 @@ pub(crate) fn batch_applied(surface: &Rc<Surface>) {
     for id in ready {
         show_first(surface, id);
     }
+}
+
+/// Whether a window of the app's own is still opening, hidden until its
+/// first frame ([`batch_applied`], or [`FIRST_FRAME`] after it opened).
+/// Its views are not drawn until it shows, so they have no place on screen
+/// to act on: the test agent waits for it (`nsh_testing::agent::Native::opening`).
+#[cfg(any(feature = "dev", test))]
+pub(crate) fn opening(surface: &Surface) -> bool {
+    surface
+        .windows
+        .try_borrow()
+        .is_ok_and(|windows| windows.values().any(|w| w.pending.is_some()))
 }
 
 /// Shows window `id` the first time, unless it showed or was hidden.
@@ -2192,6 +2221,19 @@ pub(crate) fn removed(surface: &Rc<Surface>, view: &NshView) -> bool {
     true
 }
 
+/// Whether one of the app's own windows shows: mapped, neither minimized
+/// nor suspended. The host's window never shows under the desktop window
+/// model, so these tell whether the app is in the background
+/// ([`crate::system::lifecycle`]). False while the registry changes (a
+/// window opening or closing), whose window maps or unmaps after it.
+pub(crate) fn any_shown(surface: &Surface) -> bool {
+    surface.windows.try_borrow().is_ok_and(|windows| {
+        windows
+            .values()
+            .any(|w| w.window.is_mapped() && crate::system::not_hidden(w.window.upcast_ref()))
+    })
+}
+
 /// The app's primary window: the oldest of its own windows still open
 /// that was given a size. `None` while it shows none.
 fn primary_window(surface: &Surface) -> Option<NodeId> {
@@ -2403,6 +2445,7 @@ fn launcher_params(app_id: &str, progress: Option<WindowProgress>, urgent: bool)
 #[cfg(test)]
 mod tests {
     use nsh_core::desktop::ProgressState;
+    use nsh_engine::Lifecycle;
 
     use super::*;
 
@@ -2580,9 +2623,93 @@ mod tests {
         }
     }
 
+    /// A window of the app's own is opening until the commit after the one
+    /// that opened it is mounted, or until its wait for that runs out.
+    #[test]
+    fn a_new_window_is_opening_until_its_first_frame() {
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            assert!(!opening(&surface));
+            let view = NshView::new(40, nsh_core::ViewKind::View);
+            open(&surface, &view, &OpenWindow::default());
+            assert!(opening(&surface));
+            // The commit that opened it.
+            batch_applied(&surface);
+            assert!(opening(&surface));
+            batch_applied(&surface);
+            assert!(!opening(&surface));
+            // Without another commit, it shows after `FIRST_FRAME`.
+            let second = NshView::new(41, nsh_core::ViewKind::View);
+            open(&surface, &second, &OpenWindow::default());
+            batch_applied(&surface);
+            assert!(opening(&surface));
+            assert!(crate::gtk_test::wait_until(|| !opening(&surface)));
+            assert!(removed(&surface, &view));
+            assert!(removed(&surface, &second));
+        });
+    }
+
     /// Window Model v2 keeps the host window hidden: the performance
     /// monitor measures and shows in the app's `<Window>`, and goes back
     /// to the host window when the last one closes.
+    /// Two app windows mount as modals of the main window first: the one
+    /// presented second scopes the first one's focus out, and the first,
+    /// moved into a window of its own, still takes a click's focus in its
+    /// fields (GTK refuses `grab_focus` under a `can-focus` off root).
+    #[test]
+    fn a_window_presented_under_another_takes_its_fields_focus() {
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let first = NshView::new(40, nsh_core::ViewKind::Modal);
+            let second = NshView::new(41, nsh_core::ViewKind::Modal);
+            crate::navigation::present(&surface, &first);
+            crate::navigation::present(&surface, &second);
+            assert!(!first.can_focus(), "scoped out under the second");
+            let field = gtk::Text::new();
+            field.set_parent(&first);
+            open(&surface, &first, &OpenWindow::default());
+            let window = surface.windows.borrow()[&40].window.clone();
+            window.present();
+            assert!(first.can_focus());
+            let focused = field.grab_focus();
+            open(&surface, &second, &OpenWindow::default());
+            assert!(removed(&surface, &first));
+            assert!(removed(&surface, &second));
+            assert!(focused, "a click focuses a field in the first window");
+        });
+    }
+
+    /// Window Model v2 keeps the host window hidden: the app is in the
+    /// background (`lifecycle()`) only while none of its own windows shows,
+    /// and the environment follows as they show and hide.
+    #[test]
+    fn the_app_shows_while_one_of_its_windows_does() {
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            crate::system::follow_lifecycle_for_test(&surface);
+            let reported = || surface.environment.get().lifecycle;
+            assert!(!surface.root.is_mapped(), "the host never shows");
+            assert_eq!(crate::system::lifecycle(&surface), Lifecycle::Background);
+            let view = NshView::new(40, nsh_core::ViewKind::View);
+            open(&surface, &view, &OpenWindow::default());
+            let window = surface.windows.borrow()[&40].window.clone();
+            assert_eq!(crate::system::lifecycle(&surface), Lifecycle::Background);
+            window.present();
+            assert!(crate::gtk_test::wait_until(|| window.is_mapped()));
+            assert_ne!(crate::system::lifecycle(&surface), Lifecycle::Background);
+            assert_ne!(reported(), Lifecycle::Background);
+            window.set_visible(false);
+            assert!(crate::gtk_test::wait_until(|| !window.is_mapped()));
+            assert_eq!(reported(), Lifecycle::Background);
+            window.present();
+            assert!(crate::gtk_test::wait_until(|| window.is_mapped()));
+            assert_ne!(reported(), Lifecycle::Background);
+            // Closing the last one leaves the app in the background.
+            assert!(removed(&surface, &view));
+            assert_eq!(reported(), Lifecycle::Background);
+        });
+    }
+
     #[test]
     fn the_fps_monitor_follows_the_apps_window() {
         crate::gtk_test::run(|| {

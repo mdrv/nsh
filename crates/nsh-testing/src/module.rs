@@ -276,6 +276,7 @@ impl Testing {
             width: options.width,
             height: options.height,
             safe_area: options.safe_area,
+            reserved_regions: options.reserved_regions,
             clipboard: options.clipboard,
             color_scheme: options.color_scheme,
             locale: options.locale,
@@ -404,6 +405,11 @@ pub struct OpenOptions {
     pub height: Option<Points>,
     /// The safe area insets in points (none).
     pub safe_area: Option<SafeArea>,
+    /// The regions the device reserves (`reservedRegions()`), each a
+    /// `kind` and its `bounds` in points: a fold to lay out around
+    /// (none). Headless only: on a device the system reports its own, so
+    /// with `--target` giving it rejects with `ERR_NSH_TEST_UNSUPPORTED`.
+    pub reserved_regions: Option<Vec<nsh_core::platform::ReservedRegion>>,
     /// The text on the clipboard at the start (none).
     pub clipboard: Option<String>,
     /// The system's appearance (`"light"`).
@@ -1278,6 +1284,17 @@ pub struct SpanStyle {
     pub font_size: f64,
     /// Its font weight (400 regular, 700 bold).
     pub font_weight: f64,
+    /// Its line height, in points (a multiple or ems of the font size
+    /// resolved against it); absent for the font's natural line height.
+    #[prop(skip_none)]
+    pub line_height: Option<f64>,
+    /// The extra space between its characters, in points (ems resolved).
+    pub letter_spacing: f64,
+    /// The `fontFamily` it has, as the app wrote it (a list stays a list);
+    /// absent for the system font. It is the family asked for, not the
+    /// face a platform falls back to for characters it lacks.
+    #[prop(skip_none)]
+    pub font_family: Option<String>,
     /// Whether it is italic.
     pub italic: bool,
     /// Whether it is underlined.
@@ -1300,6 +1317,10 @@ impl From<nsh_core::ResolvedTextStyle> for SpanStyle {
             background_color: style.background.map(|b| css(b.color)),
             font_size: f64::from(style.font_size.0),
             font_weight: f64::from(style.font_weight),
+            line_height: (style.line_height > nsh_core::Points::ZERO)
+                .then_some(f64::from(style.line_height.0)),
+            letter_spacing: f64::from(style.letter_spacing.0),
+            font_family: style.font_family.map(|f| f.name().to_string()),
             italic: style.italic,
             underline: style.decoration.underline,
             line_through: style.decoration.line_through,
@@ -1375,6 +1396,9 @@ pub struct AccessibilityNode {
     /// Its `accessibilityLabel`.
     #[prop(skip_none)]
     pub label: Option<String>,
+    /// Its accessible name, the one `role:<role>[<name>]` matches: its
+    /// `accessibilityLabel`, else the texts inside it.
+    pub name: String,
     /// It takes no presses.
     pub disabled: bool,
     /// It is selected.
@@ -1389,6 +1413,11 @@ pub struct AccessibilityNode {
     /// `"true"`, `"false"` or `"mixed"`; absent when it is unset.
     #[prop(skip_none)]
     pub pressed: Option<String>,
+    /// Its `accessibilityState.busy`: it is loading.
+    pub busy: bool,
+    /// Its `accessibilityValue.text`.
+    #[prop(skip_none)]
+    pub value: Option<String>,
     /// Its `accessibilityLevel`.
     #[prop(skip_none)]
     pub level: Option<u32>,
@@ -1404,11 +1433,14 @@ impl From<nsh_dev::protocol::AccessibilityNode> for AccessibilityNode {
         AccessibilityNode {
             role: n.role,
             label: n.label,
+            name: n.name,
             disabled: n.disabled,
             selected: n.selected,
             checked: n.checked,
             expanded: n.expanded,
             pressed: n.pressed,
+            busy: n.busy,
+            value: n.value,
             level: n.level,
             description: n.description,
             children: n.children.into_iter().map(Self::from).collect(),
@@ -1634,6 +1666,8 @@ pub(crate) struct Launch {
     /// What the test gives of the environment: a real platform's host pins
     /// it, defaults included, and keeps its own for what it leaves out.
     pub(crate) safe_area: Option<SafeArea>,
+    /// The regions the device reserves (a headless run's only).
+    pub(crate) reserved_regions: Option<Vec<nsh_core::platform::ReservedRegion>>,
     pub(crate) clipboard: Option<String>,
     pub(crate) color_scheme: Option<ColorScheme>,
     pub(crate) locale: Option<String>,

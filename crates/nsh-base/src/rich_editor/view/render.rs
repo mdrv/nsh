@@ -21,7 +21,7 @@ use serde_json::Value;
 
 use super::{
     controller::{BlockItem, Rv},
-    geometry::{DOC, InlineMap, Run, slot_id},
+    geometry::{COMPOSITION_SIDE, DOC, InlineMap, Run, slot_id},
     node_view::{MarkView, NodeView, NodeViewCx},
     parts::{self, Part},
     table,
@@ -34,6 +34,7 @@ use crate::{
         state::{Decoration, DecorationKind},
         tables::{TableRole, table_role},
     },
+    text_view::merge_styles,
     theme,
 };
 
@@ -69,13 +70,9 @@ pub(crate) fn parts<E: Element>(el: E, rv: &Rv, list: &'static [Part]) -> E {
         })
     })
     .inline_style(move || {
-        props.styles.with(|s| {
-            Style::from_decls(
-                list.iter()
-                    .filter_map(|p| s.part(*p))
-                    .flat_map(|s| s.decls().iter().cloned()),
-            )
-        })
+        props
+            .styles
+            .with(|s| merge_styles(list.iter().filter_map(|p| s.part(*p))))
     })
 }
 
@@ -588,20 +585,39 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
         Some((block_ref, _)) => view().element_ref(&block_ref),
         None => view(),
     };
+    let wrapper = wrapper.on_layout(move |b: &Bounds<Points>| {
+        if let Some(frame) = scroll_frame {
+            frame.update(|parts| parts.1 = *b);
+            update_scrolled_table(&layout_rv, id, parent, frame);
+        } else {
+            layout_rv.set_frame(id, Some(parent), *b);
+        }
+        if let Some((_, size)) = slotted
+            && size.get_untracked() != b.size
+        {
+            size.set(b.size);
+        }
+    });
+    // A list's item carries its marker, placed in the indent before it;
+    // a terminal's goes in flow before the content instead, as TextView
+    // sets its markers, since its Cells round the indent down.
+    let marked = list_marker(&rv, &first).is_some();
+    let wrapper = match marked {
+        true if terminal => wrapper.flex_row().child(marker(rv.clone(), item, true)),
+        true => wrapper.relative().child(marker(rv.clone(), item, false)),
+        false => wrapper,
+    };
+    // Tables are grids of their cells (`table.rs`).
+    let wrapper = match (table_role(first.node.ty()), &kind) {
+        (_, Kind::View(_)) => wrapper,
+        (Some(TableRole::Table), _) => table::grid(wrapper, &rv, item),
+        (Some(TableRole::Cell | TableRole::HeaderCell), _) => table::cell(wrapper, &rv, item),
+        _ => wrapper,
+    };
+    // The parts' classes and styles after the block's own styles: a table's
+    // theme colors are bound, and an app's typed part style bound before
+    // them would be covered by them.
     let wrapper = wrapper
-        .on_layout(move |b: &Bounds<Points>| {
-            if let Some(frame) = scroll_frame {
-                frame.update(|parts| parts.1 = *b);
-                update_scrolled_table(&layout_rv, id, parent, frame);
-            } else {
-                layout_rv.set_frame(id, Some(parent), *b);
-            }
-            if let Some((_, size)) = slotted
-                && size.get_untracked() != b.size
-            {
-                size.set(b.size);
-            }
-        })
         .app_class(move || {
             let it = item.get();
             let (selected, focused) = active.get();
@@ -635,25 +651,9 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
                 if focused && let Some(style) = s.part(Part::FocusedNode) {
                     list.push(style.clone());
                 }
-                parts::merge(&list)
+                merge_styles(&list)
             })
         });
-    // A list's item carries its marker, placed in the indent before it;
-    // a terminal's goes in flow before the content instead, as TextView
-    // sets its markers, since its Cells round the indent down.
-    let marked = list_marker(&rv, &first).is_some();
-    let wrapper = match marked {
-        true if terminal => wrapper.flex_row().child(marker(rv.clone(), item, true)),
-        true => wrapper.relative().child(marker(rv.clone(), item, false)),
-        false => wrapper,
-    };
-    // Tables are grids of their cells (`table.rs`).
-    let wrapper = match (table_role(first.node.ty()), &kind) {
-        (_, Kind::View(_)) => wrapper,
-        (Some(TableRole::Table), _) => table::grid(wrapper, &rv, item),
-        (Some(TableRole::Cell | TableRole::HeaderCell), _) => table::cell(wrapper, &rv, item),
-        _ => wrapper,
-    };
     let task = render_kind(&first.node) == Some("task");
     let content = match kind {
         Kind::View(view) => {
@@ -1161,15 +1161,16 @@ fn inline_of(
             _ => {}
         }
     }
-    // After the caret's position, so the caret (and the input method's
-    // candidates at it) stays at the composition's start.
+    // After the caret's position, so the caret's offset (and the input
+    // method's candidates at it) stays at the composition's start; the
+    // drawn caret goes past it (`Geometry::caret_glyph_rect`).
     if let Some((pos, text)) = composition
         && pos >= start
         && pos <= end
         && !text.is_empty()
     {
         cuts.push(pos - start);
-        widgets.push((pos - start, i32::MAX, Err(text.to_owned())));
+        widgets.push((pos - start, COMPOSITION_SIDE, Err(text.to_owned())));
     }
     crate::sort::sort_by_key(&mut widgets, |w| (w.0, w.1));
     let mut out = Inline::default();
@@ -1468,7 +1469,7 @@ fn spans(rv: &Rv, pieces: Vec<Piece>, id: u64) -> Vec<AnyElement> {
                                 .iter()
                                 .flat_map(|m| parts::mark_styles(s, m))
                                 .collect();
-                            parts::merge(&list)
+                            merge_styles(&list)
                         })
                     })
                     .when_some(hint, |t, hint| t.child(hint))
@@ -1528,7 +1529,7 @@ fn leaf(
         .inline_style(move || {
             props
                 .styles
-                .with(|s| parts::merge(&parts::node_styles(s, &style_node)))
+                .with(|s| merge_styles(&parts::node_styles(s, &style_node)))
         })
     };
     if let Some(view) = rv.node_view(node.ty().name()) {
@@ -1585,7 +1586,7 @@ fn leaf(
             .inline_style(move || {
                 props
                     .styles
-                    .with(|s| parts::merge(&parts::node_styles(s, &style_node)))
+                    .with(|s| merge_styles(&parts::node_styles(s, &style_node)))
             })
             .into_element();
     }
@@ -1850,7 +1851,7 @@ fn caret(rv: Rv) -> impl IntoElement {
         rv.sel_rev.get();
         rv.layout_rev.get();
         rv.doc_rev.get();
-        if rv.composition.get().is_some() || !rv.props.editable.get() {
+        if !rv.props.editable.get() {
             return None;
         }
         let empty_text = {
@@ -1942,6 +1943,7 @@ fn sink(rv: Rv) -> impl IntoElement {
         rv.clone(),
     );
     let menu = rv.clone();
+    let moved = rv.clone();
     let value = rv.sink_value;
     input()
         .element_ref(&rv.input)
@@ -1975,6 +1977,9 @@ fn sink(rv: Rv) -> impl IntoElement {
                 .with(|id| id.as_deref().unwrap_or_default().to_owned())
         })
         .on_change(move |text: &str| change.sink_changed(text))
+        .on_selection_change(move |selection: &nsh_core::element::Selection| {
+            moved.sink_selection(selection)
+        })
         .on_composition_change(move |c: &Composition| {
             composition.composition_changed(c.composing, &c.text)
         })

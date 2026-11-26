@@ -894,8 +894,16 @@ impl fmt::Debug for Root {
     }
 }
 
+/// The name of [`missing_instance`], which `nsh-cli` looks for in a web
+/// runtime's symbol table to know the app makes a component by name (it
+/// then keeps every `nsh_part_*` gate). A test below fails when the two
+/// stop matching.
+pub const BY_NAME_MARKER: &str = "missing_instance";
+
 /// What a component element made by name ([`super::ComponentElement::by_name`])
-/// has for its `make`: never called, the registry makes it.
+/// has for its `make`: never called, the registry makes it. Never inlined, so
+/// every by-name element's code references this one function.
+#[inline(never)]
 pub(crate) fn missing_instance() -> Box<dyn AnyInstance> {
     unreachable!("a component made by name is made by its registry")
 }
@@ -1022,8 +1030,9 @@ pub struct Registry {
     namespace: Option<&'static str>,
     /// The JS module a UI set is imported as (`app/native`).
     ui_set: Option<&'static str>,
-    /// The files its crates ship ([`Registry::assets`]).
-    assets: Arc<Vec<&'static [super::AssetFile]>>,
+    /// The files its crates ship, with the targets they are for
+    /// ([`Registry::assets_for`]; none: every target).
+    assets: Arc<Vec<(&'static [crate::platform::Os], &'static [super::AssetFile])>>,
     /// Makes the design tokens of a theme ([`Registry::tokens_from`]).
     tokens: Option<super::TokenSource>,
     /// Makes the views' built-in scroll bars ([`Registry::scrollbars_from`]).
@@ -1332,9 +1341,23 @@ impl Registry {
     /// Ships `files` with the apps that use the set (`assets!()`: a crate's
     /// `assets/` directory): `nsh run` serves them, `nsh package` copies
     /// them into the app, and the engine registers the fonts among them
-    /// before the first render. `asset!` refers to one.
+    /// before the first render. `asset!` refers to one. Every target gets
+    /// them; [`Registry::assets_for`] limits them to some.
     pub fn assets(&mut self, files: &'static [super::AssetFile]) -> &mut Self {
-        Arc::make_mut(&mut self.assets).push(files);
+        self.assets_for(&[], files)
+    }
+
+    /// Like [`Registry::assets`], for the packages of `targets` only: the
+    /// others neither copy the files nor register their fonts, so a file
+    /// only the web downloads stays out of the desktop and mobile
+    /// packages. No `targets`: every target. A file the app reads on a
+    /// target outside the list is not there to read.
+    pub fn assets_for(
+        &mut self,
+        targets: &'static [crate::platform::Os],
+        files: &'static [super::AssetFile],
+    ) -> &mut Self {
+        Arc::make_mut(&mut self.assets).push((targets, files));
         self
     }
 
@@ -1441,9 +1464,21 @@ impl Registry {
         self.tokens
     }
 
-    /// The files [`Registry::assets`] ships.
+    /// The files [`Registry::assets`] and [`Registry::assets_for`] ship, for
+    /// every target.
     pub fn asset_files(&self) -> impl Iterator<Item = &'static super::AssetFile> + '_ {
-        self.assets.iter().flat_map(|files| files.iter())
+        self.assets.iter().flat_map(|(_, files)| files.iter())
+    }
+
+    /// The files of [`Registry::asset_files`] with the targets each is
+    /// for (none: every target).
+    pub fn scoped_asset_files(
+        &self,
+    ) -> impl Iterator<Item = (&'static [crate::platform::Os], &'static super::AssetFile)> + '_
+    {
+        self.assets
+            .iter()
+            .flat_map(|&(targets, files)| files.iter().map(move |file| (targets, file)))
     }
 
     /// The values of [`Registry::native_values`].
@@ -1997,6 +2032,32 @@ fn handler_name(event: &str) -> String {
 mod tests {
     use super::*;
     use crate::prelude::*;
+
+    #[test]
+    fn by_name_marker_names_the_stand_in_make() {
+        let name = std::any::type_name_of_val(&missing_instance);
+        assert!(
+            name.ends_with(&format!("::{BY_NAME_MARKER}")),
+            "{name} is not {BY_NAME_MARKER}: update nsh-cli's by-name detection"
+        );
+    }
+
+    #[component]
+    fn ByName() -> impl IntoElement {
+        text("by name")
+    }
+
+    #[test]
+    fn a_component_made_by_name_has_the_marked_make() {
+        let mut element = crate::element::ComponentElement::<ByName>::named(());
+        let crate::element::ElKind::Component(c) = &element.node().kind else {
+            panic!("not a component element");
+        };
+        assert!(std::ptr::fn_addr_eq(
+            c.make,
+            missing_instance as fn() -> Box<dyn AnyInstance>
+        ));
+    }
 
     #[derive(Default)]
     struct Stepper;

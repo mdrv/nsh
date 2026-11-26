@@ -681,6 +681,9 @@ impl Scene for Model {
         span.background = style.background.map(|b| b.color.0);
         span.font_size = style.font_size.0;
         span.font_weight = style.font_weight;
+        span.line_height = style.line_height.0;
+        span.letter_spacing = style.letter_spacing.0;
+        span.font_family = style.font_family.map(|f| f.name().to_string());
         span.italic = style.italic;
         span.underline = style.decoration.underline;
         span.line_through = style.decoration.line_through;
@@ -1292,7 +1295,7 @@ pub trait Native: Send + Sync {
         let _ = content;
         Err(
             "pasting in tests is not supported on this platform yet: run the test headless, \
-             or on macOS, iOS or the web"
+             on a desktop platform, iOS or the web"
                 .into(),
         )
     }
@@ -1351,18 +1354,18 @@ pub trait Native: Send + Sync {
         options: DragOptions,
     ) -> Result<(), String> {
         let _ = (from, to, options);
-        Err("`dragAndHold` runs headless, on Linux and on iOS for now".into())
+        Err("`dragAndHold` runs headless, on Linux, Windows and iOS for now".into())
     }
     /// Drops local files (`file:` URLs) at `at`, as a file manager's drag
     /// does.
     fn drop_files(&self, at: Point<Points>, uris: Vec<String>) -> Result<(), String> {
         let _ = (at, uris);
-        Err("`dropFiles` runs headless, on Linux and on macOS for now".into())
+        Err("`dropFiles` runs headless, on Linux, macOS and Windows for now".into())
     }
     /// Lets go of the button [`Native::drag_and_hold`] holds, at `at`.
     fn drop_at(&self, at: Point<Points>) -> Result<(), String> {
         let _ = at;
-        Err("`drop` runs headless, on Linux and on iOS for now".into())
+        Err("`drop` runs headless, on Linux, Windows and iOS for now".into())
     }
     /// Holds modifier keys down (`down`) or lets go of them: the presses,
     /// drags and hovers until then carry them. One that cannot refuses it.
@@ -1370,7 +1373,7 @@ pub trait Native: Send + Sync {
         let _ = keys;
         Err(crate::failure::unsupported_here(
             if down { "keyboard.down" } else { "keyboard.up" },
-            "holding keys runs headless and on Linux for now",
+            "holding keys runs headless, on Linux and Windows for now",
         ))
     }
     /// Types `text` into the focused input, key by key.
@@ -1410,6 +1413,16 @@ pub trait Native: Send + Sync {
     /// for an animation ([`Native::animating`]).
     fn opening(&self) -> bool {
         false
+    }
+    /// Whether a call since the last time this was asked got no answer
+    /// because the platform's thread that answers it stayed busy past the
+    /// agent's wait, rather than finding nothing: what such a call returned
+    /// ([`Native::bounds`]'s `None`, an empty [`Native::viewport`]) is not
+    /// the app's state. Described for a failure (`"the window did not
+    /// answer in 10 s"`); asking resets it. The agent asks before and after
+    /// each step ([`Agent::take`]). `None` where every call is answered.
+    fn take_unanswered(&self) -> Option<String> {
+        None
     }
     /// A picture of the window: PNG bytes, or UTF-8 Cell JSON on the terminal target.
     fn screenshot(&self) -> Result<Vec<u8>, String>;
@@ -1484,7 +1497,9 @@ impl Worker {
 /// [`Worker`], answering each through the dev client.
 pub struct Tester {
     start: Box<dyn Fn(std::sync::Arc<Model>) -> Box<dyn Native> + Send + Sync>,
-    client: std::sync::OnceLock<std::sync::Weak<nsh_dev::DevClient>>,
+    /// Shared with the closures that answer: the dev client's thread makes
+    /// them, maybe before the thread that started it sets the client.
+    client: Arc<std::sync::OnceLock<std::sync::Weak<nsh_dev::DevClient>>>,
     worker: Mutex<Option<Worker>>,
     /// The model of the session's app, once it started.
     model: Mutex<Option<std::sync::Arc<Model>>>,
@@ -1498,13 +1513,15 @@ impl Tester {
     ) -> std::sync::Arc<Tester> {
         std::sync::Arc::new(Tester {
             start: Box::new(start),
-            client: std::sync::OnceLock::new(),
+            client: Arc::default(),
             worker: Mutex::new(None),
             model: Mutex::new(None),
         })
     }
 
-    /// The client that answers the steps (once it exists).
+    /// The client that answers the steps. Set it as soon as it started: what
+    /// the test is to hear until then (the outcomes of steps, the app's
+    /// requests, a traced app's batches) waits for it.
     pub fn set_client(&self, client: &std::sync::Arc<nsh_dev::DevClient>) {
         let _ = self.client.set(std::sync::Arc::downgrade(client));
     }
@@ -1527,8 +1544,7 @@ impl Tester {
                         trace,
                         environment,
                         Arc::new(move |message| {
-                            let Some(client) = client.get().and_then(std::sync::Weak::upgrade)
-                            else {
+                            let Some(client) = client.wait().upgrade() else {
                                 return;
                             };
                             match message {
@@ -1564,7 +1580,7 @@ impl Tester {
         let native = (self.start)(model.clone());
         let client = self.client.clone();
         let started = Worker::spawn(Agent::new(model, native), move |id, outcome| {
-            if let Some(client) = client.get().and_then(std::sync::Weak::upgrade) {
+            if let Some(client) = client.wait().upgrade() {
                 client.step_done(id, outcome);
             }
         });
@@ -1581,7 +1597,7 @@ impl Tester {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .is_some_and(|w| w.take(id, step));
-        if !taken && let Some(client) = self.client.get().and_then(std::sync::Weak::upgrade) {
+        if !taken && let Some(client) = self.client.wait().upgrade() {
             client.step_done(
                 id,
                 StepOutcome::Failed {
@@ -1721,10 +1737,25 @@ impl Agent {
     }
 
     /// Takes `step`; blocks until it is done and the app is quiet.
+    ///
+    /// A call to the platform that went unanswered during the step
+    /// ([`Native::take_unanswered`]) is named in its failure, so a window
+    /// that was only busy is told from one that is gone or a view that is
+    /// not there. A question about the scene fails with it: its answer is
+    /// what the unanswered call returned. Other steps that succeed keep
+    /// their success: a later try got through.
     pub fn take(&self, step: TestStep) -> StepOutcome {
-        match self.run(step) {
-            Ok(value) => StepOutcome::Done { value },
-            Err(message) => StepOutcome::Failed { message },
+        // What an earlier step left unanswered is not this one's.
+        let _ = self.native.take_unanswered();
+        let question = matches!(step, TestStep::Scene { .. });
+        let result = self.run(step);
+        match (result, self.native.take_unanswered()) {
+            (Ok(_), Some(why)) if question => StepOutcome::Failed { message: why },
+            (Ok(value), _) => StepOutcome::Done { value },
+            (Err(message), Some(why)) if !message.contains(&why) => StepOutcome::Failed {
+                message: format!("{message} ({why})"),
+            },
+            (Err(message), _) => StepOutcome::Failed { message },
         }
     }
 
@@ -2873,12 +2904,19 @@ impl Agent {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
 
     use nsh_core::{
         EventKind, EventPayload,
         geometry::{Size, point},
         prelude::*,
+    };
+    use nsh_dev::{
+        ClientEvent, DevClient, DevEvent, DevServer, HostInfo,
+        protocol::{HostPlatform, WS_PATH},
     };
     use nsh_engine::{EngineConfig, EngineControl};
 
@@ -4311,6 +4349,216 @@ mod tests {
         assert!(scene.take_waits() > 0);
         assert!(!agent.native.opening());
 
+        drop(engine);
+    }
+
+    /// [`Fake`] whose window's thread stays busy past the agent's wait
+    /// while `busy` is set: its views' bounds come back empty, and `back`
+    /// fails as a platform's error built from that wait does.
+    struct Busy {
+        fake: Fake,
+        busy: Arc<AtomicBool>,
+        missed: Arc<AtomicBool>,
+    }
+
+    const BUSY: &str = "the window did not answer in 10 s";
+
+    impl Busy {
+        fn wait(&self) -> bool {
+            let busy = self.busy.load(Ordering::Relaxed);
+            if busy {
+                self.missed.store(true, Ordering::Relaxed);
+            }
+            !busy
+        }
+    }
+
+    impl Native for Busy {
+        fn bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
+            self.wait().then(|| self.fake.bounds(id)).flatten()
+        }
+        fn viewport(&self) -> Size<Points> {
+            if self.wait() {
+                self.fake.viewport()
+            } else {
+                Size::default()
+            }
+        }
+        fn press(&self, at: Point<Points>) {
+            if self.wait() {
+                self.fake.press(at);
+            }
+        }
+        fn long_press(&self, _: Point<Points>, _: Duration) {}
+        fn scroll(&self, _: Point<Points>, _: Point<Points>) {}
+        fn drag(&self, _: Point<Points>, _: Point<Points>, _: DragOptions) -> Result<(), String> {
+            Ok(())
+        }
+        fn type_text(&self, _: &str) {}
+        fn key(&self, _: Key) {}
+        fn input_text(&self, _: NodeId) -> Option<String> {
+            None
+        }
+        fn back(&self) -> Result<(), String> {
+            if self.wait() {
+                Err("no back here".into())
+            } else {
+                Err(BUSY.into())
+            }
+        }
+        fn answer_dialog(&self, _: Option<&str>) -> Result<(), String> {
+            Ok(())
+        }
+        fn animating(&self) -> bool {
+            false
+        }
+        fn take_unanswered(&self) -> Option<String> {
+            self.missed
+                .swap(false, Ordering::Relaxed)
+                .then(|| BUSY.to_owned())
+        }
+        fn screenshot(&self) -> Result<Vec<u8>, String> {
+            Ok(Vec::new())
+        }
+        fn resize(&self, _: Points, _: Points) -> Result<(), String> {
+            Ok(())
+        }
+        fn set_dark(&self, _: bool) -> Result<(), String> {
+            Ok(())
+        }
+        fn quit(&self) {}
+    }
+
+    #[test]
+    fn a_step_names_the_calls_a_busy_window_left_unanswered() {
+        let (engine, batches) =
+            crate::start(EngineConfig::new(crate::windowed_root::<Tally>())).unwrap();
+        let model = Arc::new(Model::default());
+        let feeding = model.clone();
+        std::thread::spawn(move || {
+            while let Ok(batch) = batches.recv() {
+                feeding.apply(&batch);
+            }
+        });
+        let (busy, missed) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let agent = Agent::new(
+            model.clone(),
+            Box::new(Busy {
+                fake: Fake(engine.control(), Arc::default(), Some(model.clone())),
+                busy: busy.clone(),
+                missed: missed.clone(),
+            }),
+        );
+        let ok = StepOutcome::Done {
+            value: serde_json::Value::Null,
+        };
+        let failed = |message: &str| StepOutcome::Failed {
+            message: message.into(),
+        };
+        assert_eq!(agent.take(TestStep::Ready { timeout_ms: 5000 }), ok);
+        let (add, _) = agent
+            .find("Add", "pressable view", PickTarget::Pressable)
+            .unwrap();
+
+        // A question answered from a call that went unanswered fails with
+        // why, instead of answering that the view is not on screen.
+        busy.store(true, Ordering::Relaxed);
+        assert_eq!(
+            agent.take(TestStep::Scene {
+                query: SceneQuery::Bounds { id: add }
+            }),
+            failed(BUSY)
+        );
+        // A failure gets why; one that already says it is left as it is.
+        busy.store(false, Ordering::Relaxed);
+        missed.store(true, Ordering::Relaxed);
+        assert_eq!(
+            agent.take(TestStep::Back),
+            failed("no back here"),
+            "an earlier step's"
+        );
+        busy.store(true, Ordering::Relaxed);
+        assert_eq!(agent.take(TestStep::Back), failed(BUSY));
+        busy.store(false, Ordering::Relaxed);
+
+        // Answered again: the same question gets the view's bounds.
+        assert!(matches!(
+            agent.take(TestStep::Scene {
+                query: SceneQuery::Bounds { id: add }
+            }),
+            StepOutcome::Done { value } if value.is_array()
+        ));
+        drop(engine);
+    }
+
+    /// The server's hello and its test's setup may come on the dev client's
+    /// thread before the thread that started the client sets it.
+    #[test]
+    fn a_session_that_starts_before_its_client_is_set_answers_the_test() {
+        let (engine, batches) =
+            crate::start(EngineConfig::new(crate::windowed_root::<Tally>())).unwrap();
+        let control = engine.control();
+        let tester =
+            Tester::new(move |model| Box::new(Fake(control.clone(), Arc::default(), Some(model))));
+        let traced = Arc::new(Mutex::new(Vec::new()));
+        let heard = traced.clone();
+        let server = DevServer::start("127.0.0.1:0".parse().unwrap(), "bc", None, move |event| {
+            if let ClientEvent::Trace { items } = event {
+                heard.lock().unwrap().extend(items);
+            }
+        })
+        .unwrap();
+        server.test_session();
+        server.set_test_trace(true);
+        let (tests, (set_up, is_set_up)) = (tester.clone(), std::sync::mpsc::channel());
+        let client = DevClient::start(
+            format!("ws://{}{WS_PATH}", server.local_addr()),
+            HostInfo {
+                device: "tester".into(),
+                platform: HostPlatform::MacOs,
+                bytecode_version: "bc".into(),
+                ui_sets: Vec::new(),
+                tests: true,
+            },
+            move |event| {
+                let setup = matches!(event, DevEvent::TestSetup { .. });
+                tests.event(event);
+                if setup {
+                    let _ = set_up.send(());
+                }
+            },
+        )
+        .unwrap();
+        // The session started and no client is set.
+        is_set_up.recv_timeout(Duration::from_secs(10)).unwrap();
+        let model = tester.model().expect("the session's model");
+        std::thread::spawn(move || {
+            while let Ok(batch) = batches.recv() {
+                model.apply(&batch);
+            }
+        });
+        let client = Arc::new(client);
+        let (late, setting) = (tester.clone(), client.clone());
+        let setting = std::thread::spawn(move || {
+            // Past the app's first batch and the step's arrival.
+            std::thread::sleep(Duration::from_millis(100));
+            late.set_client(&setting);
+        });
+        assert_eq!(
+            server.step(
+                TestStep::Ready { timeout_ms: 5000 },
+                Duration::from_secs(10)
+            ),
+            Ok(serde_json::Value::Null)
+        );
+        assert!(
+            !traced.lock().unwrap().is_empty(),
+            "the first batch's trace"
+        );
+        setting.join().unwrap();
         drop(engine);
     }
 }

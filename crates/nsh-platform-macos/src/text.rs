@@ -1,7 +1,13 @@
 //! CoreText text engine: typesets on the engine thread, draws on the main
 //! thread from finished `CTLine`s, so every text is laid out once.
 
-use std::{cell::RefCell, ffi::c_void, ops::Range, ptr::NonNull};
+use std::{
+    cell::RefCell,
+    ffi::c_void,
+    ops::Range,
+    ptr::NonNull,
+    sync::atomic::{AtomicU32, Ordering},
+};
 
 use nsh_core::{
     Affinity, AttributedText, Bounds, Color, EllipsizeMode, FamilyName, FontFamily, Point, Points,
@@ -75,6 +81,17 @@ impl FontCache {
     fn clear(&self) {
         self.fonts.borrow_mut().clear();
     }
+}
+
+/// Fonts registered in the process so far ([`fonts_registered`]).
+static FONTS_REGISTERED: AtomicU32 = AtomicU32::new(0);
+
+/// Changes whenever the app registers a font: a family may resolve to
+/// another font from then on, so fonts and lines made from family names
+/// before (the canvas's, which draws on another thread than the engine
+/// that registers) are made again.
+pub(crate) fn fonts_registered() -> u32 {
+    FONTS_REGISTERED.load(Ordering::Relaxed)
 }
 
 pub(crate) fn make_font(style: &ResolvedTextStyle) -> CFRetained<CTFont> {
@@ -1262,6 +1279,7 @@ impl TextEngine for CoreTextEngine {
         };
         // Fonts resolve differently now (a family may have been missing).
         self.fonts.clear();
+        FONTS_REGISTERED.fetch_add(1, Ordering::Relaxed);
         if ok {
             return Ok(());
         }
@@ -2586,16 +2604,22 @@ pub(crate) fn selection_up(view: &crate::view::NshView) -> bool {
 }
 
 /// A key went down: Cmd+C copies the selection, Escape clears it, Cmd+A
-/// selects all of the last pressed selectable text. True if it was
-/// handled.
+/// selects all of the last pressed selectable text, and Shift with an arrow
+/// key, Home or End extends the selection of the selectable view last
+/// pressed ([`extend_key`]). True if it was handled.
 pub(crate) fn selection_key(
-    surface: &crate::surface::Surface,
+    surface: &std::rc::Rc<crate::surface::Surface>,
     event: &objc2_app_kit::NSEvent,
 ) -> bool {
     use objc2_app_kit::NSEventModifierFlags;
     let command = event
         .modifierFlags()
         .contains(NSEventModifierFlags::Command);
+    if let Some((movement, direction)) = extend_key(event)
+        && crate::selectable_view::extend_by_key(surface, movement, direction)
+    {
+        return true;
+    }
     match crate::input::shortcut_key(event) {
         Some('c') if command => copy(surface),
         Some('a') if command => select_all(surface),
@@ -2611,6 +2635,51 @@ pub(crate) fn selection_key(
     }
 }
 
+/// How a key extends a selection, as `NSTextView`'s standard key bindings
+/// do (the `…AndModifySelection:` actions): Shift+Left / Right by a
+/// character, with Option by a word, with Command to the line's edge;
+/// Shift+Up / Down by a line, with Option to the paragraph's edge, with
+/// Command to the document's, as Shift+Home / End go. `None` for other
+/// keys, and with Control (Mission Control's spaces).
+fn extend_key(
+    event: &objc2_app_kit::NSEvent,
+) -> Option<(
+    nsh_core::selection::Movement,
+    nsh_core::selection::Direction,
+)> {
+    use nsh_core::selection::{Direction, Movement};
+    use objc2_app_kit::NSEventModifierFlags;
+    const HOME: u16 = 115;
+    const END: u16 = 119;
+    const LEFT: u16 = 123;
+    const RIGHT: u16 = 124;
+    const DOWN: u16 = 125;
+    const UP: u16 = 126;
+    let flags = event.modifierFlags();
+    if !flags.contains(NSEventModifierFlags::Shift) || flags.contains(NSEventModifierFlags::Control)
+    {
+        return None;
+    }
+    let command = flags.contains(NSEventModifierFlags::Command);
+    let option = flags.contains(NSEventModifierFlags::Option);
+    let (code, direction) = match event.keyCode() {
+        code @ (HOME | LEFT | UP) => (code, Direction::Backward),
+        code @ (END | RIGHT | DOWN) => (code, Direction::Forward),
+        _ => return None,
+    };
+    let movement = match (code, command, option) {
+        (HOME | END, false, false) => Movement::Document,
+        (LEFT | RIGHT, false, false) => Movement::Character,
+        (LEFT | RIGHT, false, true) => Movement::Word,
+        (LEFT | RIGHT, true, false) => Movement::LineEdge,
+        (UP | DOWN, false, false) => Movement::Line,
+        (UP | DOWN, false, true) => Movement::Paragraph,
+        (UP | DOWN, true, false) => Movement::Document,
+        _ => return None,
+    };
+    Some((movement, direction))
+}
+
 /// Copies the selection to the general pasteboard (the Edit menu's Copy).
 /// False if there is none.
 pub(crate) fn copy(surface: &crate::surface::Surface) -> bool {
@@ -2623,13 +2692,29 @@ pub(crate) fn write_selection(
     surface: &crate::surface::Surface,
     board: &objc2_app_kit::NSPasteboard,
 ) -> bool {
-    let Some(text) = selection_text(surface) else {
+    // A selectable view's selection also goes as HTML, keeping its bold,
+    // italic and links in a rich text editor.
+    let Some((text, html)) = surface.selection.area.copy().or_else(|| {
+        surface
+            .selection
+            .with_range()
+            .and_then(|v| selected_text(&v))
+            .map(|text| (text, None))
+    }) else {
         return false;
     };
     board.clearContents();
-    // SAFETY: an immutable AppKit constant.
-    let kind = unsafe { objc2_app_kit::NSPasteboardTypeString };
+    // SAFETY: immutable AppKit constants.
+    let (kind, kind_html) = unsafe {
+        (
+            objc2_app_kit::NSPasteboardTypeString,
+            objc2_app_kit::NSPasteboardTypeHTML,
+        )
+    };
     board.setString_forType(&objc2_foundation::NSString::from_str(&text), kind);
+    if let Some(html) = html {
+        board.setString_forType(&objc2_foundation::NSString::from_str(&html), kind_html);
+    }
     true
 }
 
