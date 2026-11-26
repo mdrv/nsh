@@ -65,6 +65,19 @@ only table, so ours is dropped. The three remaining patches survived; the
 (`pan_move` now reports through `pan_payload` with the pointer, so it keeps
 velocity).
 
+**2026-11-26: merged upstream/main (the v0.7.1 line, 222 commits).**
+Two conflicts. `README.md` again (kept the banner). New:
+`nsh-platform-linux/Cargo.toml` — upstream replaced the GStreamer crate
+dependencies with a run-time-loaded `libloading` (`src/gst.rs`, the
+`sound` feature now lists `dep:libloading`); the fork kept
+`gtk4-layer-shell` and took upstream's `libloading` line. The three
+patches survived unharmed: upstream never touched `image.rs` and its
+`input.rs` changes (`set_cursor`, `touchpad_hold`) sit outside the pan
+plumbing, and `layer.rs` stays fork-only (the `layer::sync` call moved to
+`window.rs:1025`). The compat checker's checkout still carries its
+uncommitted `nsh_has_pan_move` patch; `cargo xtask compat` uses the dirty
+checkout as-is.
+
 ## Patches
 
 ### linux: overlay windows on Wayland's layer shell (674350bf, pushed)
