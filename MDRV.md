@@ -141,10 +141,22 @@ Patches sections.
 
 ## Branch policy
 
-`layer-shell` carries the patches and is the fork's working line; push to
+`linux+android` is the fork's working line and the repo's default branch:
+it carries the patches and every Linux/Android fix, synced to upstream
+main. `windows` sits on the same base with the Windows-only picks
+(rebuilt on `linux+android`, force-pushed when refreshed). Push to
 `origin` only when work has soaked. Sync with upstream:
 
     git fetch upstream && git merge upstream/main
+
+Retired with the 2026-11-30 branch cleanup: the old `main` (a stale
+upstream snapshot), the pre-cleanup `linux` (its only real fix, the
+colored SVG tray icon, was cherry-picked as d741112f2), and
+`mdrv-oq/tray-api` — all four of its commits (core `host_call`, the
+android standalone host, the `nsh/host` answers, the dispatch log) were
+absorbed by upstream's v0.7 line (`host_call`/`host_call_with`/
+`on_host_event` prelude exports, the android `nsh/host` channel and
+`Limits::standalone()`), so no pick was needed.
 
 Keep patches minimal, independent and re-submit upstream when feasible;
 drop them from this file when they land. Eval notes and benchmarks live
