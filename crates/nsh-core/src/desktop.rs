@@ -30,8 +30,8 @@ pub use login_item::{LaunchAtLoginError, LoginItemBackend, LoginItemStatus};
 pub use window::{
     Backdrop, CloseReason, MainWindowOptions, OpenWindow, ProgressState, ResizeEdge, SizeToContent,
     TitleBarOptions, WindowAnchor, WindowAttributes, WindowBackend, WindowCloseCause,
-    WindowControl, WindowEvent, WindowKind, WindowMode, WindowOptions, WindowPointerEvents,
-    WindowPosition, WindowProgress, WindowRequest, Workspaces,
+    WindowControl, WindowEvent, WindowExclusiveZone, WindowKind, WindowLayerKeyboard, WindowMode,
+    WindowOptions, WindowPointerEvents, WindowPosition, WindowProgress, WindowRequest, Workspaces,
 };
 pub use window_state::{Display, DisplayId, WindowPlacement, WindowState, notch};
 
@@ -290,6 +290,9 @@ pub enum WindowLevel {
     /// the current z-order (later activation can raise the window).
     #[prop(rename = "desktopIcon")]
     DesktopIcon,
+    /// The desktop's own level, under every window: a wallpaper (Wayland's
+    /// background layer); elsewhere the desktop icon level.
+    Desktop,
 }
 
 /// Whether a window has the system's frame (its `frame`).

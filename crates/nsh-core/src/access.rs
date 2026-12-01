@@ -1946,11 +1946,12 @@ const WINDOW_KINDS: [(&str, crate::desktop::WindowKind); 5] = [
     ("overlay", crate::desktop::WindowKind::Overlay),
 ];
 
-const WINDOW_LEVELS: [(&str, crate::desktop::WindowLevel); 4] = [
+const WINDOW_LEVELS: [(&str, crate::desktop::WindowLevel); 5] = [
     ("normal", crate::desktop::WindowLevel::Normal),
     ("floating", crate::desktop::WindowLevel::Floating),
     ("aboveDock", crate::desktop::WindowLevel::AboveDock),
     ("desktopIcon", crate::desktop::WindowLevel::DesktopIcon),
+    ("desktop", crate::desktop::WindowLevel::Desktop),
 ];
 
 fn window_kind_name(kind: crate::desktop::WindowKind) -> &'static str {
@@ -1984,7 +1985,7 @@ fn windows_grant(grant: &Map<String, Value>) -> Result<WindowsGrant, String> {
         for name in strings(levels, "capabilities.windows.levels")? {
             let Some((_, level)) = WINDOW_LEVELS.iter().find(|(n, _)| *n == name) else {
                 return Err(format!(
-                    "capabilities.windows.levels: unknown level `{name}` (normal, floating, aboveDock or desktopIcon)"
+                    "capabilities.windows.levels: unknown level `{name}` (normal, floating, aboveDock, desktopIcon or desktop)"
                 ));
             };
             out.levels.push(*level);
@@ -2540,8 +2541,8 @@ impl Access {
     }
 
     /// Leaves out of `attributes` what the app's capabilities do not grant
-    /// a window (an ungranted level, click-through without `overlay`) and
-    /// returns their
+    /// a window (an ungranted level, click-through or an exclusive keyboard
+    /// without `overlay`) and returns their
     /// names, for a warning. Without a `windows` grant only the defaults
     /// remain; no window is privileged.
     pub fn deny_window_attributes(
@@ -2566,6 +2567,12 @@ impl Access {
         if attributes.passes_pointer() && !grant(&|w| w.overlay) {
             attributes.pointer_events = None;
             denied.push("pointerEvents");
+        }
+        if attributes.layer_keyboard == Some(crate::desktop::WindowLayerKeyboard::Exclusive)
+            && !grant(&|w| w.overlay)
+        {
+            attributes.layer_keyboard = None;
+            denied.push("layerKeyboard");
         }
         denied
     }
@@ -2785,6 +2792,26 @@ mod tests {
         assert_eq!(limited.deny_window_attributes(&mut asked), ["level"]);
         assert_eq!(asked.title.as_deref(), Some("Notes"));
         assert_eq!(asked.level, None);
+        // An exclusive keyboard is an overlay's power, and `desktop` names
+        // the wallpaper's level.
+        let keyboard = crate::desktop::WindowLayerKeyboard::Exclusive;
+        let mut grab = WindowAttributes {
+            layer_keyboard: Some(keyboard),
+            ..Default::default()
+        };
+        assert_eq!(limited.deny_window_attributes(&mut grab), ["layerKeyboard"]);
+        assert_eq!(grab.layer_keyboard, None);
+        grab.layer_keyboard = Some(keyboard);
+        assert!(overlay.deny_window_attributes(&mut grab).is_empty());
+        let wallpaper = WindowAttributes {
+            level: Some(WindowLevel::Desktop),
+            ..Default::default()
+        };
+        assert!(
+            declared(r#"{"windows":{"levels":["desktop"]}}"#)
+                .check_window(WindowKind::Normal, &wallpaper, 0)
+                .is_ok()
+        );
     }
 
     #[test]

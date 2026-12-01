@@ -520,7 +520,7 @@ fn level_order(level: WindowLevel) -> HWND {
     match level {
         WindowLevel::Normal => HWND_NOTOPMOST,
         WindowLevel::Floating | WindowLevel::AboveDock => HWND_TOPMOST,
-        WindowLevel::DesktopIcon => HWND_BOTTOM,
+        WindowLevel::DesktopIcon | WindowLevel::Desktop => HWND_BOTTOM,
     }
 }
 

@@ -75,7 +75,7 @@ mod mac {
             // Above the Dock (20) and the menu bar (24): the status level.
             WindowLevel::AboveDock => 25,
             // `CGWindowLevelForKey(kCGDesktopIconWindowLevelKey)`.
-            WindowLevel::DesktopIcon => -2_147_483_603,
+            WindowLevel::DesktopIcon | WindowLevel::Desktop => -2_147_483_603,
             #[allow(unreachable_patterns)]
             _ => 0,
         }

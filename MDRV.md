@@ -80,16 +80,64 @@ checkout as-is.
 
 ## Patches
 
-### linux: overlay windows on Wayland's layer shell (674350bf, pushed)
+### linux + core: windows on Wayland's layer shell (674350bf, extended 2026-11-30)
 
-Overlays (toasts, popups, HUD) anchor through the compositor's layer shell
-instead of stacking ordinary windows. Verified on Hyprland 0.57: glass HUD
-on overlay (layer 3), bar on level 2, anchor math exact. Hyprland 0.57
-configures binds in Lua (`hl.bind` in `hyprland.lua`); `hyprctl keyword
-bind` is "unknown request" and `wtype`'s virtual keyboard does not fire
-compositor binds. Survived the merge untouched except the
-`gtk4-layer-shell` dep line (upstream made gstreamer optional in the same
-section; both kept).
+_Why._ A bar, a panel, an on-screen keyboard or a wallpaper is not a window
+the window manager places. It is a layer surface: the compositor anchors it
+to the screen's edges, stacks it above or below every window, and keeps the
+other windows clear of it. GTK cannot open one; `gtk4-layer-shell` can, and
+only for a window it initializes before that window is realized. Upstream
+has no layer-shell code (no `layer_shell`, `zwlr_layer` or `layer-shell`
+anywhere).
+
+_What._ A window with a `screenAnchor`, or at `aboveDock`, becomes a layer
+surface when it opens:
+
+- `screenAnchor` is a set of edges, all sixteen named (`top`, `bottomLeft`,
+  `fullBottom`, `leftRight`, `all`...). Before: ten fixed anchors and no
+  edge strip, so a full-width bar could not be expressed.
+- `exclusiveZone`: `none` (the default, as before) or `auto`, the window's
+  size plus its margin.
+- `layerNamespace`: the compositor's layer rules select by it; the window's
+  id by default (before: every surface was `nsh`).
+- `layerKeyboard`: `auto` (none when `focusable` is false, else on demand),
+  `none`, `onDemand` or `exclusive` (which needs `windows.overlay`).
+- `level`: `aboveDock` is the overlay layer, `desktopIcon` the bottom one,
+  `desktop` (new) the background one, the rest the top one. Before: top and
+  overlay only.
+- `display` selects the output.
+- Sizing. On Linux, an anchored window that the app gave neither a size nor
+  `sizeToContent` fits its content along the edges it is not stretched on,
+  and the platform gives no default size on a stretched or fitted axis.
+  Before, GTK measured an nsh root at nothing, so such a surface came out
+  200 px, or took the launch size of a plain window.
+
+_Verified_ on Hyprland 0.57.2 (the spike in `/g/nsh-layer-test`): a bar
+1920x36 at the bottom, a 48 px strip on the left, a popup along the top, a
+pill in a corner and a surface on the background level, each where its
+anchors say; the bar and the strip reserved 36 and 48 px; fourteen
+open/close cycles without an error. Through `nsh run`, an `overlay` window
+280x94 at the bottom right above the other windows, and the bar with
+`layerKeyboard: "exclusive"` receiving what `wtype` typed in a focused
+view. Two surfaces that both reserve room and meet in a corner leave it to
+whichever mapped last, and a surface that reserves nothing is placed in
+the room the others left. The other platforms compile `desktop` as their
+desktop-icon level and were not built here.
+
+_Not yet._ An output leaving while a window is on it. The compositor then
+closes the layer surface, and `gtk4-layer-shell` 1.3 forwards that as a
+close request only when asked (`set_respect_close`, behind the crate's
+`v1_3` feature, which needs the 1.3 library to build). Unasked, no close
+request reaches the window and the app hears nothing. The check needs a
+second output: a session configured in Lua cannot enable a headless one at
+runtime.
+
+- _upstream?_ yes: one `WindowLevel` variant, three window attributes and
+  anchors as edge sets. The sizing rule is Linux-only in the core.
+- _ci?_ upstream's runners have no `libgtk4-layer-shell`, so its own
+  scheduled workflows (they run on this fork's default branch every
+  three hours) cannot build the dependency. They are disabled on the
+  fork; running them again needs a CI patch that installs the library.
 
 ### linux: stale picture behind a reloading image (87f1ab4)
 

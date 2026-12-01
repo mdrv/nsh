@@ -3171,7 +3171,7 @@ impl<M: TextEngine> Core<M> {
     /// on the displays there are.
     fn window_command(&mut self, id: NodeId, command: crate::desktop::DesktopCommand) {
         use crate::desktop::{
-            DesktopCommand, WindowPlacement, WindowRequest,
+            DesktopCommand, SizeToContent, WindowAnchor, WindowPlacement, WindowRequest,
             window::{WindowRecord, placement_key},
         };
         match command {
@@ -3214,6 +3214,7 @@ impl<M: TextEngine> Core<M> {
             }
             DesktopCommand::OpenWindow(mut open) => {
                 let options = &mut open.options;
+                let sized = options.default_size.is_some();
                 // `Window.open` checked it already and threw; this guards
                 // every other way in.
                 let open_now = self
@@ -3256,6 +3257,28 @@ impl<M: TextEngine> Core<M> {
                                 Some(crate::desktop::WindowPosition::At(state.bounds.origin));
                         }
                     }
+                }
+                // On Linux a window anchored to the screen's edges is a layer
+                // surface, which the compositor stretches along them. Along
+                // the others it is its content's when the app gives neither a
+                // size nor `sizeToContent`: GTK measures a root at nothing.
+                if self.components.environment.os == crate::platform::Os::Linux
+                    && !sized
+                    && options.attributes.size_to_content.is_none()
+                    && let Some(anchor) = options
+                        .attributes
+                        .screen_anchor
+                        .flatten()
+                        .filter(|anchor| *anchor != WindowAnchor::None)
+                {
+                    let across = anchor.has(WindowAnchor::Left) && anchor.has(WindowAnchor::Right);
+                    let along = anchor.has(WindowAnchor::Top) && anchor.has(WindowAnchor::Bottom);
+                    options.attributes.size_to_content = match (across, along) {
+                        (false, false) => Some(SizeToContent::Both),
+                        (true, false) => Some(SizeToContent::Height),
+                        (false, true) => Some(SizeToContent::Width),
+                        (true, true) => None,
+                    };
                 }
                 // A released app's implicit first window is the main window
                 // it always had, not one of its own: no grant to check.

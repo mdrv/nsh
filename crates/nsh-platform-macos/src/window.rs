@@ -1029,7 +1029,8 @@ fn ns_level(level: WindowLevel) -> isize {
         WindowLevel::Floating => NSFloatingWindowLevel,
         // Above the Dock and the menu bar.
         WindowLevel::AboveDock => NSStatusWindowLevel,
-        WindowLevel::DesktopIcon => kCGDesktopIconWindowLevel as isize,
+        // The desktop's level is the icons'; a wallpaper under every window.
+        WindowLevel::DesktopIcon | WindowLevel::Desktop => kCGDesktopIconWindowLevel as isize,
     }
 }
 
@@ -1044,7 +1045,7 @@ fn collection_behavior(
     // A desktop widget is a part of the desktop, not a window: it sits on
     // every space, Mission Control does not list it (it could never be
     // raised above normal windows anyway) and Cmd+` cycles past it.
-    if level == WindowLevel::DesktopIcon {
+    if matches!(level, WindowLevel::DesktopIcon | WindowLevel::Desktop) {
         return NSWindowCollectionBehavior::Stationary
             | NSWindowCollectionBehavior::CanJoinAllSpaces
             | NSWindowCollectionBehavior::IgnoresCycle;

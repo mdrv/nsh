@@ -555,12 +555,24 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         window.set_transient_for(Some(parent));
     }
     window.set_modal(options.modal && parent.is_some());
-    let content = open
+    let asked = open
         .placement
         .map(|p| p.bounds.size)
-        .or(options.default_size)
-        .unwrap_or(size(Points(DEFAULT_SIZE.0), Points(DEFAULT_SIZE.1)));
-    window.set_default_size(pixels(content.width.0), pixels(content.height.0));
+        .or(options.default_size);
+    let asked_pixels = asked.map(|s| (pixels(s.width.0), pixels(s.height.0)));
+    // A layer surface is the screen's along its edges and its content's
+    // elsewhere, unless the app sized it; the launch size is a plain
+    // window's.
+    let given = options
+        .default_size
+        .map(|s| (pixels(s.width.0), pixels(s.height.0)));
+    let fallback = (pixels(DEFAULT_SIZE.0), pixels(DEFAULT_SIZE.1));
+    let (width, height) = if crate::layer::asks(&options.attributes) && crate::layer::supported() {
+        crate::layer::default_size(&options.attributes, given, fallback)
+    } else {
+        asked_pixels.unwrap_or(fallback)
+    };
+    window.set_default_size(width, height);
     let mode = open
         .placement
         .map(|p| p.mode)
@@ -604,13 +616,23 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
             }),
         },
     );
+    // What its layer surface is named and placed by; before its attributes.
+    crate::layer::place(
+        &window,
+        crate::layer::Placement {
+            id: options.id.clone(),
+            display: options.display,
+        },
+    );
     set_attributes(surface, id, &options.attributes);
     if surface.fps_window().is_none() {
         surface.fps_follow(Some((window.upcast_ref(), &overlay_of(surface, id))));
     }
     // The root is laid out at the window's size before it shows (the
-    // allocation corrects it once mapped).
-    resize(surface, view, content.width.0, content.height.0);
+    // allocation corrects it once mapped): what the app asked, or the
+    // usual, since a layer surface only learns its own when mapped.
+    let initial = asked.unwrap_or(size(Points(DEFAULT_SIZE.0), Points(DEFAULT_SIZE.1)));
+    resize(surface, view, initial.width.0, initial.height.0);
     // Its scale is the app's `pixelRatio()` while it is the primary window.
     let weak = Rc::downgrade(surface);
     view.connect_scale_factor_notify(move |_| {
@@ -1021,7 +1043,16 @@ fn apply(
     if let Some(progress) = &diff.progress {
         launcher_progress(surface, *progress);
     }
-    if diff.screen_anchor.is_some() || diff.screen_margin.is_some() || diff.level.is_some() {
+    let layer = [
+        diff.screen_anchor.is_some(),
+        diff.screen_margin.is_some(),
+        diff.exclusive_zone.is_some(),
+        diff.layer_namespace.is_some(),
+        diff.layer_keyboard.is_some(),
+        diff.level.is_some(),
+        diff.focusable.is_some(),
+    ];
+    if layer.into_iter().any(|set| set) {
         crate::layer::sync(window, full);
     }
 }
@@ -2304,7 +2335,7 @@ fn monitor_id(monitor: &gdk::Monitor) -> DisplayId {
 }
 
 /// The monitor of display `id`.
-fn monitor(id: DisplayId) -> Option<gdk::Monitor> {
+pub(crate) fn monitor(id: DisplayId) -> Option<gdk::Monitor> {
     let display = gdk::Display::default()?;
     let monitors = display.monitors();
     (0..monitors.n_items())

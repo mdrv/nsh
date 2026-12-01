@@ -206,16 +206,20 @@ Each platform shows a kind as its own windows of that role: an `NSPanel` on macO
 | | `activate` | It activates the app and takes the focus when it opens or shows. |
 | Closing | `closeOnPress` | A press of its close button or the close key closes it at once (`true`, the default); `false`: the app hears `closePress` and closes it when it decides ([Closing](#closing)). |
 | | `closeOnEscape`, `closeOnBlur` | Escape, or losing the focus, closes it. |
-| Layering | `level` | `"normal"`, `"floating"` (above normal windows), `"aboveDock"` (above the Dock and the taskbar) or `"desktopIcon"` (macOS's desktop icon level, on every space; on Windows, the bottom of the z-order). |
+| Layering | `level` | `"normal"`, `"floating"` (above normal windows), `"aboveDock"` (above the Dock and the taskbar), `"desktopIcon"` (macOS's desktop icon level, on every space; on Windows, the bottom of the z-order) or `"desktop"` (the wallpaper's level: Wayland's background layer; elsewhere the same as `"desktopIcon"`). |
 | | `taskbar` | It has a taskbar button (Windows). |
 | | `workspaces` | `"current"` or `"all"`: the workspaces (macOS's spaces) it shows on. |
 | | `pointerEvents` | `"auto"`, or `"none"`: clicks pass through it to what is below. Needs the `windows` capability's `overlay`. |
+| Screen | `screenAnchor`, `screenMargin` | It is anchored to the screen's edges: `"top"`, `"bottom"`, `"left"`, `"right"`, a corner (`"bottomLeft"`), a whole edge (`"fullBottom"`), `"topBottom"`, `"leftRight"` or `"all"`. `screenMargin` is `{ width, height }` in points: `width` from the left and right edges, `height` from the top and bottom ones. On Wayland, with the layer shell, the compositor places it and it shows on every workspace. Elsewhere it is a hint the platform ignores. Between the edges it is stretched on, it is as large as the screen. Along the others it takes its content's size, unless you give the window a size or set `sizeToContent`. |
+| | `exclusiveZone` | `"none"` (the default), or `"auto"`: the compositor keeps other windows clear of it, by its size and margin. Linux. |
+| | `layerNamespace` | A name for the compositor's layer rules. The window's id by default. Linux. |
+| | `layerKeyboard` | `"auto"` (the default: the keyboard when `focusable` is set and the user clicks it), `"none"`, `"onDemand"` or `"exclusive"` (the keyboard whenever it shows; needs the `windows` capability's `overlay`). Linux. |
 | Look | `transparent` | Its background is transparent: the app's views are all it shows. |
 | | `backdrop` | The system's material behind its content: `"none"`, `"window"`, `"sidebar"`, `"popover"` or `"hud"`. Each platform maps them to its own (macOS's visual effect materials, Windows 11's Mica and Acrylic). |
 | | `shadow` | The system's shadow around it. |
 | Taskbar | `progress` | `{ value?, state? }` or `null`: progress on its taskbar button or the Dock's icon; `value` from 0 to 1, `state` `"normal"`, `"indeterminate"`, `"paused"` or `"error"`. |
 
-An attribute a platform's windows do not have is kept and has no effect there: the window manager on Linux places and stacks windows itself, so positions, levels and `taskbar` are its.
+An attribute a platform's windows do not have is kept and has no effect there: the window manager on Linux places and stacks windows itself, so positions, levels and `taskbar` are its. A window with `screenAnchor` is the exception: on Wayland it is a layer surface, which the compositor places, stacks and keeps other windows clear of.
 
 ### currentWindow
 

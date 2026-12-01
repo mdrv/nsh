@@ -46,32 +46,124 @@ pub enum WindowKind {
 
 /// Which screen edges a window is anchored to (TS `WindowAnchor`): on
 /// Wayland the window becomes a layer surface the compositor pins to the
-/// screen's edges, over every workspace. An edge pair of opposite sides
-/// stretches it, perpendicular sides pin it to a corner. Elsewhere, and
-/// without the compositor's layer shell, it is a hint the platform ignores.
+/// screen's edges, over every workspace. Opposite anchored edges stretch
+/// it between them, perpendicular ones pin it to a corner, and anchors
+/// combine with `|` (`WindowAnchor::Bottom | WindowAnchor::Left` is
+/// `WindowAnchor::BottomLeft`). Elsewhere, and without the compositor's
+/// layer shell, it is a hint the platform ignores.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, PropEnum)]
+#[repr(u8)]
 pub enum WindowAnchor {
     /// The compositor places it (the default).
     #[default]
-    None,
+    None = 0,
     /// A bar or widget docked at the top edge.
-    Top,
+    Top = 1,
     /// Docked at the bottom edge.
-    Bottom,
+    Bottom = 2,
     /// Docked at the left edge.
-    Left,
+    Left = 4,
     /// Docked at the right edge.
-    Right,
+    Right = 8,
     /// Pinned to the top left corner.
-    TopLeft,
+    TopLeft = 5,
     /// Pinned to the top right corner.
-    TopRight,
+    TopRight = 9,
     /// Pinned to the bottom left corner.
-    BottomLeft,
+    BottomLeft = 6,
     /// Pinned to the bottom right corner.
-    BottomRight,
+    BottomRight = 10,
+    /// Stretched from the top edge to the bottom one, of its own width.
+    TopBottom = 3,
+    /// Stretched from the left edge to the right one, of its own height.
+    LeftRight = 12,
+    /// Along the whole top edge.
+    FullTop = 13,
+    /// Along the whole bottom edge.
+    FullBottom = 14,
+    /// Along the whole left edge.
+    FullLeft = 7,
+    /// Along the whole right edge.
+    FullRight = 11,
     /// Stretched across the screen, anchored to all four edges.
-    All,
+    All = 15,
+}
+
+impl WindowAnchor {
+    /// The edges it is anchored to, one bit each: top 1, bottom 2, left 4,
+    /// right 8.
+    pub(crate) fn bits(self) -> u8 {
+        self as u8
+    }
+
+    /// The anchor of exactly these edges ([`Self::bits`]).
+    pub(crate) fn from_bits(bits: u8) -> Option<Self> {
+        const BY_BITS: [WindowAnchor; 16] = [
+            WindowAnchor::None,
+            WindowAnchor::Top,
+            WindowAnchor::Bottom,
+            WindowAnchor::TopBottom,
+            WindowAnchor::Left,
+            WindowAnchor::TopLeft,
+            WindowAnchor::BottomLeft,
+            WindowAnchor::FullLeft,
+            WindowAnchor::Right,
+            WindowAnchor::TopRight,
+            WindowAnchor::BottomRight,
+            WindowAnchor::FullRight,
+            WindowAnchor::LeftRight,
+            WindowAnchor::FullTop,
+            WindowAnchor::FullBottom,
+            WindowAnchor::All,
+        ];
+        BY_BITS.get(bits as usize).copied()
+    }
+
+    /// Whether it is anchored to the edge `edge`, one of `Top`, `Bottom`,
+    /// `Left` and `Right`.
+    pub fn has(self, edge: WindowAnchor) -> bool {
+        self.bits() & edge.bits() != 0
+    }
+}
+
+/// The edges of both anchors: `WindowAnchor::Bottom |
+/// WindowAnchor::Left` is `WindowAnchor::BottomLeft`.
+impl std::ops::BitOr for WindowAnchor {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self {
+        Self::from_bits(self.bits() | rhs.bits()).expect("the edges of two anchors are an anchor")
+    }
+}
+
+/// How much room the other windows leave for a window anchored to the
+/// screen's edges (TS `WindowExclusiveZone`; Wayland's layer shell).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, PropEnum)]
+pub enum WindowExclusiveZone {
+    /// None: windows may cover it (the default).
+    #[default]
+    None,
+    /// Its extent along the anchored edges, with their gaps: the other
+    /// windows are placed beside it.
+    Auto,
+}
+
+/// How a window anchored to the screen's edges takes the keyboard (TS
+/// `WindowLayerKeyboard`; Wayland's layer shell).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, PropEnum)]
+pub enum WindowLayerKeyboard {
+    /// As its `focusable` says: never when it is not focusable, else on
+    /// demand (the default).
+    #[default]
+    Auto,
+    /// Never.
+    None,
+    /// On demand: the compositor gives it the keyboard once the user
+    /// interacts with it, until another surface takes the focus back.
+    OnDemand,
+    /// Always: every key is its own, whatever else was pressed, until it
+    /// closes.
+    Exclusive,
 }
 
 /// A window's mode (TS `WindowMode`). Minimized is apart from it: a
@@ -513,14 +605,25 @@ attributes! {
     /// How high it floats.
     level: WindowLevel = "level", plain;
     /// The screen edges it is anchored to (Wayland's layer shell; elsewhere
-    /// a hint): a window of the `overlay` kind becomes a surface the
-    /// compositor pins over every workspace, opposite anchored edges
-    /// stretch it, perpendicular ones pin it to a corner.
+    /// a hint): the window becomes a surface the compositor pins there
+    /// over every workspace; opposite anchored edges stretch it,
+    /// perpendicular ones pin it to a corner. It becomes one when it opens
+    /// anchored.
     screen_anchor: Option<WindowAnchor> = "screenAnchor", nullable;
     /// The gap (points) between it and the anchored edges: the width for
     /// the horizontal ones, the height for the vertical ones. Needs
     /// `screenAnchor`.
     screen_margin: Option<Size<Points>> = "screenMargin", nullable;
+    /// The room the other windows leave along its anchored edges (Wayland's
+    /// layer shell): `none`, or `auto`, its extent there with the gaps.
+    /// Needs `screenAnchor`.
+    exclusive_zone: WindowExclusiveZone = "exclusiveZone", plain;
+    /// The name compositor rules know its layer surface by (Wayland's layer
+    /// shell); unset, the window's id.
+    layer_namespace: Option<String> = "layerNamespace", nullable;
+    /// How it takes the keyboard (Wayland's layer shell): `auto`, as
+    /// `focusable` says, or `none`, `onDemand` or `exclusive`.
+    layer_keyboard: WindowLayerKeyboard = "layerKeyboard", plain;
     /// It shows in the taskbar.
     taskbar: bool = "taskbar", plain;
     /// The workspaces it shows on.
@@ -566,6 +669,9 @@ impl WindowAttributes {
             workspaces: Some(Workspaces::Current),
             screen_anchor: Some(None),
             screen_margin: Some(None),
+            exclusive_zone: Some(WindowExclusiveZone::None),
+            layer_namespace: Some(None),
+            layer_keyboard: Some(WindowLayerKeyboard::Auto),
             pointer_events: Some(WindowPointerEvents::Auto),
             transparent: Some(false),
             backdrop: Some(Backdrop::None),

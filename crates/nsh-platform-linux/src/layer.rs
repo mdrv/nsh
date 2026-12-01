@@ -4,86 +4,202 @@
 //! anchors with `screenAnchor`. Elsewhere — X11, or a compositor without
 //! the protocol — the window stays a plain toplevel and the anchoring
 //! attributes are ignored, like any attribute the platform cannot honor.
+//!
+//! The surface is the attributes': its layer is the window's `level`, its
+//! edges and gaps `screenAnchor` and `screenMargin`, the room the other
+//! windows leave `exclusiveZone`, the keyboard `focusable` and
+//! `layerKeyboard`, and its name for the compositor's rules
+//! `layerNamespace`. Stretched between opposite edges it is the screen's;
+//! along the others it is its content's, which the core fits
+//! (`sizeToContent`) and sends, since GTK measures a root at nothing.
 
 use gtk4 as gtk;
+use gtk4::glib::object::ObjectExt;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 
-use nsh_core::desktop::{WindowAnchor, WindowAttributes, WindowLevel};
+use nsh_core::desktop::{
+    DisplayId, SizeToContent, WindowAnchor, WindowAttributes, WindowExclusiveZone,
+    WindowLayerKeyboard, WindowLevel,
+};
+
+/// What only the window's opening knows and its layer surface is named
+/// and placed by: the app's id of the window, which is the namespace it
+/// takes unless the app sets one, and the display it opens on.
+#[derive(Clone, Default)]
+pub(crate) struct Placement {
+    /// The app's id of the window.
+    pub id: String,
+    /// The display it opens on: the compositor's choice when unset.
+    pub display: Option<DisplayId>,
+}
+
+/// Where a window keeps its [`Placement`].
+const PLACEMENT: &str = "nsh-layer-placement";
+
+/// Remembers `placement` for `window`. Before the window's attributes
+/// are applied, which name its surface.
+pub(crate) fn place(window: &gtk::Window, placement: Placement) {
+    // SAFETY: the key is this module's and this its only write: the value
+    // is a `Placement`, never one of another type.
+    unsafe { window.set_data(PLACEMENT, placement) };
+}
+
+fn placement(window: &gtk::Window) -> Option<Placement> {
+    // SAFETY: only [`place`] writes the key, with a `Placement`.
+    let data = unsafe { window.data::<Placement>(PLACEMENT) }?;
+    // SAFETY: the value lives as long as the window, which is borrowed
+    // here, and is never replaced.
+    Some(unsafe { data.as_ref() }.clone())
+}
+
+/// Whether this display offers the layer shell protocol. The library is
+/// asked once: on X11 every ask logs a critical, and a process keeps one
+/// display.
+pub(crate) fn supported() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(gtk4_layer_shell::is_supported)
+}
 
 /// Makes `window` a layer surface when `a` asks for one, and keeps its
-/// layer, anchors and margins with the attributes. Safe to call again:
-/// the surface is initialized once, before the window is mapped, and the
-/// rest is updated in place.
+/// layer, keyboard, anchors, margins and room with the attributes. Safe to
+/// call again: the surface is initialized once, before the window is
+/// mapped, and the rest is updated in place.
 pub(crate) fn sync(window: &gtk::Window, a: &WindowAttributes) {
-    let anchor = a
-        .screen_anchor
-        .flatten()
-        .filter(|a| *a != WindowAnchor::None);
-    if anchor.is_none() && a.level != Some(WindowLevel::AboveDock) {
+    if !asks(a) {
         return;
     }
     // Without the protocol (X11, a plain Wayland WM) nothing changes.
-    if !gtk4_layer_shell::is_supported() {
+    if !supported() {
         return;
     }
     if !window.is_layer_window() {
         // Must precede the window's realization; [`crate::window::apply`]
         // runs before the first `present` of an app's own window.
         window.init_layer_shell();
-        window.set_namespace(Some("nsh"));
-        // An overlay never takes the keyboard; an anchored window takes it
-        // when the compositor has nothing else for it.
-        window.set_keyboard_mode(if a.focusable == Some(false) {
-            KeyboardMode::None
-        } else {
-            KeyboardMode::OnDemand
-        });
+        if let Some(monitor) = placement(window)
+            .and_then(|p| p.display)
+            .and_then(crate::window::monitor)
+        {
+            window.set_monitor(Some(&monitor));
+        }
     }
-    // `AboveDock` is what an overlay kind's defaults ask for: above
-    // everything, on every workspace. The other levels keep their order.
-    window.set_layer(if a.level == Some(WindowLevel::AboveDock) {
-        Layer::Overlay
-    } else {
-        Layer::Top
-    });
-    let Some(anchor) = anchor else {
-        return;
-    };
+    window.set_layer(layer(a.level));
+    let id = placement(window).map(|p| p.id);
+    let namespace = namespace(a, id.as_deref());
+    // A change remaps the surface: only one that changed is set.
+    if window.namespace().as_deref() != Some(namespace.as_str()) {
+        window.set_namespace(Some(&namespace));
+    }
+    window.set_keyboard_mode(keyboard(a));
+    // `Auto` is the window's extent along its edges, which the library
+    // follows; a fixed `0` is none, and turns the following off.
+    match a.exclusive_zone.unwrap_or_default() {
+        WindowExclusiveZone::None => window.set_exclusive_zone(0),
+        WindowExclusiveZone::Auto => window.auto_exclusive_zone_enable(),
+    }
     let margin = a
         .screen_margin
         .flatten()
         .map(|s| (round(s.width.0), round(s.height.0)))
         .unwrap_or((0, 0));
+    // An unanchored overlay keeps no edge: the compositor centers it.
+    let anchor = a.screen_anchor.flatten().unwrap_or_default();
     for (edge, on, m) in edges(anchor, margin) {
         window.set_anchor(edge, on);
         window.set_margin(edge, m);
     }
-    // A widget's place is its anchor: it never asks the compositor to move
-    // other windows (that is a panel's work, which a plain window does
-    // better).
-    window.set_exclusive_zone(0);
 }
 
-/// The anchors and margins the four edges get: opposite anchored edges
-/// stretch the surface, perpendicular ones pin it to a corner.
+/// Whether `a` asks for a layer surface: anchored, or above the dock
+/// (an overlay kind's level).
+pub(crate) fn asks(a: &WindowAttributes) -> bool {
+    a.screen_anchor
+        .flatten()
+        .is_some_and(|anchor| anchor != WindowAnchor::None)
+        || a.level == Some(WindowLevel::AboveDock)
+}
+
+/// The default size of a window with `a`, given the size the app gave it
+/// (`given`, its `defaultSize`). A layer surface is the screen's along the
+/// edges it is stretched on and its content's along the others (`sizeToContent`,
+/// which the core sends as it lays out), so neither gets a default: one only
+/// adds area the pointer lands on. Elsewhere the app's size counts. Other
+/// windows get `fallback`.
+pub(crate) fn default_size(
+    a: &WindowAttributes,
+    given: Option<(i32, i32)>,
+    fallback: (i32, i32),
+) -> (i32, i32) {
+    if !asks(a) {
+        return given.unwrap_or(fallback);
+    }
+    let anchor = a.screen_anchor.flatten().unwrap_or_default();
+    let (fits_width, fits_height) = match a.size_to_content {
+        Some(SizeToContent::Both) => (true, true),
+        Some(SizeToContent::Width) => (true, false),
+        Some(SizeToContent::Height) => (false, true),
+        _ => (false, false),
+    };
+    let axis = |theirs: bool, given: Option<i32>| {
+        if theirs { -1 } else { given.unwrap_or(-1) }
+    };
+    (
+        axis(
+            fits_width || anchor.has(WindowAnchor::Left) && anchor.has(WindowAnchor::Right),
+            given.map(|size| size.0),
+        ),
+        axis(
+            fits_height || anchor.has(WindowAnchor::Top) && anchor.has(WindowAnchor::Bottom),
+            given.map(|size| size.1),
+        ),
+    )
+}
+
+/// The layer of a window at `level`: `AboveDock` is what an overlay
+/// kind's defaults ask for, above everything; the desktop's levels are
+/// under the other windows, the icons' above the wallpaper's.
+fn layer(level: Option<WindowLevel>) -> Layer {
+    match level {
+        Some(WindowLevel::AboveDock) => Layer::Overlay,
+        Some(WindowLevel::DesktopIcon) => Layer::Bottom,
+        Some(WindowLevel::Desktop) => Layer::Background,
+        _ => Layer::Top,
+    }
+}
+
+/// How `a` takes the keyboard: an overlay never does, an anchored window
+/// does on demand when it is focusable, unless the app says otherwise.
+fn keyboard(a: &WindowAttributes) -> KeyboardMode {
+    match a.layer_keyboard.unwrap_or_default() {
+        WindowLayerKeyboard::OnDemand => KeyboardMode::OnDemand,
+        WindowLayerKeyboard::Exclusive => KeyboardMode::Exclusive,
+        WindowLayerKeyboard::None => KeyboardMode::None,
+        WindowLayerKeyboard::Auto if a.focusable == Some(false) => KeyboardMode::None,
+        WindowLayerKeyboard::Auto => KeyboardMode::OnDemand,
+    }
+}
+
+/// The name the compositor's rules know the surface by: the app's, or
+/// `id`'s. An empty one names nothing, so it is not one.
+fn namespace(a: &WindowAttributes, id: Option<&str>) -> String {
+    a.layer_namespace
+        .as_ref()
+        .and_then(|namespace| namespace.as_deref())
+        .filter(|namespace| !namespace.is_empty())
+        .map_or_else(|| id.unwrap_or("main").to_owned(), str::to_owned)
+}
+
+/// The anchors and margins the four edges get: the edges `anchor` has,
+/// each with its gap, the margin's width for the horizontal ones and its
+/// height for the vertical ones.
 fn edges(anchor: WindowAnchor, margin: (i32, i32)) -> [(Edge, bool, i32); 4] {
     let (h, v) = margin;
-    let (top, bottom, left, right) = match anchor {
-        WindowAnchor::All => (true, true, true, true),
-        WindowAnchor::Top => (true, false, false, false),
-        WindowAnchor::Bottom => (false, true, false, false),
-        WindowAnchor::Left => (false, false, true, false),
-        WindowAnchor::Right => (false, false, false, true),
-        WindowAnchor::TopLeft => (true, false, true, false),
-        WindowAnchor::TopRight => (true, false, false, true),
-        WindowAnchor::BottomLeft => (false, true, true, false),
-        WindowAnchor::BottomRight | WindowAnchor::None => (false, true, false, true),
-    };
+    let has = |edge: WindowAnchor| anchor.has(edge);
     [
-        (Edge::Top, top, v),
-        (Edge::Bottom, bottom, v),
-        (Edge::Left, left, h),
-        (Edge::Right, right, h),
+        (Edge::Top, has(WindowAnchor::Top), v),
+        (Edge::Bottom, has(WindowAnchor::Bottom), v),
+        (Edge::Left, has(WindowAnchor::Left), h),
+        (Edge::Right, has(WindowAnchor::Right), h),
     ]
 }
 
@@ -94,6 +210,11 @@ fn round(v: f32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nsh_core::desktop::WindowKind;
+
+    fn attributes() -> WindowAttributes {
+        WindowAttributes::for_kind(WindowKind::Panel)
+    }
 
     #[test]
     fn anchors_follow_the_edges() {
@@ -104,6 +225,92 @@ mod tests {
         assert!(!bottom[0].1 && !bottom[2].1 && !bottom[3].1);
         let corner = edges(WindowAnchor::BottomRight, (0, 0));
         assert!(corner[1].1 && corner[3].1 && !corner[0].1 && !corner[2].1);
+    }
+
+    #[test]
+    fn an_edge_strip_spans_its_edge() {
+        let bar = WindowAnchor::Bottom | WindowAnchor::Left | WindowAnchor::Right;
+        assert_eq!(
+            edges(bar, (12, 6)),
+            [
+                (Edge::Top, false, 6),
+                (Edge::Bottom, true, 6),
+                (Edge::Left, true, 12),
+                (Edge::Right, true, 12),
+            ]
+        );
+        // An overlay without an anchor keeps no edge.
+        assert!(
+            edges(WindowAnchor::None, (1, 1))
+                .iter()
+                .all(|(_, on, _)| !on)
+        );
+    }
+
+    #[test]
+    fn levels_are_layers() {
+        assert_eq!(layer(Some(WindowLevel::Normal)), Layer::Top);
+        assert_eq!(layer(Some(WindowLevel::Floating)), Layer::Top);
+        assert_eq!(layer(None), Layer::Top);
+        assert_eq!(layer(Some(WindowLevel::AboveDock)), Layer::Overlay);
+        assert_eq!(layer(Some(WindowLevel::DesktopIcon)), Layer::Bottom);
+        assert_eq!(layer(Some(WindowLevel::Desktop)), Layer::Background);
+    }
+
+    #[test]
+    fn the_keyboard_follows_focusable_unless_set() {
+        let mut a = attributes();
+        assert_eq!(keyboard(&a), KeyboardMode::OnDemand);
+        a.focusable = Some(false);
+        assert_eq!(keyboard(&a), KeyboardMode::None);
+        a.layer_keyboard = Some(WindowLayerKeyboard::Exclusive);
+        assert_eq!(keyboard(&a), KeyboardMode::Exclusive);
+        a.layer_keyboard = Some(WindowLayerKeyboard::OnDemand);
+        assert_eq!(keyboard(&a), KeyboardMode::OnDemand);
+        a.focusable = Some(true);
+        a.layer_keyboard = Some(WindowLayerKeyboard::None);
+        assert_eq!(keyboard(&a), KeyboardMode::None);
+    }
+
+    #[test]
+    fn the_namespace_is_the_app_s_or_the_window_s() {
+        let mut a = attributes();
+        assert_eq!(namespace(&a, Some("bar")), "bar");
+        assert_eq!(namespace(&a, None), "main");
+        a.layer_namespace = Some(Some("osk".to_owned()));
+        assert_eq!(namespace(&a, Some("bar")), "osk");
+        a.layer_namespace = Some(Some(String::new()));
+        assert_eq!(namespace(&a, Some("bar")), "bar");
+    }
+
+    #[test]
+    fn a_layer_surface_is_its_content_s_where_it_is_not_stretched() {
+        let fallback = (480, 360);
+        assert_eq!(default_size(&attributes(), None, fallback), fallback);
+        assert_eq!(
+            default_size(&attributes(), Some((300, 200)), fallback),
+            (300, 200)
+        );
+        let mut a = attributes();
+        // A bar across the bottom: the screen's width, its content's height.
+        a.screen_anchor = Some(Some(WindowAnchor::FullBottom));
+        assert_eq!(default_size(&a, None, fallback), (-1, -1));
+        // The app's height counts; the screen's width is the compositor's.
+        assert_eq!(default_size(&a, Some((1920, 36)), fallback), (-1, 36));
+        // A strip down the left: its content's width, the screen's height.
+        a.screen_anchor = Some(Some(WindowAnchor::FullLeft));
+        assert_eq!(default_size(&a, Some((300, 0)), fallback), (300, -1));
+        // A corner is the app's size, or what its content fits.
+        a.screen_anchor = Some(Some(WindowAnchor::BottomLeft));
+        assert_eq!(default_size(&a, Some((200, 100)), fallback), (200, 100));
+        a.size_to_content = Some(SizeToContent::Both);
+        assert_eq!(default_size(&a, Some((200, 100)), fallback), (-1, -1));
+        a.size_to_content = Some(SizeToContent::Height);
+        assert_eq!(default_size(&a, Some((200, 100)), fallback), (200, -1));
+        // An unanchored overlay is its content's.
+        a.screen_anchor = Some(None);
+        a.level = Some(WindowLevel::AboveDock);
+        assert_eq!(default_size(&a, None, fallback), (-1, -1));
     }
 
     #[test]

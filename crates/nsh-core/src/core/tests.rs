@@ -31225,6 +31225,197 @@ mod rust_windows {
         assert_eq!(aside.attributes.title.as_deref(), Some("Aside"));
     }
 
+    /// A bar along the bottom edge: its attributes name the layer surface
+    /// the compositor stretches and keeps the other windows clear of.
+    #[test]
+    fn a_window_is_anchored_to_its_edges_and_keeps_its_room() {
+        use crate::desktop::{
+            SizeToContent, WindowAnchor, WindowExclusiveZone, WindowKind, WindowLayerKeyboard,
+        };
+        #[component]
+        fn Bar() -> impl IntoElement {
+            view().child(window().id("main").content(view)).child(
+                window()
+                    .id("bar")
+                    .attributes(WindowAttributes {
+                        screen_anchor: Some(Some(
+                            WindowAnchor::Bottom | WindowAnchor::Left | WindowAnchor::Right,
+                        )),
+                        screen_margin: Some(Some(size(px(4.0), px(0.0)))),
+                        exclusive_zone: Some(WindowExclusiveZone::Auto),
+                        layer_namespace: Some(Some("bar".to_owned())),
+                        layer_keyboard: Some(WindowLayerKeyboard::None),
+                        ..Default::default()
+                    })
+                    .content(|| view().h(px(40.0))),
+            )
+        }
+        let mut c = core();
+        c.set_environment(crate::element::Environment {
+            os: crate::platform::Os::Linux,
+            ..Default::default()
+        });
+        c.mount_root(&Root::of::<Bar>());
+        let mut commands = window_commands(&c.commit().unwrap());
+        // A window its content opens lands in the next commit.
+        if let Some(next) = c.commit() {
+            commands.extend(window_commands(&next));
+        }
+        let bar = commands
+            .iter()
+            .find_map(|(_, command)| match command {
+                DesktopCommand::OpenWindow(open) if open.options.id == "bar" => {
+                    Some(&open.options.attributes)
+                }
+                _ => None,
+            })
+            .expect("the bar opens");
+        // The union of the edges is the anchor that names them all.
+        assert_eq!(bar.screen_anchor, Some(Some(WindowAnchor::FullBottom)));
+        assert_eq!(
+            bar.screen_anchor.flatten().map(|a| a.js_name()),
+            Some("fullBottom")
+        );
+        assert_eq!(bar.screen_margin, Some(Some(size(px(4.0), px(0.0)))));
+        assert_eq!(bar.exclusive_zone, Some(WindowExclusiveZone::Auto));
+        assert_eq!(bar.exclusive_zone.map(|z| z.js_name()), Some("auto"));
+        assert_eq!(bar.layer_namespace, Some(Some("bar".to_owned())));
+        assert_eq!(bar.layer_keyboard.map(|k| k.js_name()), Some("none"));
+        // Every set of edges is an anchor, and each knows its edges.
+        for bits in 0..=15u8 {
+            assert_eq!(WindowAnchor::from_bits(bits).unwrap().bits(), bits);
+        }
+        assert_eq!(WindowAnchor::from_bits(16), None);
+        // Each named anchor is the union of the edges it names.
+        for (anchor, union) in [
+            (
+                WindowAnchor::TopLeft,
+                WindowAnchor::Top | WindowAnchor::Left,
+            ),
+            (
+                WindowAnchor::TopRight,
+                WindowAnchor::Top | WindowAnchor::Right,
+            ),
+            (
+                WindowAnchor::BottomLeft,
+                WindowAnchor::Bottom | WindowAnchor::Left,
+            ),
+            (
+                WindowAnchor::BottomRight,
+                WindowAnchor::Bottom | WindowAnchor::Right,
+            ),
+            (
+                WindowAnchor::TopBottom,
+                WindowAnchor::Top | WindowAnchor::Bottom,
+            ),
+            (
+                WindowAnchor::LeftRight,
+                WindowAnchor::Left | WindowAnchor::Right,
+            ),
+            (
+                WindowAnchor::FullTop,
+                WindowAnchor::Top | WindowAnchor::LeftRight,
+            ),
+            (
+                WindowAnchor::FullBottom,
+                WindowAnchor::Bottom | WindowAnchor::LeftRight,
+            ),
+            (
+                WindowAnchor::FullLeft,
+                WindowAnchor::Left | WindowAnchor::TopBottom,
+            ),
+            (
+                WindowAnchor::FullRight,
+                WindowAnchor::Right | WindowAnchor::TopBottom,
+            ),
+            (
+                WindowAnchor::All,
+                WindowAnchor::FullTop | WindowAnchor::FullBottom,
+            ),
+        ] {
+            assert_eq!(anchor, union, "{anchor:?}");
+        }
+        assert!(WindowAnchor::FullBottom.has(WindowAnchor::Left));
+        assert!(!WindowAnchor::None.has(WindowAnchor::Top));
+        assert!(!WindowAnchor::TopBottom.has(WindowAnchor::Left));
+        assert!(!WindowAnchor::TopBottom.has(WindowAnchor::Right));
+        // The wallpaper's level is one of the levels a capability names.
+        assert_eq!(crate::desktop::WindowLevel::Desktop.js_name(), "desktop");
+        // A window asks for no room and for the keyboard as it is focusable.
+        let panel = WindowAttributes::for_kind(WindowKind::Panel);
+        assert_eq!(panel.exclusive_zone, Some(WindowExclusiveZone::None));
+        assert_eq!(panel.layer_namespace, Some(None));
+        assert_eq!(panel.layer_keyboard, Some(WindowLayerKeyboard::Auto));
+        assert_eq!(panel.screen_anchor, Some(None));
+        // Stretched across, it is its content's high.
+        assert_eq!(bar.size_to_content, Some(SizeToContent::Height));
+    }
+
+    /// Along the edges a layer surface is not stretched on it is its
+    /// content's; a size or a `sizeToContent` the app gave counts.
+    #[test]
+    fn a_layer_surface_fits_its_content_along_its_free_edges() {
+        use crate::desktop::{SizeToContent, WindowAnchor};
+        fn anchored(id: &str, anchor: WindowAnchor) -> crate::element::desktop::Window {
+            window()
+                .id(id)
+                .attributes(WindowAttributes {
+                    screen_anchor: Some(Some(anchor)),
+                    ..Default::default()
+                })
+                .content(view)
+        }
+        #[component]
+        fn Surfaces() -> impl IntoElement {
+            view()
+                .child(window().id("main").content(view))
+                .child(anchored("pill", WindowAnchor::BottomLeft))
+                .child(anchored("side", WindowAnchor::FullLeft))
+                .child(anchored("strip", WindowAnchor::LeftRight))
+                .child(anchored("wall", WindowAnchor::All))
+                .child(
+                    anchored("sized", WindowAnchor::TopRight)
+                        .default_size(size(px(120.0), px(40.0))),
+                )
+                .child(
+                    window()
+                        .id("fixed")
+                        .attributes(WindowAttributes {
+                            screen_anchor: Some(Some(WindowAnchor::TopRight)),
+                            size_to_content: Some(SizeToContent::Off),
+                            ..Default::default()
+                        })
+                        .content(view),
+                )
+        }
+        let mut c = core();
+        c.set_environment(crate::element::Environment {
+            os: crate::platform::Os::Linux,
+            ..Default::default()
+        });
+        c.mount_root(&Root::of::<Surfaces>());
+        let mut commands = window_commands(&c.commit().unwrap());
+        if let Some(next) = c.commit() {
+            commands.extend(window_commands(&next));
+        }
+        let fits = |id: &str| {
+            commands.iter().find_map(|(_, command)| match command {
+                DesktopCommand::OpenWindow(open) if open.options.id == id => {
+                    Some(open.options.attributes.size_to_content)
+                }
+                _ => None,
+            })
+        };
+        assert_eq!(fits("pill"), Some(Some(SizeToContent::Both)));
+        assert_eq!(fits("side"), Some(Some(SizeToContent::Width)));
+        assert_eq!(fits("strip"), Some(Some(SizeToContent::Height)));
+        // A window the screen sizes on both axes, and one the app sized, fit
+        // nothing: the kind's `off` is what opens.
+        assert_eq!(fits("wall"), Some(Some(SizeToContent::Off)));
+        assert_eq!(fits("sized"), Some(Some(SizeToContent::Off)));
+        assert_eq!(fits("fixed"), Some(Some(SizeToContent::Off)));
+    }
+
     thread_local! {
         static FITTED: RefCell<Option<crate::element::desktop::WindowRef>> =
             const { RefCell::new(None) };

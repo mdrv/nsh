@@ -206,16 +206,20 @@ let Some(doc) = open_window(
 | | `activate` | 它打开或显示时激活应用并获得焦点。 |
 | 关闭 | `closeOnPress` | 按下关闭按钮或关闭快捷键时立即关闭（`true`，默认）；`false`：应用收到 `closePress`，由应用决定何时关闭（[关闭](#关闭)）。 |
 | | `closeOnEscape`、`closeOnBlur` | 按 Escape 或失去焦点时关闭。 |
-| 层级 | `level` | `"normal"`、`"floating"`（在普通窗口之上）、`"aboveDock"`（在 Dock 和任务栏之上）或 `"desktopIcon"`（macOS 的桌面图标层级，出现在所有空间；Windows 上移到 z 序底部）。 |
+| 层级 | `level` | `"normal"`、`"floating"`（在普通窗口之上）、`"aboveDock"`（在 Dock 和任务栏之上）、`"desktopIcon"`（macOS 的桌面图标层级，出现在所有空间；Windows 上移到 z 序底部）或 `"desktop"`（壁纸所在的层级：Wayland 上是 background 层，其他平台与 `"desktopIcon"` 相同）。 |
 | | `taskbar` | 它在任务栏上有按钮（Windows）。 |
 | | `workspaces` | `"current"` 或 `"all"`：它出现在哪些工作区（macOS 的空间）。 |
 | | `pointerEvents` | `"auto"`，或 `"none"`：点击穿透它到达下面的内容。需要 `windows` 权限的 `overlay`。 |
+| 屏幕 | `screenAnchor`、`screenMargin` | 把窗口固定到屏幕边缘：`"top"`、`"bottom"`、`"left"`、`"right"`、某个角（如 `"bottomLeft"`）、整条边（如 `"fullBottom"`）、`"topBottom"`、`"leftRight"` 或 `"all"`。`screenMargin` 是 `{ width, height }`，单位为点：`width` 是到左右边缘的距离，`height` 是到上下边缘的距离。在支持 layer shell 的 Wayland 上，窗口由合成器放置，出现在每个工作区。其他平台上它只是一个提示，不起作用。在被拉伸的方向上，窗口和屏幕一样大；其余方向取内容的尺寸，除非你给窗口设置了尺寸或 `sizeToContent`。 |
+| | `exclusiveZone` | `"none"`（默认）或 `"auto"`：合成器按窗口的尺寸和边距让其他窗口避开它。仅 Linux。 |
+| | `layerNamespace` | 供合成器的 layer 规则匹配的名字，默认是窗口的 id。仅 Linux。 |
+| | `layerKeyboard` | `"auto"`（默认：设置了 `focusable` 且用户点击后才接收键盘）、`"none"`、`"onDemand"` 或 `"exclusive"`（一显示就接收键盘；需要 `windows` 权限的 `overlay`）。仅 Linux。 |
 | 外观 | `transparent` | 背景透明：只显示应用的视图。 |
 | | `backdrop` | 内容背后的系统材质：`"none"`、`"window"`、`"sidebar"`、`"popover"` 或 `"hud"`。各平台映射到自己的材质（macOS 的视觉效果材质，Windows 11 的 Mica 和 Acrylic）。 |
 | | `shadow` | 窗口周围的系统阴影。 |
 | 任务栏 | `progress` | `{ value?, state? }` 或 `null`：任务栏按钮或 Dock 图标上的进度；`value` 从 0 到 1，`state` 为 `"normal"`、`"indeterminate"`、`"paused"` 或 `"error"`。 |
 
-平台的窗口没有的属性会被保留，在那里不起作用：Linux 上由窗口管理器放置窗口和安排层叠，因此位置、层级和 `taskbar` 由它决定。
+平台的窗口没有的属性会被保留，在那里不起作用：Linux 上由窗口管理器放置窗口和安排层叠，因此位置、层级和 `taskbar` 由它决定。带有 `screenAnchor` 的窗口例外：在 Wayland 上它是 layer surface，由合成器放置、层叠，并让其他窗口避开它。
 
 ### currentWindow
 
