@@ -113,6 +113,14 @@ Upstream's `onMouseMove` (0.6.x) carries buttons and coordinates, but only
 to the views under the pointer as it moves: a drag that leaves the
 viewport stops updating. Pan targetting is what the orbit needs.
 
+`PanMove` closes `EventKind` and `Native.java` numbers it last. The
+kinds' order is a protocol: Android sends a kind as its index, so a kind
+placed among them turns every kind after it into its predecessor there
+(a focus heard as a submit, a refresh as a pan move). e50943b placed it
+fourth, and Android read every later kind wrong until it moved; the
+core test `androids_event_codes_follow_the_kinds` guards the order.
+Android does not fire `onPanMove` yet: only the Linux platform does.
+
 - _upstream?_ yes — it is the missing middle of the existing pan events.
 
 ## Retired patches

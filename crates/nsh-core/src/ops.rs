@@ -184,7 +184,6 @@ events! {
     LongPress = "onLongPress": "A press held for about half a second (payload as `Press`).",
     PanStart = "onPanStart": "A drag started (payload: [`EventPayload::Pan`]).",
     PanEnd = "onPanEnd": "A drag ended (payload: [`EventPayload::Pan`] with velocity).",
-    PanMove = "onPanMove": "A drag moved, between start and end (payload: [`EventPayload::Pan`]; velocity is not tracked: apps derive it from consecutive translations).",
     Refresh = "onRefresh": "Pull-to-refresh was triggered on a scroll or list.",
     LoadMore = "onLoadMore": "A list was scrolled close to its end.",
     ScrollEnd = "onScrollEnd": "Scrolling came to rest (payload: [`EventPayload::Scroll`]).",
@@ -280,6 +279,7 @@ events! {
     TextDrop = "onTextDrop" as "": "Text dragged from another app or view was dropped on the view (payload: [`EventPayload::TextDrop`]): a Rust component's, such as `RichEditor`'s, which inserts it where it was let go (iOS).",
     OpenAppSettings = "onOpenAppSettings" as "": "A [`Command::OpenAppSettings`] request finished (root only; payload: `id`, `opened`: whether the system opened the app's page in its settings; [`crate::mobile::open_app_settings`]; never reaches a listener).",
     BackProgress = "onBackProgress" as "": "A step of the system's back gesture that no modal takes, while the app listens (root only; Android 14 and later; payload: [`BackProgressEvent::payload`], `phase`, `progress` and `edge`).",
+    PanMove = "onPanMove": "A drag moved, between start and end (payload: [`EventPayload::Pan`]; velocity is not tracked: apps derive it from consecutive translations).",
 }
 
 /// What an input holds, for the system's autofill and suggestions
