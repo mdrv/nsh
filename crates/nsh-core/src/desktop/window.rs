@@ -146,6 +146,10 @@ pub enum WindowExclusiveZone {
     /// Its extent along the anchored edges, with their gaps: the other
     /// windows are placed beside it.
     Auto,
+    /// None, and the other windows' zones do not move it either: it stays
+    /// on the edge it is anchored to, as a strip must while a keyboard
+    /// above it takes its room (layer shell's `exclusive_zone` of `-1`).
+    Ignore,
 }
 
 /// How a window anchored to the screen's edges takes the keyboard (TS

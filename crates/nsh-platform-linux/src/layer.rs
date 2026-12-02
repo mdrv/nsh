@@ -92,10 +92,12 @@ pub(crate) fn sync(window: &gtk::Window, a: &WindowAttributes) {
     }
     window.set_keyboard_mode(keyboard(a));
     // `Auto` is the window's extent along its edges, which the library
-    // follows; a fixed `0` is none, and turns the following off.
+    // follows; a fixed `0` is none, and `-1` also keeps the other
+    // windows' zones from moving it.
     match a.exclusive_zone.unwrap_or_default() {
         WindowExclusiveZone::None => window.set_exclusive_zone(0),
         WindowExclusiveZone::Auto => window.auto_exclusive_zone_enable(),
+        WindowExclusiveZone::Ignore => window.set_exclusive_zone(-1),
     }
     let margin = a
         .screen_margin

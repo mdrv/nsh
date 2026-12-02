@@ -125,6 +125,24 @@ clear the painted base in this cascade. Verified on Hyprland: the bar's
 strip pixels at launch equal the exact `0.72 × slate + 0.28 × wallpaper`
 blend, with no hide/show cycle needed.
 
+### core + linux: `WindowExclusiveZone::Ignore` (2026-12-02)
+
+_Why._ A layer window with `exclusive_zone: none` maps to layer shell's
+`set_exclusive_zone(0)`: it claims no room of its own, but it still
+**moves for other windows' zones** — with the keyboard open (`Auto`),
+Hyprland pushed a bar strip up off its edge and left the strip's reserved
+margin as an empty band of wallpaper.
+
+_What._ `WindowExclusiveZone::Ignore` in `nsh-core/src/desktop/window.rs`,
+mapped to layer shell's `exclusive_zone` of `-1` in
+`nsh-platform-linux/src/layer.rs`: the window claims no room and no other
+window's zone moves it either. A strip anchored to an edge stays there
+whatever takes room beside it. Bar strips, its reveal strip and menu
+scrim use `Ignore`; the keyboard keeps `Auto` so windows beside it still
+make way. Verified on Hyprland: with the keyboard open (238 px tall,
+`Auto`), the bottom strip stays at `y = 1044` flush with the edge and the
+keyboard sits exactly above it, with no wallpaper band.
+
 ### linux + core: windows on Wayland's layer shell (674350bf, extended 2026-11-30)
 
 _Why._ A bar, a panel, an on-screen keyboard or a wallpaper is not a window
