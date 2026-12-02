@@ -494,7 +494,13 @@ impl<M: TextEngine> Core<M> {
         if focused {
             self.focus = (key != self.root).then_some((key, id));
             self.focus_visible = self.focus_shows(key);
-            self.focus_by_keyboard = self.keyboard_moves_focus() && !self.restoring_modal_focus;
+            // The focus a dialog gave its first control as it opened: no
+            // hint for it (`Core::modal_focus_given`).
+            let given_by_modal = self.modal_focus_given.take() == Some(id);
+            self.focus_by_keyboard = self.focus_shows_hints()
+                && self.modality == Some(InputModality::Keyboard)
+                && !self.restoring_modal_focus
+                && !given_by_modal;
             // A popup a pointer opened gave it back (`pointer_focus_back`):
             // still the pointer's, whatever closed the popup.
             let given_back = self.pointer_focus_back.take() == Some(id);
@@ -516,10 +522,13 @@ impl<M: TextEngine> Core<M> {
     /// the focus decides again ([`Self::focus_shows`]). A hint the focus
     /// shows is decided only as the focus moves
     /// ([`Self::keyboard_moves_focus`]): a key typed after a press shows
-    /// the focus, never the hint of the view it is on.
+    /// the focus, never the hint of the view it is on. Components read it
+    /// ([`crate::element::input_modality`]).
     pub fn set_input_modality(&mut self, modality: InputModality) {
         self.restoring_modal_focus = false;
+        self.modal_focus_given = None;
         self.modality = Some(modality);
+        self.components.runtime.set_input_modality(modality);
         if modality == InputModality::Keyboard && self.focus.is_some() && !self.focus_visible {
             self.focus_visible = true;
             self.focus_visible_moved = true;
@@ -546,10 +555,26 @@ impl<M: TextEngine> Core<M> {
     /// app makes (`focus()`, a calendar or a dialog moving it as it opens)
     /// after a key, while a press, a tap or a move after one do not.
     /// Before any input it counts, as a browser's `autofocus` shows its
-    /// focus. `focus-visible:` ([`Self::focus_shows`]) and the hints the
-    /// focus shows (`Core::focus_hints`) follow it; a hint has no
-    /// exception for an input that edits, so a click into a field leaves
-    /// its tooltip to the pointer.
+    /// focus. `focus-visible:` ([`Self::focus_shows`]) follows it; the
+    /// hints the focus shows (`Core::focus_hints`) ask for a key first
+    /// and a platform whose tooltips follow the focus
+    /// ([`Self::focus_shows_hints`]).
+    /// Whether the focus the keyboard moves shows the hint of the anchor
+    /// it comes to (`Core::focus_by_keyboard`). Not on macOS and iOS:
+    /// AppKit's `toolTip` and UIKit's `UIToolTipInteraction` show only
+    /// for the pointer resting on a view, never for Full Keyboard Access
+    /// or a hardware keyboard's focus. Elsewhere it does, as WinUI's
+    /// `ToolTipService` shows a tooltip for the keyboard's focus and the
+    /// WAI-ARIA tooltip pattern for a focus on its trigger. Even there a
+    /// focus before any input (an `autoFocus` at launch) shows none: the
+    /// user moved nothing.
+    fn focus_shows_hints(&self) -> bool {
+        !matches!(
+            self.components.environment.os,
+            crate::platform::Os::MacOs | crate::platform::Os::Ios
+        )
+    }
+
     fn keyboard_moves_focus(&self) -> bool {
         self.modality != Some(InputModality::Pointer)
     }
@@ -893,6 +918,9 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn mounted_view_style(&self, key: Key) -> Box<ViewStyle> {
         let node = &self.nodes[key as usize];
         let mut style = node.mounted_view_style();
+        if self.focus_ring_clipped(key, &style) {
+            super::focus_ring::draw_inside(&mut style);
+        }
         let parent = node.parent;
         if parent == NO_KEY || node.inline {
             return style;
@@ -1125,7 +1153,7 @@ impl<M: TextEngine> Core<M> {
                 let group = |_: &str| 0;
                 let cx = Context {
                     env: self.class_env,
-                    window: self.viewport,
+                    window: self.class_window(),
                     rtl: node.rtl,
                     states: 0,
                     position: 0,
@@ -1397,6 +1425,14 @@ impl<M: TextEngine> Core<M> {
             id: node.id,
             states: node.tracked,
         })
+    }
+
+    /// The window size width and orientation variants (`md:`,
+    /// `max-[900px]:`, `landscape:`) match against: the one `windowSize()`
+    /// reports. Under the window model that is the app's primary window,
+    /// not the hidden host's root view.
+    pub(super) fn class_window(&self) -> crate::Size<crate::Points> {
+        self.components.environment.window
     }
 
     /// Restyles the nodes whose classes depend on any of `changed`.
@@ -1864,7 +1900,7 @@ impl<M: TextEngine> Core<M> {
         let cache_key = ResolvedKey::new(
             &classes,
             &self.class_env,
-            self.viewport,
+            self.class_window(),
             rtl,
             states,
             pos,
@@ -1876,7 +1912,7 @@ impl<M: TextEngine> Core<M> {
             let group = |_: &str| 0;
             let cx = Context {
                 env: self.class_env,
-                window: self.viewport,
+                window: self.class_window(),
                 rtl,
                 states,
                 position: pos,
@@ -2174,7 +2210,7 @@ impl<M: TextEngine> Core<M> {
                 0
             };
             let positional = pos != 0 && node.parent != NO_KEY;
-            let window = self.viewport;
+            let window = self.class_window();
             let cx = Context {
                 env: self.class_env,
                 window,

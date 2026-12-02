@@ -175,7 +175,7 @@
   `focus_shows`): an input that edits always shows its focus, any other view unless the last input was a pointer, so
   Tab, a group's arrows and a shortcut show it, a press or a tap does not, a move the app makes (`focus()`, a calendar
   or a dialog opening) shows it after a key and not after a press, and a key typed while the focus does not show
-  shows it. `focus:` is any focus. A part projected focused (`project_focused`: a tree's or a list's cursor, the
+  shows it. Apps read the same last input (`inputModality()`, Rust `input_modality()`). `focus:` is any focus. A part projected focused (`project_focused`: a tree's or a list's cursor, the
   control keeping the platform's focus) also shows `focus-visible:` while the focus shows, so on such a part
   `focus:` is the cursor and `focus-visible:` the cursor the keyboard is on.
 - **Layout values**: `box-content` / `box-border` select Taffy's content-box / border-box sizing. Width and
@@ -191,11 +191,15 @@
   layout the core gives it a range of travel in the offsets of the nearest scroll view or own list around it (from its
   place less its `top`, or `left` in a horizontal one, to where its end meets its parent's content box) and sends it
   with that view's sticky list rows (`core/sticky.rs`, `MountItem::StickyCells`), which the platforms pin on every
-  scroll. It draws above its siblings of the same `zIndex` (`Node::stack_rank`), as above a page's in-flow boxes.
-  An animated `top` (`left`) is where it sticks, followed every frame: the core keeps it out of the view's bindings
-  (`AnimationProp::StickyTop` / `StickyLeft`, warned once on a view that is not sticky) and sends it as the range's
-  `StickyCell::offset`, which the platforms add as they pin, as for a list's animated `stickyHeaderOffset`. `bottom` /
-  `right` stickiness and a zoomable scroll view are not supported. The `sticky` class sets it, as Tailwind's does.
+  scroll. A `bottom` (`right`) inset instead holds it at the viewport's end less the inset and its size while its
+  normal place is past it, never before its parent's content box's start; when both insets on an axis are set, only
+  the start one applies and the end one is ignored (CSS applies both, letting the start one win only where they
+  conflict). It draws above its siblings of the same `zIndex` (`Node::stack_rank`), as above a page's
+  in-flow boxes. An animated `top` (`left`) is where it sticks, followed every frame: the core keeps it out of the
+  view's bindings (`AnimationProp::StickyTop` / `StickyLeft`, warned once on a view that is not sticky) and sends it as
+  the range's `StickyCell::offset`, which the platforms add as they pin, as for a list's animated
+  `stickyHeaderOffset`. A zoomable scroll view does not pin sticky views. The `sticky` class sets it, as Tailwind's
+  does.
 - **Line heights**: unitless values inherit as multipliers. Percentages and `em` resolve against the element's
   font size before inheritance, so descendants inherit a computed length (`TextStyle::line_height_em`).
 - **`cursor`** keeps resize axes in the core: `nwse-resize` / `nw-resize` / `se-resize` are `Cursor::NwseResize`,
@@ -241,8 +245,8 @@
   nothing (they inherit already).
 - **Accent** (`accentColor`, Tailwind's `accent-*`): CSS's `accent-color`, the color a system control shows its state in.
   The core passes a native component's own `accentColor` to it as its `accentColor` prop (`Core::sync_accent`), and
-  the control prefers it over the theme color it is otherwise given. Set on the control, not inherited. `nsh/mobile`'s
-  `Switch` reads it (its track when on); the system's segmented control and tab bar could later.
+  the control prefers it over the theme color it is otherwise given. Set on the control, not inherited. NSH's own
+  views do not read it: it is for the native components of apps and nshm, such as a system switch's track when on.
 - **Text style inheritance** (CSS-like): a view's text properties (color, font, size, alignment, ...) pass to the texts and inputs
   inside it, so `class="text-white"` on a button styles its label. So do its `whitespace-*` / `text-wrap` / `text-nowrap` / `text-pretty`
   (and `truncate`'s no wrapping; typed `.whitespace_nowrap()` / `.whitespace_normal()` / `.text_pretty()`, which have no

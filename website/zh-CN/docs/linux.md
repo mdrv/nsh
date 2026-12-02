@@ -80,6 +80,10 @@ nsh package App.tsx --target linux [--run]   # TSX 应用
 Pango 和 WebKitGTK 6.0。要让应用出现在桌面的启动器中，把可执行文件（或其链接）放到 `PATH` 中，把 `.desktop` 文件放到
 `~/.local/share/applications`，把图标放到图标主题目录中。`--run` 会在打包后启动应用。
 
+TSX 应用的可执行文件只包含应用导入的 `nsh/base` 部件。在 x86_64 上，`nsh package` 用 nsh 发布版运行器预先编好的目标文件
+（`runtime/linux/nsh-linux-app.link/`）重新链接，去掉其余部件。这一步不需要 Rust、C 编译器或 `-dev` 包：链接器是
+`linux-linker` [组件](./installation.md#组件)，第一次打包时下载（没有它时使用系统的 `ld.lld`）。链接失败时，应用使用预编译的运行器，包含所有部件。
+
 ## 嵌入 GTK 应用
 
 `nsh-platform-linux` crate（位于 NSH 仓库中）为 Rust 编写的 GTK 应用提供 `AppView`：一个作为 GTK 控件的 NSH 引擎。每个
@@ -177,6 +181,14 @@ TSX 应用用 [`<Window>` 和 `Window.open`](../modules/nsh-desktop.md#windows) 
 原生组件通过 `AppView::register_component` 注册，见[原生组件](./native-components.md#在-linux-上注册rust)。
 `set_ui_sets(sets)` 设置每个引擎提供的 UI 集合：NSH 的（`nsh_base::registry()`）和你的 crate 的（`my_app::registry()`，
 由 `#[native_module]` 生成），这样视图加载的 TSX 也能导入你的 Rust 组件和模块。
+
+## 在 Rust 中显示系统界面
+
+需要显示系统界面（popover、对话框、文件选择器）的 Rust 代码，从发起调用的那个 surface 显示它。在主线程任务（`run_on_main_thread`）里，
+`nsh_platform_linux::presenting_window()` 是对话框应当相对其成为临时窗口（transient）的窗口：surface 中用户所在的可见窗口；surface
+不在任何可见窗口里时为 `None`。`native_view(node)` 是这个 surface 中某个元素的 GTK 控件（元素 `ref` 的节点，即模块函数的 `NodeRef`
+参数；`ROOT_ID` 是 surface 的根控件），无论它在 surface 的哪个窗口里：属于这个元素的 popover 以它为父控件（popover 关闭后取消挂载，
+与 NSH 自己的菜单一样）。两者都要在任务运行时取得。它们只用于锚定和显示系统界面：模块绝不修改、重新挂载、改变样式或移除 NSH 拥有的控件。
 
 ## Linux 上的差异
 

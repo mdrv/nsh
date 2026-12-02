@@ -162,6 +162,9 @@ impl Host for Runtime {
                         Value::string(prop)?,
                         Value::string(&key)?,
                         Value(value.render_js(&*self.bindings)?.into_raw().0[0] as u32),
+                        // Whether the value (an array) is the function's
+                        // arguments: an `InContext`'s.
+                        Value(if value.spread() { 3 } else { 2 }),
                     ];
                     // The function the component holds itself, else none
                     // (JS calls the prop's).
@@ -251,6 +254,13 @@ impl Host for Runtime {
                 .json(&data)
                 .map(|v| vec![Value(v.0[0] as u32)]),
         );
+    }
+    fn set_input_modality(&self, modality: nsh_core::platform::InputModality) {
+        let name = match modality {
+            nsh_core::platform::InputModality::Keyboard => "keyboard",
+            nsh_core::platform::InputModality::Pointer => "pointer",
+        };
+        self.event("inputModality", Value::string(name).map(|v| vec![v]));
     }
     fn set_tokens(&self, tokens: Arc<Tokens>) {
         *self.tokens.borrow_mut() = Some(tokens);

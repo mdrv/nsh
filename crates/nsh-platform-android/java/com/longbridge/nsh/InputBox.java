@@ -96,6 +96,16 @@ final class InputBox extends FrameLayout implements Node {
     /** `pointerEvents` (`Box`'s codes): `none` and `box-none` let touches through to the views below. */
     int pointerEvents;
 
+    /** Press handling, once the input listens to presses. */
+    Pressable press;
+
+    /**
+     * A touch that went down on the padding: how far its events move to land in the field, the same for each of
+     * them until it lifts, so the field sees the whole touch where it went down (a finger's small moves stay in it).
+     */
+    private boolean padTouch;
+    private float padDx, padDy;
+
     @Override
     public boolean dispatchTouchEvent(MotionEvent e) {
         // No target (an editor's hidden input at its caret, over the
@@ -104,7 +114,39 @@ final class InputBox extends FrameLayout implements Node {
         if (pointerEvents == 1 || pointerEvents == 2) return false;
         // Where its clip path cuts it away, the touch goes to the views below.
         if (e.getActionMasked() == MotionEvent.ACTION_DOWN && decor.clipsOut(this, e.getX(), e.getY())) return false;
-        return super.dispatchTouchEvent(e);
+        // Under a sibling box that takes touches there, the touch is that box's (Box.covered).
+        if (e.getActionMasked() == MotionEvent.ACTION_DOWN && Box.covered(this)) return false;
+        int action = e.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            // A touch on the padding is the field's, at the nearest point
+            // in it, as on the other platforms: the field takes the focus
+            // and the caret, and no view around hears a press.
+            padTouch = !onField(e.getX(), e.getY());
+            padDx = clamp(e.getX(), edit.getLeft(), edit.getRight() - 1) - e.getX();
+            padDy = clamp(e.getY(), edit.getTop(), edit.getBottom() - 1) - e.getY();
+        }
+        boolean handled;
+        if (padTouch) {
+            MotionEvent inside = MotionEvent.obtain(e);
+            inside.offsetLocation(padDx, padDy);
+            handled = super.dispatchTouchEvent(inside);
+            inside.recycle();
+        } else {
+            handled = super.dispatchTouchEvent(e);
+        }
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) padTouch = false;
+        // After the field: its press comes after the focus a tap gives it.
+        if (press != null) press.onTouchEvent(e);
+        return handled;
+    }
+
+    /** Whether ({@code x}, {@code y}) is on the field, not on the padding around it. */
+    private boolean onField(float x, float y) {
+        return x >= edit.getLeft() && x < edit.getRight() && y >= edit.getTop() && y < edit.getBottom();
+    }
+
+    private static float clamp(float v, float min, float max) {
+        return Math.max(min, Math.min(max, v));
     }
 
     InputBox(Context context, Mounter mounter, int id) {
@@ -891,23 +933,26 @@ final class InputBox extends FrameLayout implements Node {
     /**
      * Sets the text from JS unless the user typed since JS saw `count`. During
      * a composition the newest value waits for its end (see
-     * {@link #syncComposition}), where `count` is checked again.
+     * {@link #syncComposition}), where `count` is checked again. True when it
+     * is dropped as stale now: a selection JS set with it is stale too.
      */
-    void setValue(String text, int count) {
+    boolean setValue(String text, int count) {
         if (inComposition) {
             pendingText = text;
             pendingCount = count;
-            return;
+            return false;
         }
         // A newer value replaces one still waiting for the composition's end.
         pendingText = null;
-        if (count != this.count || text.contentEquals(edit.getText())) return;
+        if (count != this.count) return true;
+        if (text.contentEquals(edit.getText())) return false;
         applying = true;
         known = text;
         int selection = edit.getSelectionEnd();
         edit.setText(text);
         edit.setSelection(Math.min(Math.max(selection, 0), text.length()));
         applying = false;
+        return false;
     }
 
     /**

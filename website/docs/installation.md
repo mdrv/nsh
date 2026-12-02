@@ -81,12 +81,15 @@ nsh component remove gpui
 |---|---|---|
 | `android` | The Android runtime (`--target android`) | Every platform |
 | `android-symbols` | The Android runtime's symbols, for crash reports and `ndk-stack` | Every platform |
-| `ios` | The iOS and Mac Catalyst runtimes (`--target ios`, `catalyst`) | macOS on Apple silicon |
+| `ios` | The iOS and Mac Catalyst runtimes (`--target ios`, `catalyst`, `nsh package --target ios`). On Intel Macs only the simulator and Mac Catalyst ones (`--target ios`, `catalyst`, `nsh package --target ios-simulator`), built with the iOS 18 SDK of Xcode 16.4, the last Xcode that runs on Intel; there is no device runner, so no `nsh package --target ios` | macOS (Apple silicon and Intel) |
 | `web` | The web runtimes (`--target web`) | Every platform |
 | `gpui` | The [GPUI](./gpui.md) development host (`--target gpui`) | Every platform, built for it |
 | `tui` | The terminal development host (`--target tui`) | Every platform, built for it |
+| `windows-linker` | The linker that gives a TSX app's executable only the parts of `nsh/base` it imports (`nsh package --target windows`) | Windows x86_64 |
+| `macos-linker` | The same for macOS (`nsh package --target macos`) | macOS arm64 |
+| `linux-linker` | The linker that gives a TSX app's executable only the parts of `nsh/base` it imports (`nsh package --target linux`) | Linux x86_64 |
 
-A component always comes from the same build as the CLI. `nsh update` adds the installed components again from the release it updates to. A nightly build's components are replaced every night, so a nightly `nsh` from an earlier night asks you to run `nsh update` first.
+A component always comes from the same build as the CLI. `nsh upgrade` adds the installed components again from the release it updates to. A nightly build's components are replaced every night, so a nightly `nsh` from an earlier night asks you to run `nsh upgrade` first.
 
 ## For apps written in Rust
 
@@ -151,7 +154,7 @@ export PATH="$PWD/dist/nsh/bin:$PATH"
 nsh --version
 ```
 
-The distribution is made with `cargo xtask dist` in a checkout (below). The `nsh` binary it contains is built for that machine. On a Mac with Xcode it includes the iOS and macOS runtimes (Apple Silicon); on Linux it includes the Linux runtime instead, built for that machine; on Windows the Windows runtime, with `bin\nsh.exe`. Each also includes the [GPUI](./gpui.md) and terminal development hosts, built for that machine. All include the Android runtime (on Windows only when the Android SDK is found).
+The distribution is made with `cargo xtask dist` in a checkout (below). The `nsh` binary it contains is built for that machine. On a Mac with Xcode it includes the iOS and macOS runtimes (the simulator and Mac Catalyst of its processor; the device runner on Apple silicon only); on Linux it includes the Linux runtime instead, built for that machine; on Windows the Windows runtime, with `bin\nsh.exe`. Each also includes the [GPUI](./gpui.md) and terminal development hosts, built for that machine. All include the Android runtime (on Windows only when the Android SDK is found).
 
 ## Installing the nightly build
 
@@ -175,10 +178,10 @@ Apps written in Rust build their runner with NSH's crates on crates.io at the CL
 
 ## Updating
 
-`nsh update` updates an installed `nsh` to the latest build of its channel: the latest release, or the latest nightly for a nightly build. Naming a channel switches to it, as `rustup update nightly` does: `nsh update nightly` moves to the nightly build of `main`, `nsh update stable` goes back to the latest release.
+`nsh upgrade` updates an installed `nsh` to the latest build of its channel: the latest release, or the latest nightly for a nightly build. Naming a channel switches to it, as `rustup update nightly` does: `nsh upgrade nightly` moves to the nightly build of `main`, `nsh upgrade stable` goes back to the latest release.
 
 ```sh
-nsh update
+nsh upgrade
 ```
 
 It downloads the same archive as the install scripts, checks its SHA-256, replaces the whole distribution directory and adds the components that were installed again. Homebrew, Scoop and mise update the `nsh` they installed themselves (`brew upgrade nsh`, `scoop update nsh`, `mise upgrade`).
@@ -199,6 +202,8 @@ The CLI is then `./target/debug/nsh`:
 git clone https://github.com/longbridge/nsh.git && cd nsh
 cargo build -p nsh-cli
 ```
+
+A CLI built into a target directory outside the checkout (`CARGO_TARGET_DIR`) uses NSH's released crates and runtimes, and says so.
 
 The commands for the iOS and Android runtimes and the release runners are in the repository's [AGENTS.md](https://github.com/longbridge/nsh/blob/main/AGENTS.md#commands).
 

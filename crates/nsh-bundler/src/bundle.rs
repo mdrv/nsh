@@ -8,8 +8,8 @@ use std::{
 };
 
 use rolldown::{
-    Bundler, BundlerOptions, InputItem, OutputFormat, Platform, RawMinifyOptions, SourceMapType,
-    plugin::Pluginable,
+    Bundler, BundlerOptions, InputItem, OutputFormat, Platform, RawMinifyOptions,
+    RawMinifyOptionsDetailed, SourceMapType, plugin::Pluginable,
 };
 use rolldown_common::{ChunkFilenamesOutputOption, CodeSplittingMode, Output};
 
@@ -99,6 +99,27 @@ impl BundleError {
             colored: message.clone(),
             plain: message,
         }
+    }
+
+    /// The imports nothing resolved, from a build's warnings: rolldown
+    /// keeps a bare one as an external import, which no host serves, so the
+    /// app would build and then fail to load. They fail the build instead.
+    fn unresolved(warnings: Vec<rolldown_error::BuildDiagnostic>) -> Result<(), Self> {
+        let unresolved: Vec<_> = warnings
+            .into_iter()
+            .filter(|w| matches!(w.kind(), rolldown_error::EventKind::UnresolvedImport))
+            .map(|w| w.with_severity(rolldown_error::Severity::Error))
+            .collect();
+        if unresolved.is_empty() {
+            return Ok(());
+        }
+        let mut error = Self::new(unresolved);
+        let hint = "\nA package resolves from a node_modules directory above the importing file; \
+                    nsh.json \"resolve\" \"alias\" maps an import to a file.";
+        for text in [&mut error.colored, &mut error.plain] {
+            *text = text.replace(", treating it as an external dependency", "") + hint;
+        }
+        Err(error)
     }
 }
 
@@ -685,7 +706,21 @@ pub async fn bundle_async(options: &BundleOptions) -> Result<Bundle, BundleError
         dir: Some(".".into()),
         // Imports of the native modules stay.
         format: Some(OutputFormat::Esm),
-        minify: Some(RawMinifyOptions::Bool(options.minify)),
+        // ASCII-only output: QuickJS reports stack columns in UTF-8
+        // bytes, source maps count UTF-16 units; with non-ASCII text
+        // earlier on a minified line they differ and a stack maps to later
+        // source. Unminified code keeps its text, its lines stay right.
+        minify: Some(if options.minify {
+            RawMinifyOptions::Object(RawMinifyOptionsDetailed {
+                mangle: Some(Default::default()),
+                mangle_properties: None,
+                compress: Some(Default::default()),
+                remove_whitespace: true,
+                ascii_only: true,
+            })
+        } else {
+            RawMinifyOptions::Bool(false)
+        }),
         // Kept out of the code; used to symbolicate stack traces.
         sourcemap: Some(SourceMapType::Hidden),
         // Split: the entry is the module every chunk imports as
@@ -727,6 +762,7 @@ pub async fn bundle_async(options: &BundleOptions) -> Result<Bundle, BundleError
             None => BundleError::new(e.into_vec()),
         }
     })?;
+    BundleError::unresolved(output.warnings)?;
     let mut entry_chunk = None;
     let mut chunks = Vec::new();
     for asset in output.assets {
@@ -985,6 +1021,11 @@ impl HotBundle {
         if self.entry != previous.entry {
             return HotPatch::Reload;
         }
+        // The engine installs link claims when it loads the app, not
+        // when its code updates in place. Removed claims must disappear too.
+        if self.links != previous.links {
+            return HotPatch::Reload;
+        }
         // A native module the running script did not import.
         if !self.natives.iter().all(|s| previous.natives.contains(s))
             || !self.preloads.iter().all(|s| previous.preloads.contains(s))
@@ -1127,6 +1168,7 @@ pub async fn bundle_hot_async(
             None => BundleError::new(e.into_vec()),
         }
     })?;
+    BundleError::unresolved(output.warnings)?;
     let mut modules = Vec::new();
     let mut entry_id = None;
     for asset in output.assets {
@@ -1261,6 +1303,24 @@ mod tests {
         .unwrap()
     }
 
+    /// Minified code is ASCII: QuickJS reports stack columns in bytes,
+    /// source maps in UTF-16 units, and they only agree on ASCII.
+    #[test]
+    fn minified_code_is_ascii() {
+        let dir = app("ascii-only");
+        std::fs::write(
+            dir.join("App.tsx"),
+            "import { mount, signal, Text, View } from \"nsh\";\n\
+             const status = signal(\"点按钮触发错误\");\n\
+             const label = `已触发 ${status()} 错误`;\n\
+             mount(() => <View><Text>NSH 错误上报测试</Text><Text>{label}</Text></View>);\n",
+        )
+        .unwrap();
+        let bundle = bundle_app(&dir, false);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(bundle.code.is_ascii(), "{}", bundle.code);
+    }
+
     #[test]
     fn hot_bundles_keep_optional_native_imports_deferred() {
         let dir = app("hot-native-imports");
@@ -1283,6 +1343,40 @@ mod tests {
         .unwrap();
         let eager = bundle_hot(&dir.join("App.tsx"), &[]).unwrap();
         assert!(matches!(eager.patch(&bundle), HotPatch::Reload));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn hot_bundles_reload_when_url_scheme_claims_change() {
+        let dir = single("hot-url-schemes", "console.log('first');\n");
+        let entry = dir.join("App.tsx");
+        let config = dir.join("nsh.json");
+        std::fs::write(&config, r#"{"schemes":["MyApp"]}"#).unwrap();
+        let first = bundle_hot(&entry, &[]).unwrap();
+        assert_eq!(first.links.schemes(), ["myapp"]);
+        let unchanged = bundle_hot(&entry, &[]).unwrap();
+        assert!(matches!(unchanged.patch(&first), HotPatch::Unchanged));
+
+        // Ordinary code edits still update in place under the same claims.
+        std::fs::write(&entry, "console.log('second');\n").unwrap();
+        let edited = bundle_hot(&entry, &[]).unwrap();
+        assert!(matches!(edited.patch(&first), HotPatch::Update { .. }));
+
+        // Metadata-only changes need a new core, even without a code edit.
+        std::fs::write(&config, r#"{"schemes":["MyApp","Other"]}"#).unwrap();
+        let added = bundle_hot(&entry, &[]).unwrap();
+        assert_eq!(added.links.schemes(), ["myapp", "other"]);
+        assert!(matches!(added.patch(&edited), HotPatch::Reload));
+
+        std::fs::write(&config, r#"{"schemes":["Other"]}"#).unwrap();
+        let removed = bundle_hot(&entry, &[]).unwrap();
+        assert_eq!(removed.links.schemes(), ["other"]);
+        assert!(matches!(removed.patch(&added), HotPatch::Reload));
+
+        std::fs::write(&config, r#"{"schemes":[]}"#).unwrap();
+        let cleared = bundle_hot(&entry, &[]).unwrap();
+        assert!(cleared.links.schemes().is_empty());
+        assert!(matches!(cleared.patch(&removed), HotPatch::Reload));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1621,6 +1715,85 @@ mod tests {
             hot.modules
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A TSX nshm installed outside the app (`~/.nsh/nshms`) importing a
+    /// package: the walk up from it finds no `node_modules`, so the import
+    /// fails the build rather than staying an import the app cannot load;
+    /// `"resolve"` `"alias"` to the file of the app's installed package
+    /// resolves it, and the package's own imports, from the app.
+    #[test]
+    fn an_import_nothing_resolves_fails_the_build() {
+        let root = std::env::temp_dir().join(format!("nsh-unresolved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let app = root.join("app");
+        let nshm = root.join("nshms/acme-ui/1.0.0");
+        for dir in [
+            app.join("node_modules/dates/dist"),
+            app.join("node_modules/helper"),
+            nshm.clone(),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let files = [
+            (
+                app.join("App.tsx"),
+                "import { label } from \"acme-ui\";\nconsole.log(label());\n",
+            ),
+            (
+                app.join("node_modules/dates/package.json"),
+                r#"{ "name": "dates", "exports": { ".": "./dist/index.js" } }"#,
+            ),
+            (
+                app.join("node_modules/dates/dist/index.js"),
+                "import { h } from \"helper\";\nexport const fmt = () => \"dates build \" + h;\n",
+            ),
+            (
+                app.join("node_modules/helper/package.json"),
+                r#"{ "name": "helper", "main": "./index.js" }"#,
+            ),
+            (
+                app.join("node_modules/helper/index.js"),
+                "export const h = \"helper build\";\n",
+            ),
+            (
+                nshm.join("index.ts"),
+                "import { fmt } from \"dates\";\nexport const label = () => fmt();\n",
+            ),
+        ];
+        for (file, code) in files {
+            std::fs::write(file, code).unwrap();
+        }
+        let ui = nshm.join("index.ts");
+        let config = |aliases: &str| {
+            std::fs::write(
+                app.join("nsh.json"),
+                format!(r#"{{ "resolve": {{ "alias": {{ "acme-ui": {ui:?}{aliases} }} }} }}"#),
+            )
+            .unwrap();
+        };
+        let build = || {
+            bundle(&BundleOptions {
+                entry: app.join("App.tsx"),
+                ..Default::default()
+            })
+        };
+        config("");
+        let error = build().unwrap_err().plain;
+        assert!(
+            error.contains("dates") && error.contains("\"resolve\" \"alias\""),
+            "{error}"
+        );
+        assert!(!error.contains("external dependency"), "{error}");
+        let hot = bundle_hot(&app.join("App.tsx"), &[]).unwrap_err().plain;
+        assert!(hot.contains("dates"), "{hot}");
+        config(r#", "dates": "./node_modules/dates/dist/index.js""#);
+        let code = build().unwrap().code;
+        assert!(
+            code.contains("dates build") && code.contains("helper build"),
+            "{code}"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// An nshm's Rust module, which `nsh.lock` names: imported natively

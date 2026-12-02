@@ -2377,7 +2377,7 @@
 			if ("empty" in props) {
 				let empty;
 				reactive.renderEffect(() => {
-					if (!props.each?.length) {
+					if (!state.items()?.length) {
 						if (!empty) {
 							empty = extra("empty");
 							state.extras.push(empty);
@@ -2396,7 +2396,7 @@
 					const [first, last] = state.latest, [before, after] = state.reported;
 					if (first === before && last === after) return;
 					state.reported = state.latest;
-					const each = props.each ?? [], viewableItems = [], changed = [];
+					const each = state.items() ?? [], viewableItems = [], changed = [];
 					const token = (index, isViewable) => {
 						const item = each[index];
 						return {
@@ -2473,7 +2473,7 @@
 										let separator, made = false;
 										const owner = reactive.getOwner();
 										rt.insert(cell, () => {
-											if (index() >= (state.props.each?.length ?? 0) - 1) return content;
+											if (index() >= (state.items()?.length ?? 0) - 1) return content;
 											if (!made) {
 												separator = reactive.runWithOwner(owner, () => slot(state.props.separator));
 												made = true;
@@ -2543,6 +2543,7 @@
 				generation: 0
 			}));
 			this.freeSlots = [];
+			this.resting = [];
 			this.closed = false;
 			this.error = null;
 			this.hasError = false;
@@ -2679,6 +2680,10 @@
 				this.mirrors = mirrors;
 				this.edges = null;
 			} finally {
+				if (this.resting.length) {
+					this.freeSlots.push(...this.resting);
+					this.resting.length = 0;
+				}
 				this.depth--;
 				this.lastCollectCost = pageNow() - this.lastCollect;
 			}
@@ -2695,6 +2700,7 @@
 			return id;
 		}
 		release(id) {
+			id >>>= 0;
 			if (this.closed || id < 4) return;
 			const slot = this.slot(id);
 			if (--slot.refs !== 0) return;
@@ -2705,6 +2711,9 @@
 			if (slot.generation < MAX_GENERATION) {
 				slot.generation++;
 				this.freeSlots.push(id & INDEX_MASK);
+			} else {
+				slot.generation = 0;
+				this.resting.push(id & INDEX_MASK);
 			}
 		}
 		with(values, body) {
@@ -2736,6 +2745,7 @@
 			this.collectTimer = 0;
 			this.slots.length = 0;
 			this.freeSlots.length = 0;
+			this.resting.length = 0;
 			this.nodes.clear();
 			this.classPeers.clear();
 			this.accessors.clear();
@@ -2947,6 +2957,7 @@
 							lastModified: Number.isNaN(number) ? Date.now() : number
 						}));
 						case 51: return this.put(new Blob([this.get(a)], { type: this.get(b) }));
+						case 52: return this.put(this.rustSignal(this.get(a)));
 						case 43: return this.put(String(this.get(a)));
 						case 45: return Number(this.hasError);
 						case 46:
@@ -3054,6 +3065,14 @@
 			values?.reconcile();
 			return read;
 		};
+		if (values) values.rustSignal = (handle) => {
+			const read = accessor(handle), key = values.accessorKey(handle[0], handle[1]);
+			return [read, (value) => {
+				if (!live() || !values.accessors.get(key)?.deref()) return false;
+				call(102, handle, value);
+				return true;
+			}];
+		};
 		const signal = (value, options) => {
 			const handle = call(100, value, options?.equals);
 			const read = accessor(handle);
@@ -3094,6 +3113,7 @@
 		}));
 		const getOwner = () => call(110);
 		const runWithOwner = (owner, fn) => call(111, owner, fn);
+		const memoize = (value) => typeof value === "function" ? computed(() => memoize(value())) : Array.isArray(value) ? value.map(memoize) : value;
 		const context = (defaultValue) => {
 			const key = {}, fallback = { value: defaultValue };
 			const read = () => call(112, key, fallback.value);
@@ -3103,14 +3123,13 @@
 				return root((dispose) => {
 					if (parent) runWithOwner(parent, () => cleanup(dispose));
 					call(113, key, props.value);
-					return props.children;
+					return untracked(() => memoize(props.children));
 				});
 			};
 			return read;
 		};
 		const ErrorBoundary = (props) => {
 			const failed = signal(void 0);
-			const memoize = (value) => typeof value === "function" ? computed(() => memoize(value())) : Array.isArray(value) ? value.map(memoize) : value;
 			return computed(() => {
 				const state = failed();
 				if (state) return untracked(() => typeof props.fallback === "function" ? props.fallback(state[0], () => failed.set(void 0)) : props.fallback);
@@ -3376,6 +3395,7 @@
 			"focus",
 			"blur",
 			"clearSelection",
+			"selectAll",
 			"scrollTo",
 			"zoomTo",
 			"scrollToIndex",
@@ -3850,7 +3870,7 @@
 			children(id, wanted) {
 				state(id)?.lazy.set(wanted);
 			},
-			render(id, prop, key, value, func) {
+			render(id, prop, key, value, spread, func) {
 				const current = state(id);
 				if (!current) return;
 				const held = typeof func === "function" ? current.renders.get(prop)?.get(key) : void 0;
@@ -3864,7 +3884,7 @@
 						const holder = dom.rt.element("view");
 						dom.rt.prop(holder, "componentRender", `${prop}\x1f${key}`);
 						try {
-							dom.rt.insert(holder, reactive.untracked(() => render(signal ? propsOf(signal) : value)));
+							dom.rt.insert(holder, reactive.untracked(() => signal ? render(propsOf(signal)) : spread ? render(...value) : render(value)));
 							dom.rt.append(current.node, holder);
 						} catch (error) {
 							dispose();
@@ -3987,7 +4007,7 @@
 			}
 		};
 		const point = (p) => {
-			const { identifier, target, pageX, pageY, locationX, locationY, timestamp, pointerType, pressure, tiltX, tiltY } = p;
+			const { identifier, target, pageX, pageY, locationX, locationY, timestamp, pointerType, pressure, tiltX, tiltY, eraser, barrel, coalesced } = p;
 			return {
 				identifier,
 				target,
@@ -3999,7 +4019,10 @@
 				pointerType,
 				pressure,
 				tiltX,
-				tiltY
+				tiltY,
+				eraser,
+				barrel,
+				coalesced
 			};
 		};
 		const dispatch = (touch) => reactive.batch(() => reactive.untracked(() => {
@@ -5417,6 +5440,7 @@
 			}
 		}).map(([name, value]) => [name, reactive.signal(value)]));
 		const tokens = reactive.signal(0);
+		const inputModality = reactive.signal(null);
 		const insets = reactive.context(() => fields.safeArea());
 		const platform = {
 			name: "web",
@@ -5465,7 +5489,8 @@
 			wakeCount: () => fields.wakeCount(),
 			network: () => fields.network(),
 			fpsEnabled: () => false,
-			perfStats: () => null
+			perfStats: () => null,
+			inputModality: () => inputModality()
 		};
 		const accessibility = {
 			reduceMotion: () => fields.reduceMotion(),
@@ -5514,6 +5539,9 @@
 			},
 			changedTokens() {
 				tokens.update((value) => value + 1);
+			},
+			setInputModality(modality) {
+				if (reactive.untracked(inputModality) !== modality) inputModality.set(modality);
 			},
 			showLocale(tag) {
 				reactive.batch(() => {

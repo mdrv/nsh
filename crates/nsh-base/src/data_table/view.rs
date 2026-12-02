@@ -40,7 +40,10 @@ use super::{
     controller::{CustomCell, Dt, Geo, MOVE_SLOP, PressRegion, SORT_WIDTH, secondary_modifier},
     selection::Selection,
 };
-use crate::{HandleEdge, text_view::merge_styles};
+use crate::{
+    HandleEdge,
+    text_view::{merge_styles, state_part_style},
+};
 
 /// The thickness of the desktops' horizontal scroll bar's band.
 const STRIP: f32 = 12.0;
@@ -51,14 +54,45 @@ const DROP_LINE: f32 = 2.0;
 const ROW_CHUNK: usize = 1024;
 const COLUMN_CHUNK: usize = 256;
 
+/// The parts a row's `list` can give.
+const ROW_PARTS: &[DataTablePart] = &[
+    DataTablePart::Row,
+    DataTablePart::RowOdd,
+    DataTablePart::RowHover,
+    DataTablePart::RowSelected,
+    DataTablePart::RowActive,
+];
+/// The parts a row number's `list` can give.
+const ROW_HEADER_PARTS: &[DataTablePart] = &[
+    DataTablePart::RowHeader,
+    DataTablePart::RowHeaderHighlighted,
+];
+/// The parts a cell's `list` can give.
+const CELL_PARTS: &[DataTablePart] = &[
+    DataTablePart::Cell,
+    DataTablePart::CellColumnSelected,
+    DataTablePart::CellSelected,
+    DataTablePart::CellActive,
+];
+/// The parts a title's `list` can give.
+const TITLE_PARTS: &[DataTablePart] = &[
+    DataTablePart::HeaderCell,
+    DataTablePart::HeaderCellSorted,
+    DataTablePart::HeaderCellSelected,
+    DataTablePart::HeaderCellDragging,
+];
+
 /// `el` with the classes and styles of the parts `list` gives, in order
-/// (later parts win), kept up to date.
+/// (later parts win), kept up to date. `states` are all the parts `list`
+/// can give: when one has typed styles, the style follows them as the
+/// table's state adds their parts (`state_part_style`).
 fn parts<E: Element>(
     el: E,
     props: DataTableProps,
+    states: &'static [DataTablePart],
     list: impl Fn() -> Vec<DataTablePart> + Clone + 'static,
 ) -> E {
-    parts_with(el, props, list, || None)
+    parts_with(el, props, states, list, || None)
 }
 
 fn part_styled(props: DataTableProps, which: DataTablePart) -> bool {
@@ -72,12 +106,13 @@ fn part_styled(props: DataTableProps, which: DataTablePart) -> bool {
 fn parts_with<E: Element>(
     el: E,
     props: DataTableProps,
+    states: &'static [DataTablePart],
     list: impl Fn() -> Vec<DataTablePart> + Clone + 'static,
     own: impl Fn() -> Option<SharedString> + 'static,
 ) -> E {
     let styles = list.clone();
     let own = computed(own);
-    el.app_class(move || {
+    let el = el.app_class(move || {
         let own = own.get();
         props.classes.with(|c| {
             let list = list();
@@ -90,8 +125,9 @@ fn parts_with<E: Element>(
             }
             (!joined.is_empty()).then(|| SharedString::from(joined.join(" ")))
         })
-    })
-    .inline_style(move || {
+    });
+    let typed = props.styles.with_untracked(|s| s.any_typed(states));
+    state_part_style(el, typed, move || {
         props.styles.with(|s| {
             if s.is_empty() {
                 return Style::default();
@@ -101,8 +137,10 @@ fn parts_with<E: Element>(
     })
 }
 
+/// [`parts`] of one part, which an element keeps all its life: its typed
+/// styles, there as it is made, are followed as they are.
 fn part<E: Element>(el: E, props: DataTableProps, which: DataTablePart) -> E {
-    parts(el, props, move || vec![which])
+    parts(el, props, &[], move || vec![which])
 }
 
 /// `parts` with the column's own classes after the parts', which are the
@@ -114,6 +152,7 @@ fn column_parts<E: Element>(
     dt: &Dt,
     def: Memo<Option<usize>>,
     row: Option<Memo<Option<usize>>>,
+    states: &'static [DataTablePart],
     list: impl Fn() -> Vec<DataTablePart> + Clone + 'static,
 ) -> E {
     let props = dt.props;
@@ -165,7 +204,7 @@ fn column_parts<E: Element>(
             (a, b) => a.or(b),
         }
     });
-    el.app_class(move || {
+    let el = el.app_class(move || {
         let own = extra.get();
         props.classes.with(|c| {
             let list = list();
@@ -178,8 +217,9 @@ fn column_parts<E: Element>(
             }
             (!joined.is_empty()).then(|| SharedString::from(joined.join(" ")))
         })
-    })
-    .inline_style(move || {
+    });
+    let typed = props.styles.with_untracked(|s| s.any_typed(states));
+    state_part_style(el, typed, move || {
         props.styles.with(|s| {
             if s.is_empty() {
                 return Style::default();
@@ -365,7 +405,7 @@ fn range_drag(dt: Dt, hit_view: ElementRef) -> impl Fn(&TouchEvent) + Clone {
 }
 
 fn hit_layer(dt: Dt, lead: Lead) -> impl IntoElement {
-    let hit_view = element_ref();
+    let hit_view = dt.hit;
     let drag = range_drag(dt.clone(), hit_view);
     let props = dt.props;
     let (scroll_dt, hscroll_dt, strip_dt) = (dt.clone(), dt.clone(), dt.clone());
@@ -1248,6 +1288,7 @@ fn body_row(
     let (press_dt, menu_dt, class_dt) = (dt.clone(), dt.clone(), dt.clone());
     let el = parts_with(
         view()
+            .role(AccessibilityRole::Row)
             .absolute()
             .left_0()
             .style_when(move || row.get().is_none(), |s| s.hidden())
@@ -1286,6 +1327,7 @@ fn body_row(
                 ..AccessibilityState::default()
             }),
         props,
+        ROW_PARTS,
         list,
         move || class_dt.row_class(row.get()?),
     );
@@ -1348,6 +1390,7 @@ fn row_number(dt: Dt, row: Memo<Option<usize>>) -> impl IntoElement {
             .items_center()
             .justify_center(),
         props,
+        ROW_HEADER_PARTS,
         move || {
             let mut list = vec![DataTablePart::RowHeader];
             if row.get().is_some_and(|row| {
@@ -1511,6 +1554,7 @@ fn cell(
         &col_dt,
         def,
         Some(row),
+        CELL_PARTS,
         list,
     );
     if custom {
@@ -1687,8 +1731,7 @@ fn corner(dt: Dt) -> impl IntoElement {
 }
 
 fn header_region(dt: Dt, which: Region, w: Windows, custom: bool) -> impl IntoElement {
-    let (left_dt, width_dt, x_dt, titles_dt, groups_dt) =
-        (dt.clone(), dt.clone(), dt.clone(), dt.clone(), dt.clone());
+    let (left_dt, width_dt, x_dt, row_dt) = (dt.clone(), dt.clone(), dt.clone(), dt.clone());
     let shown = {
         let dt = dt.clone();
         move || match which {
@@ -1704,13 +1747,16 @@ fn header_region(dt: Dt, which: Region, w: Windows, custom: bool) -> impl IntoEl
             group_cells(&dt, which, &window, w.col_origin.get())
         })
     };
+    let levels = {
+        let dt = dt.clone();
+        computed(move || (0..dt.header_levels()).collect::<Vec<usize>>())
+    };
     when(shown, move || {
-        let (left_dt, width_dt, x_dt, titles_dt, groups_dt) = (
+        let (left_dt, width_dt, x_dt, row_dt) = (
             left_dt.clone(),
             width_dt.clone(),
             x_dt.clone(),
-            titles_dt.clone(),
-            groups_dt.clone(),
+            row_dt.clone(),
         );
         let list = match which {
             Region::Fixed => w.fixed_cols,
@@ -1738,40 +1784,98 @@ fn header_region(dt: Dt, which: Region, w: Windows, custom: bool) -> impl IntoEl
                         _ => Length::from(px(0.0)),
                     })
                     .child(each(
-                        groups,
-                        |g: &GroupCell| (g.level, g.from),
-                        move |group, _| {
-                            group_cell(groups_dt.clone(), group.get_untracked(), which, w)
-                        },
-                    ))
-                    .child(each(
-                        list,
-                        |def: &usize| *def,
-                        move |def, _| {
-                            title(titles_dt.clone(), def.get_untracked(), which, w, custom)
+                        levels,
+                        |row: &usize| *row,
+                        move |row, _| {
+                            header_row(
+                                row_dt.clone(),
+                                row.get_untracked(),
+                                which,
+                                w,
+                                custom,
+                                groups,
+                                list,
+                            )
                         },
                     )),
             )
     })
 }
 
+/// One row of the header: a level of group labels or the titles' row, with
+/// the row role, so a column header has a row to belong to.
+fn header_row(
+    dt: Dt,
+    index: usize,
+    which: Region,
+    w: Windows,
+    custom: bool,
+    groups: Memo<Vec<GroupCell>>,
+    list: Memo<Vec<usize>>,
+) -> impl IntoElement {
+    let (top_dt, height_dt, width_dt, groups_dt, titles_dt) =
+        (dt.clone(), dt.clone(), dt.clone(), dt.clone(), dt.clone());
+    let rows = {
+        let dt = dt.clone();
+        computed(move || {
+            let levels = dt.header_levels();
+            // Lowest level first: it is the one above the titles.
+            let Some(level) = levels.checked_sub(2 + index) else {
+                return Vec::new();
+            };
+            groups
+                .get()
+                .into_iter()
+                .filter(|group| group.level == level)
+                .collect()
+        })
+    };
+    let titles = {
+        let dt = dt.clone();
+        computed(move || index + 1 == dt.header_levels())
+    };
+    view()
+        .role(AccessibilityRole::Row)
+        .absolute()
+        .left_0()
+        .w(move || {
+            let width = match which {
+                Region::Scroll => w.span.get(),
+                Region::Fixed => width_dt.geo().fixed,
+                Region::End => width_dt.geo().end,
+                Region::Lead => 0.0,
+            };
+            Length::from(px(width))
+        })
+        .top(move || {
+            let h = top_dt.row_height_for_header();
+            Length::from(px(h * index as f32))
+        })
+        .h(move || Length::from(px(height_dt.row_height_for_header())))
+        .child(each(
+            rows,
+            |group: &GroupCell| (group.level, group.from),
+            move |group, _| group_cell(groups_dt.clone(), group.get_untracked(), which, w),
+        ))
+        .child(when(titles, move || {
+            let titles_dt = titles_dt.clone();
+            each(
+                list,
+                |def: &usize| *def,
+                move |def, _| title(titles_dt.clone(), def.get_untracked(), which, w, custom),
+            )
+        }))
+}
+
 /// A label over columns.
 fn group_cell(dt: Dt, group: GroupCell, which: Region, w: Windows) -> impl IntoElement {
     let props = dt.props;
-    let (left_dt, width_dt, top_dt) = (dt.clone(), dt.clone(), dt.clone());
+    let (left_dt, width_dt) = (dt.clone(), dt.clone());
     part(
         view()
             .absolute()
-            .top(move || {
-                let levels = top_dt.header_levels();
-                let h = top_dt.geo().header / levels as f32;
-                // Lowest level first: it is the one above the titles.
-                Length::from(px(h * (levels - 2 - group.level.min(levels - 2)) as f32))
-            })
-            .h(move || {
-                let g = dt.geo();
-                Length::from(px(g.header / dt.header_levels() as f32))
-            })
+            .top_0()
+            .h(relative(1.0))
             .left(move || {
                 left_dt.layout_rev.get();
                 let st = left_dt.st.borrow();
@@ -1861,7 +1965,7 @@ fn title(dt: Dt, def: usize, which: Region, w: Windows, custom: bool) -> impl In
         }
         list
     };
-    let (left_dt, width_dt, top_dt, hgt_dt) = (dt.clone(), dt.clone(), dt.clone(), dt.clone());
+    let (left_dt, width_dt) = (dt.clone(), dt.clone());
     let (press_dt, claim_dt, grant_dt, move_dt, up_dt, end_dt) = (
         dt.clone(),
         dt.clone(),
@@ -1882,12 +1986,8 @@ fn title(dt: Dt, def: usize, which: Region, w: Windows, custom: bool) -> impl In
                 ..AccessibilityState::default()
             })
             .absolute()
-            .top(move || {
-                let levels = top_dt.header_levels();
-                let h = top_dt.geo().header / levels as f32;
-                Length::from(px(h * (levels - 1) as f32))
-            })
-            .h(move || Length::from(px(hgt_dt.row_height_for_header())))
+            .top_0()
+            .h(relative(1.0))
             .left(move || {
                 left_dt.layout_rev.get();
                 let st = left_dt.st.borrow();
@@ -1960,6 +2060,7 @@ fn title(dt: Dt, def: usize, which: Region, w: Windows, custom: bool) -> impl In
         &col_dt,
         computed(move || Some(def)),
         None,
+        TITLE_PARTS,
         list,
     );
     let _ = &st_dt;
