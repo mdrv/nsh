@@ -24,6 +24,22 @@ patch set stabilizes, in the mdrv-gpui style `mdrv-nsh-<version>`).
 
 ## Sync history
 
+**2026-12-02: merged upstream/main (the v0.8.0 line, 444 commits).**
+Six conflicts, all small. `README.md` again (kept the fork banner). The
+desktop and capabilities docs, English and zh-CN (four files): upstream
+grew `pointerEvents: "box-none"` on the same rows the fork documents the
+layer shell on — both kept, upstream's row wording first. New:
+`Native.java` — upstream removed the `Share` and `AuthSession` event
+kinds and renumbered the Java opcodes to 90–95; the fork's `PAN_MOVE`
+follows them as **96**, matching the merged `EventKind::ALL`, where
+PanMove sits at index 96 (the events macro in `nsh-core/src/ops.rs`
+defines the order; `kind_from` reads Java's number as an index). The
+three patches survived: the pan-move patch is PanMove-last again, the
+layer patch's `layer::sync` call moved to `window.rs:1100`, and the docs
+note kept its Screen row. Verified: `cargo check --workspace` and the
+Linux platform crates (`nsh-platform-linux`, `nsh-linux-host`,
+`nsh-linux-app`, all targets) clean.
+
 **2026-11-16: merged upstream/main (v0.5.0 nightly line, 752 commits).**
 The merge retired three of the five patches — upstream built the same
 features, in most places better:
