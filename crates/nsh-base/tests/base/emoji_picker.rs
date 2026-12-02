@@ -389,3 +389,54 @@ fn a_key_press_changes_the_cell_left_and_the_cell_reached_only() {
     // The two cells' projected focus, and the harness's text.
     assert!(cost.items <= 4, "{cost:?}");
 }
+
+/// The bar's shape: one group, no search, the recent list a reactive
+/// prop that the select handler itself updates. Picking one emoji
+/// re-renders the list; picking after that must still pick.
+#[component]
+fn Tabbed() -> impl IntoElement {
+    let recent = signal(Vec::<SharedString>::new());
+    let log = signal(Vec::<String>::new());
+    let push = move |s: String| log.update(|l| l.push(s));
+    let recents = recent;
+    let mut labels = EmojiGroupLabels::default();
+    labels.smileys_emotion = Some("Smileys".into());
+    labels.recent = Some("Recent".into());
+    let el = emoji_picker()
+        .recent(move || recents.get())
+        .skin_tone(EmojiSkinTone::None)
+        .columns(10)
+        .searchable(false)
+        .groups(vec![EmojiGroupId::SmileysEmotion])
+        .group_labels(labels)
+        .empty(text("Nothing found"))
+        .on_select(move |e: &EmojiPickerEvent| {
+            if let EmojiPickerEvent::Select(emoji, base, _tone, _label) = e {
+                push(format!("select={emoji}"));
+                recents.update(|r| {
+                    r.retain(|kept| kept != base);
+                    r.insert(0, base.clone());
+                    r.truncate(24);
+                });
+            }
+        })
+        .w(px(520.0))
+        .h(px(500.0));
+    view()
+        .child(el)
+        .child(text(move || format!("log:{}", log.get().join(" "))))
+}
+
+#[test]
+fn a_pick_after_a_pick_still_picks() {
+    let mut app =
+        Headless::start(EngineConfig::new(nsh_testing::windowed_root::<Tabbed>())).unwrap();
+    app.first_render().unwrap();
+    app.wait_for("role:option").unwrap();
+    app.press("role:option[grinning face]").unwrap();
+    log_ends(&mut app, "select=😀");
+    app.press("role:option[slightly smiling face]").unwrap();
+    log_ends(&mut app, "select=🙂");
+    app.press("role:option[grinning face]").unwrap();
+    log_ends(&mut app, "select=😀");
+}

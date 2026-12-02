@@ -96,6 +96,23 @@ checkout as-is.
 
 ## Patches
 
+### base: the picker still picks after a pick (2026-12-03)
+
+_Why._ The bar's emoji picker updates its `recent` prop from inside the
+`on_select` handler, which re-renders the list on every pick. A click
+after a pick lands on freshly mounted cells, so the picker must keep
+emitting `Select` across that rebuild — this was suspected once and had
+no test.
+
+_What._ `tests/base/emoji_picker.rs` gains `Tabbed`, a harness shaped
+like the bar's picker (one group, no search, `recent` a reactive prop
+the handler itself updates) and `a_pick_after_a_pick_still_picks`, which
+picks three times across the two rebuilds and hears a `Select` after
+each. Run it with the feature the module is gated behind, and the
+target is the shared `base` binary:
+
+    cargo test -p nsh-base --features emoji-picker --test base a_pick
+
 ### linux: transparency (2026-12-02)
 
 _Why._ A layer-shell window marked `transparent` launched opaque: GTK
