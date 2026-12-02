@@ -99,8 +99,20 @@ const INTERFACE_SCHEME: &str = "gtk-interface-color-scheme";
 const FADE_IN: f64 = 150.0;
 const FADE_OUT: f64 = 120.0;
 
+/// Strips every background the theme or the menus style sheet would paint
+/// under a [`crate::window`] marked transparent; see [`install`].
+const TRANSPARENT_CSS: &str = "
+window.nsh-transparent,
+window.nsh-transparent .nsh-light, window.nsh-transparent .nsh-dark {
+  background-color: transparent;
+  background-image: none;
+}
+";
+
 const CSS: &str = "
-window.nsh-transparent, window.nsh-transparent .nsh-light, window.nsh-transparent .nsh-dark { background: none; }
+window.nsh-transparent, window.nsh-transparent .nsh-light, window.nsh-transparent .nsh-dark {
+  background-color: transparent; background-image: none;
+}
 window.nsh-no-shadow, window.nsh-no-shadow.csd { box-shadow: none; }
 /* An alert sits over the window undimmed, as a macOS sheet does: its card's
    shadow sets it apart. An action sheet dims what is behind it. */
@@ -300,18 +312,35 @@ pub(crate) fn watch_environment(surface: &Rc<Surface>) {
 /// Installs what every surface shares (once per thread): the style sheet
 /// and the watchers of the system's settings.
 fn install() {
-    if SYSTEM.with(|s| std::mem::replace(&mut s.borrow_mut().installed, true)) {
+    if SYSTEM.with(|s| s.borrow().installed) {
         return;
     }
     let Some(display) = gdk::Display::default() else {
+        // Marking installed before the display exists would skip the style
+        // sheet for the rest of the process, so wait for a display instead.
+        log::debug!("the system's style sheet waits for a display");
         return;
     };
+    SYSTEM.with(|s| s.borrow_mut().installed = true);
     let provider = gtk::CssProvider::new();
     provider.load_from_string(CSS);
     gtk::style_context_add_provider_for_display(
         &display,
         &provider,
         gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
+    log::debug!("the system's style sheet is installed");
+    // The menus style sheet paints its root's background (`white` in the
+    // light scheme) onto every widget carrying the scheme's root class, and
+    // it is attached after this one at the same priority, so it wins the
+    // cascade: a transparent window would sit on an opaque white base. Those
+    // rules therefore ride one priority higher.
+    let transparent = gtk::CssProvider::new();
+    transparent.load_from_string(TRANSPARENT_CSS);
+    gtk::style_context_add_provider_for_display(
+        &display,
+        &transparent,
+        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
     );
     let menus = gtk::CssProvider::new();
     menus.load_from_string(&crate::menu_style::css(&Default::default()));

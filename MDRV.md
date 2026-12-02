@@ -96,6 +96,35 @@ checkout as-is.
 
 ## Patches
 
+### linux: transparency (2026-12-02)
+
+_Why._ A layer-shell window marked `transparent` launched opaque: GTK
+painted a solid white base under its whole surface, so the compositor
+blended against white instead of the desktop. Two platform faults stacked.
+`install()` marked its one-shot guard done before a `GdkDisplay` existed,
+so the style sheet never installed at all; and once it did, the menus
+style sheet — attached later at the same `APPLICATION` priority — painted
+its light-scheme root background (`white`) onto every widget carrying the
+scheme's root class, including a transparent window's root view. GTK
+paints each widget's own CSS background before its snapshot, so that
+white sat under everything, folded into the render pass as an opaque
+clear, and never blended.
+
+_What._ `install()` now only flips the guard once a display exists, and a
+second provider carries the transparency rules one priority above the
+menus style sheet (`nsh-platform-linux/src/system.rs`):
+
+    window.nsh-transparent, window.nsh-transparent .nsh-light,
+    window.nsh-transparent .nsh-dark { background-color: transparent;
+                                        background-image: none; }
+
+The rules stay scoped to `nsh-transparent` windows so every other
+window keeps its theme background, and `background: none` shorthand is
+not used — GTK resolves it, but the explicit longhands are what actually
+clear the painted base in this cascade. Verified on Hyprland: the bar's
+strip pixels at launch equal the exact `0.72 × slate + 0.28 × wallpaper`
+blend, with no hide/show cycle needed.
+
 ### linux + core: windows on Wayland's layer shell (674350bf, extended 2026-11-30)
 
 _Why._ A bar, a panel, an on-screen keyboard or a wallpaper is not a window
