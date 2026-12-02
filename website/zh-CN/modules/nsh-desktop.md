@@ -210,7 +210,7 @@ let Some(doc) = open_window(
 | | `taskbar` | 它在任务栏上有按钮（Windows）。 |
 | | `workspaces` | `"current"` 或 `"all"`：它出现在哪些工作区（macOS 的空间）。 |
 | | `pointerEvents` | `"auto"`，或 `"none"`：点击穿透它到达下面的内容。需要 `windows` 权限的 `overlay`。 |
-| 屏幕 | `screenAnchor`、`screenMargin` | 把窗口固定到屏幕边缘：`"top"`、`"bottom"`、`"left"`、`"right"`、某个角（如 `"bottomLeft"`）、整条边（如 `"fullBottom"`）、`"topBottom"`、`"leftRight"` 或 `"all"`。`screenMargin` 是 `{ width, height }`，单位为点：`width` 是到左右边缘的距离，`height` 是到上下边缘的距离。在支持 layer shell 的 Wayland 上，窗口由合成器放置，出现在每个工作区。其他平台上它只是一个提示，不起作用。在被拉伸的方向上，窗口和屏幕一样大；其余方向取内容的尺寸，除非你给窗口设置了尺寸或 `sizeToContent`。 |
+| 屏幕 | `screenAnchor`、`screenMargin` | 把窗口固定到屏幕边缘：`"top"`、`"bottom"`、`"left"`、`"right"`、某个角（如 `"bottomLeft"`）、整条边（如 `"fullBottom"`）、`"topBottom"`、`"leftRight"` 或 `"all"`。`screenMargin` 是 `{ width, height }`，单位为点：`width` 是到左右边缘的距离，`height` 是到上下边缘的距离。在支持 layer shell 的 Wayland 上，窗口由合成器放置，出现在每个工作区。其他平台上它只是一个提示，不起作用。在被拉伸的方向上，窗口和屏幕一样大；其余方向取内容的尺寸，除非你给窗口设置了尺寸或 `sizeToContent`。在应用运行中途才打开的 layer 窗口会一直保持它打开时的尺寸，所以按需打开的窗口（菜单、弹出层）要给它最终的尺寸：固定到四条边的窗口给屏幕的尺寸。 |
 | | `exclusiveZone` | `"none"`（默认）或 `"auto"`：合成器按窗口的尺寸和边距让其他窗口避开它。仅 Linux。 |
 | | `layerNamespace` | 供合成器的 layer 规则匹配的名字，默认是窗口的 id。仅 Linux。 |
 | | `layerKeyboard` | `"auto"`（默认：设置了 `focusable` 且用户点击后才接收键盘）、`"none"`、`"onDemand"` 或 `"exclusive"`（一显示就接收键盘；需要 `windows` 权限的 `overlay`）。仅 Linux。 |
