@@ -256,6 +256,7 @@ pub(crate) fn install_on(surface: &Rc<Surface>, root: &NshView, window: Option<&
     legacy.set_propagation_phase(gtk::PropagationPhase::Capture);
     let weak = Rc::downgrade(surface);
     let window = window.map(|w| w.downgrade());
+    let enter_window = window.clone();
     legacy.connect_event(move |_, event| match weak.upgrade() {
         Some(surface) => {
             if surface.testing() && real_pointer(event.event_type()) {
@@ -272,9 +273,24 @@ pub(crate) fn install_on(surface: &Rc<Surface>, root: &NshView, window: Option<&
     });
     root.add_controller(legacy);
 
-    // Crossing events do not reach legacy controllers.
+    // Crossing events do not reach legacy controllers. The enter carries
+    // the position: a pointer that appears over a view (warped, or the
+    // first contact of a tablet's mouse) enters without a motion to
+    // follow, so hovering starts here as it would on leaving.
     let motion = gtk::EventControllerMotion::new();
     let weak = Rc::downgrade(surface);
+    let enter_weak = Rc::downgrade(surface);
+    motion.connect_enter(move |_, x, y| {
+        if let Some(surface) = enter_weak.upgrade().filter(|s| !s.testing()) {
+            *surface.input.window_root.borrow_mut() =
+                enter_window.as_ref().and_then(|w| w.upgrade());
+            let (x, y) = (x as f32, y as f32);
+            surface.input.last.set(Some((x, y)));
+            hover(&surface, x, y);
+            link_cursor(&surface, x, y);
+            mouse_moved(&surface, x, y, gdk::ModifierType::empty());
+        }
+    });
     motion.connect_leave(move |_| {
         // The real pointer leaving says nothing of the agent's.
         if let Some(surface) = weak.upgrade().filter(|s| !s.testing()) {
