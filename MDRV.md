@@ -96,6 +96,17 @@ checkout as-is.
 
 ## Patches
 
+### linux: clear the hover on the pointer's leaving (79e238bcc, 2026-12-03)
+
+_Why._ The Wayland leave event never reached the hover bookkeeping, so
+the views recorded as hovered stayed hovered: moving the pointer back
+over the same view heard nothing, since the enter diff found nothing
+new — a hover that works once and then never again.
+
+_What._ `T::LeaveNotify` now has an arm in the event match: it clears
+the hovered views (and the cursor's link) from the inside out, as the
+DOM's `pointerleave` does, so a re-enter enters again.
+
 ### base: the picker still picks after a pick (2026-12-03)
 
 _Why._ The bar's emoji picker updates its `recent` prop from inside the
