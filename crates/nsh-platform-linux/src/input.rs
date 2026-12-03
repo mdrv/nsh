@@ -757,6 +757,15 @@ fn dispatch(surface: &Rc<Surface>, event: &gdk::Event) -> glib::Propagation {
                 mouse_up(surface, x, y, event.modifier_state(), button);
             }
         }
+        // The pointer left the window: what it hovered hears so (inside
+        // out, as the DOM's pointerleave does) and the hover state
+        // clears, so re-entering at the same point enters again. A
+        // window that opens under the pointer takes it without a motion
+        // here, and only a cleared state lets the next hover happen.
+        T::LeaveNotify => {
+            set_hovered(surface, Vec::new(), x, y);
+            hover_link(surface, None, x, y);
+        }
         T::MotionNotify => {
             let pending = surface.input.window_press.borrow_mut().take();
             if let Some(press) = pending {
@@ -2754,6 +2763,15 @@ fn hover(surface: &Rc<Surface>, x: f32, y: f32) {
         let (lx, ly) = local(surface, v, x, y);
         crate::scroll::hovered(surface, v, lx, ly);
     }
+    let top = views.first().map(|v| {
+        (
+            v.state().id,
+            v.css_classes()
+                .iter()
+                .map(|c| c.to_string())
+                .collect::<Vec<_>>(),
+        )
+    });
     if input.hover_tracked.borrow().is_empty() && input.hovered.borrow().is_empty() {
         return;
     }
@@ -2767,7 +2785,10 @@ fn hover(surface: &Rc<Surface>, x: f32, y: f32) {
 /// `pointerleave` / `pointerenter`.
 fn set_hovered(surface: &Surface, views: Vec<NshView>, x: f32, y: f32) {
     let old = std::mem::replace(&mut *surface.input.hovered.borrow_mut(), views.clone());
-    let (left, entered) = input::hover_changes(&old, &views);
+    let (left, entered) = {
+        let (l, e) = input::hover_changes(&old, &views);
+        (l.collect::<Vec<_>>(), e.collect::<Vec<_>>())
+    };
     let state = surface
         .input
         .last_state
