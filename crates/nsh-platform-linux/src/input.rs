@@ -2763,15 +2763,6 @@ fn hover(surface: &Rc<Surface>, x: f32, y: f32) {
         let (lx, ly) = local(surface, v, x, y);
         crate::scroll::hovered(surface, v, lx, ly);
     }
-    let top = views.first().map(|v| {
-        (
-            v.state().id,
-            v.css_classes()
-                .iter()
-                .map(|c| c.to_string())
-                .collect::<Vec<_>>(),
-        )
-    });
     if input.hover_tracked.borrow().is_empty() && input.hovered.borrow().is_empty() {
         return;
     }
@@ -2785,10 +2776,7 @@ fn hover(surface: &Rc<Surface>, x: f32, y: f32) {
 /// `pointerleave` / `pointerenter`.
 fn set_hovered(surface: &Surface, views: Vec<NshView>, x: f32, y: f32) {
     let old = std::mem::replace(&mut *surface.input.hovered.borrow_mut(), views.clone());
-    let (left, entered) = {
-        let (l, e) = input::hover_changes(&old, &views);
-        (l.collect::<Vec<_>>(), e.collect::<Vec<_>>())
-    };
+    let (left, entered) = input::hover_changes(&old, &views);
     let state = surface
         .input
         .last_state
