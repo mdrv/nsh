@@ -862,6 +862,15 @@ fn resize(surface: &Surface, view: &NshView, width: f32, height: f32) {
         view.queue_allocate();
     }
     surface.control(|c| c.set_root_size(id, size, EdgeInsets::default()));
+    // Where the compositor lays it, for overlays anchored to its elements
+    // from another window.
+    if let Some(window) = view
+        .ancestor(gtk::Window::static_type())
+        .and_downcast::<gtk::Window>()
+        && let Some(origin) = crate::layer::origin(&window, size)
+    {
+        surface.control(|c| c.set_window_origin(id, Some(origin)));
+    }
     // The primary window's size is the app's `windowSize()`.
     crate::system::window_environment(surface);
     // The dialogs shown in it follow.
@@ -1098,6 +1107,18 @@ fn apply(
     ];
     if layer.into_iter().any(|set| set) {
         crate::layer::sync(window, full);
+        // Anchored elsewhere, it lies elsewhere now: said again, as the
+        // window's size was.
+        if let Some(view) = content.downcast_ref::<NshView>() {
+            let id = view.id();
+            let size = Size::new(
+                Points(content.width() as f32),
+                Points(content.height() as f32),
+            );
+            if let Some(origin) = crate::layer::origin(window, size) {
+                surface.control(|c| c.set_window_origin(id, Some(origin)));
+            }
+        }
     }
 }
 

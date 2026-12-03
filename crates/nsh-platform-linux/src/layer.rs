@@ -13,14 +13,14 @@
 //! along the others it is its content's, which the core fits
 //! (`sizeToContent`) and sends, since GTK measures a root at nothing.
 
-use gtk4 as gtk;
-use gtk4::glib::object::ObjectExt;
+use gtk4::{self as gtk, gdk, glib::object::ObjectExt, prelude::*};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 
 use nsh_core::desktop::{
     DisplayId, SizeToContent, WindowAnchor, WindowAttributes, WindowExclusiveZone,
     WindowLayerKeyboard, WindowLevel,
 };
+use nsh_core::{Point, Points, Size, geometry::point};
 
 /// What only the window's opening knows and its layer surface is named
 /// and placed by: the app's id of the window, which is the namespace it
@@ -50,6 +50,62 @@ fn placement(window: &gtk::Window) -> Option<Placement> {
     // SAFETY: the value lives as long as the window, which is borrowed
     // here, and is never replaced.
     Some(unsafe { data.as_ref() }.clone())
+}
+
+/// Where the compositor lays `window`, `size` wide and tall, on its
+/// monitor: its top left corner in screen coordinates, by the anchors and
+/// margins [`sync`] set, as the layer shell places a surface. An axis
+/// anchored at both edges stretches from margin to margin; at one edge the
+/// surface sits that margin off it; at neither it is centered, its margins
+/// moving it from there. `None` for a window the layer shell does not
+/// place: the compositor places that by its own rules, which nothing here
+/// knows. For overlays anchored to an element of another window
+/// ([`nsh_core::Core::set_window_origin`]).
+pub(crate) fn origin(window: &gtk::Window, size: Size<Points>) -> Option<Point<Points>> {
+    placement(window)?;
+    let monitor = window.monitor().or_else(|| {
+        gdk::Display::default()?
+            .monitors()
+            .item(0)
+            .and_downcast::<gdk::Monitor>()
+    })?;
+    let screen = monitor.geometry();
+    let side = |low: Edge, high: Edge, screen: i32, size: f32| {
+        axis(
+            window.is_anchor(low),
+            window.is_anchor(high),
+            window.margin(low),
+            window.margin(high),
+            screen,
+            size,
+        )
+    };
+    Some(point(
+        Points(
+            (f64::from(screen.x()) + side(Edge::Left, Edge::Right, screen.width(), size.width.0))
+                as f32,
+        ),
+        Points(
+            (f64::from(screen.y()) + side(Edge::Top, Edge::Bottom, screen.height(), size.height.0))
+                as f32,
+        ),
+    ))
+}
+
+/// Where the layer shell lays a surface along one axis of a screen
+/// `screen` points long, by the window's anchors and margins on that
+/// axis's two edges and the `size` it takes there: anchored at the low
+/// edge (or both), it starts `low`'s margin off that edge; at the high
+/// edge alone, it ends `high`'s margin short of that edge; at neither it
+/// is centered, its margins moving it from there.
+fn axis(low: bool, high: bool, margin_low: i32, margin_high: i32, screen: i32, size: f32) -> f64 {
+    match (low, high) {
+        (true, _) => f64::from(margin_low),
+        (false, true) => f64::from(screen - margin_high) - f64::from(size),
+        (false, false) => {
+            (f64::from(screen) - f64::from(size)) / 2.0 + f64::from(margin_low - margin_high)
+        }
+    }
 }
 
 /// Whether this display offers the layer shell protocol. The library is
@@ -319,5 +375,30 @@ mod tests {
     fn margins_round_and_stay_positive() {
         assert_eq!(round(-5.6), 0, "a negative margin is not an inset");
         assert_eq!(round(7.4), 7);
+    }
+
+    // The places a strip and its keyboard take on a 1920 × 1080 screen,
+    // as Hyprland lays them: the strip's window is anchored left, right
+    // and bottom; the keyboard's left, right and bottom, 36 above the
+    // strip; a panel anchored nowhere is centered.
+    #[test]
+    fn an_axis_sits_where_the_layer_shell_lays_it() {
+        let strip = (
+            axis(true, true, 0, 0, 1920, 1920.0),
+            axis(false, true, 0, 0, 1080, 36.0),
+        );
+        assert_eq!(strip, (0.0, 1044.0));
+        let keyboard = (
+            axis(true, true, 0, 0, 1920, 1920.0),
+            axis(false, true, 0, 36, 1080, 238.0),
+        );
+        assert_eq!(keyboard, (0.0, 806.0));
+        let panel = (
+            axis(false, false, 10, 20, 1920, 300.0),
+            axis(true, false, 40, 0, 1080, 200.0),
+        );
+        assert_eq!(panel, (800.0, 40.0), "centered, 10 toward the left of that");
+        // A top strip lies off the top edge, not the bottom.
+        assert_eq!(axis(true, false, 0, 0, 1080, 36.0), 0.0);
     }
 }

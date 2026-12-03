@@ -96,6 +96,27 @@ checkout as-is.
 
 ## Patches
 
+### core + engine + linux: an overlay anchored to an element of another window (2026-12-03)
+
+_Why._ An overlay can follow an element beside itself, but a strip's
+popups live in their own layer windows: an element of the strip was out
+of reach, so every card sat at a hand-picked offset that broke whenever
+the strip changed shape.
+
+_What._ The platform reports each layer window's origin on the screen
+(`resize` and after a layer re-sync, through the new
+`EngineControl::set_window_origin` → `Core::set_window_origin`), and an
+overlay whose anchor belongs to another window translates the anchor's
+box by the two origins (`Core::overlay_origin`'s `across_windows`). The
+place and flip rules are the same as within a window.
+
+Verification: a core test drives two windows and asserts the overlay's
+frame across six origin changes (`an_overlay_follows_its_anchor_into_
+another_window`); `layer::axis` has a unit test per layer-shell rule
+(strip, keyboard, panel, top strip); the bar's date and calendar cards
+were screenshotted above, below, beside-left and beside-right of the
+clock, the card's edge at the clock's edge with a 6 px gap.
+
 ### linux: clear the hover on the pointer's leaving (79e238bcc, 2026-12-03)
 
 _Why._ The Wayland leave event never reached the hover bookkeeping, so

@@ -32373,9 +32373,114 @@ mod rust_windows {
         }))
     }
 
-    // #1344: attributes a window's own content sets while it first opens
-    // reach the window, after the open and over its options.
+    // An overlay anchored to an element of another window lies beside that
+    // element where the two windows lie on the screen, as the platform
+    // reports their corners; a window it cannot place is taken as the
+    // overlay's own.
     #[test]
+    fn an_overlay_follows_its_anchor_into_another_window() {
+        use crate::element::desktop::open_window;
+        use crate::element::{element_ref, overlay};
+        use crate::overlay::{Align, Placement};
+        let mut c = core();
+        c.set_environment(crate::element::Environment {
+            os: crate::platform::Os::MacOs,
+            ..Default::default()
+        });
+        c.mount_root(&Root::of::<Empty>());
+        let _ = c.commit().expect("commit");
+        c.set_snap_to_window_margin(px(0.0));
+        // A strip 400 wide and 36 tall with a clock 60 × 16 at (340, 10),
+        // and a screen-sized window beside it: the clock's ref is shared.
+        let clock = {
+            let _entered = c.components.runtime.enter();
+            element_ref()
+        };
+        let (in_strip, in_popup) = (clock.clone(), clock.clone());
+        let strip = {
+            let _entered = c.components.runtime.enter();
+            open_window(
+                window()
+                    .id("strip")
+                    .default_size(Size::new(px(400.0), px(36.0)))
+                    .content(move || {
+                        view()
+                            .w(px(400.0))
+                            .h(px(36.0))
+                            .pl(px(340.0))
+                            .pt(px(10.0))
+                            .child(view().w(px(60.0)).h(px(16.0)).element_ref(&in_strip))
+                    }),
+            )
+            .expect("opens on a desktop");
+        };
+        let popup = {
+            let _entered = c.components.runtime.enter();
+            open_window(
+                window()
+                    .id("popup")
+                    .default_size(Size::new(px(400.0), px(800.0)))
+                    .content(move || {
+                        view().w(px(400.0)).h(px(800.0)).child(
+                            overlay()
+                                .anchor_content(&in_popup)
+                                .placement(Placement::Top)
+                                .align(Align::End)
+                                .offset(px(6.0))
+                                .child(view().w(px(120.0)).h(px(40.0))),
+                        )
+                    }),
+            )
+            .expect("opens on a desktop");
+        };
+        let batch = c.commit().expect("commit");
+        let (strip_root, popup_root) = (c.window_ids["strip"].0, c.window_ids["popup"].0);
+        assert_ne!(strip_root, popup_root);
+        let overlay = c.nodes[c.overlays[0] as usize].id;
+        // Without the windows' places the clock is taken as in the popup's
+        // own window, 10 points down: above it there is no room, so the
+        // overlay flips below it.
+        assert_eq!(
+            frame_of(&batch, overlay),
+            Some(rect(280.0, 32.0, 120.0, 40.0))
+        );
+        // The strip lies at the bottom of the screen, the popup fills it.
+        c.set_window_origin(strip_root, Some(point(px(0.0), px(764.0))));
+        c.set_window_origin(popup_root, Some(point(px(0.0), px(0.0))));
+        let batch = c.commit().expect("commit");
+        assert_eq!(
+            frame_of(&batch, overlay),
+            Some(rect(280.0, 728.0, 120.0, 40.0))
+        );
+        // The strip moves to the top edge: the overlay follows, below it.
+        c.set_window_origin(strip_root, Some(point(px(0.0), px(0.0))));
+        let batch = c.commit().expect("commit");
+        assert_eq!(
+            frame_of(&batch, overlay),
+            Some(rect(280.0, 32.0, 120.0, 40.0))
+        );
+        c.set_window_origin(strip_root, Some(point(px(0.0), px(764.0))));
+        let batch = c.commit().expect("commit");
+        assert_eq!(
+            frame_of(&batch, overlay),
+            Some(rect(280.0, 728.0, 120.0, 40.0))
+        );
+        // A window the platform cannot place is taken as the overlay's
+        // own: the clock as if 10 points down the popup.
+        c.set_window_origin(popup_root, None);
+        let batch = c.commit().expect("commit");
+        assert_eq!(
+            frame_of(&batch, overlay),
+            Some(rect(280.0, 32.0, 120.0, 40.0))
+        );
+        c.set_window_origin(popup_root, Some(point(px(0.0), px(0.0))));
+        let batch = c.commit().expect("commit");
+        assert_eq!(
+            frame_of(&batch, overlay),
+            Some(rect(280.0, 728.0, 120.0, 40.0))
+        );
+    }
+
     fn attributes_set_while_a_window_opens_are_kept() {
         let mut c = core();
         c.set_environment(crate::element::Environment {

@@ -821,6 +821,42 @@ impl<M: TextEngine> Core<M> {
     /// against the view it follows ([`Self::hint_anchor`]); one on a link
     /// of a text where the pointer came over the link (its text block
     /// for the keyboard focus, which comes with no pointer).
+    /// The window an overlay's anchor is an element of, when it anchors to
+    /// one (a node, its content, a node beside another): the anchor's own.
+    pub(super) fn anchored_window(&self, key: Key) -> Option<NodeId> {
+        let node = match self.resolved_anchor(key) {
+            OverlayAnchor::Node(node) | OverlayAnchor::Content(node) => node,
+            OverlayAnchor::Beside { node, .. } => node,
+            _ => return None,
+        };
+        self.key(node).ok().map(|k| self.window_of(k))
+    }
+
+    /// An anchor in another window, moved to where that window lies beside
+    /// the overlay's: by the two corners on the screen as the platform
+    /// reports them ([`super::Core::set_window_origin`]). The same window,
+    /// or one the platform cannot place, leaves the box where it is: the
+    /// anchor is then taken as in the overlay's own window.
+    fn across_windows(&self, key: Key, bounds: Bounds<Points>) -> Bounds<Points> {
+        let Some(from) = self.anchored_window(key) else {
+            return bounds;
+        };
+        let to = self.window_of(key);
+        if from == to {
+            return bounds;
+        }
+        match (self.window_origins.get(&from), self.window_origins.get(&to)) {
+            (Some(from), Some(to)) => Bounds {
+                origin: point(
+                    bounds.origin.x + from.x - to.x,
+                    bounds.origin.y + from.y - to.y,
+                ),
+                size: bounds.size,
+            },
+            _ => bounds,
+        }
+    }
+
     fn resolved_anchor(&self, key: Key) -> OverlayAnchor {
         let Some(state) = self.overlay(key) else {
             return OverlayAnchor::None;
@@ -1743,6 +1779,8 @@ impl<M: TextEngine> Core<M> {
             self.set_native_overlay_anchor(key, own);
             return origin;
         };
+        // An element of another window lies where that window lies.
+        let anchor = self.across_windows(key, anchor);
         let Some(area) = self.overlay_area(key, host) else {
             return frame.origin;
         };

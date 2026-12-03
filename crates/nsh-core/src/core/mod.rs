@@ -1770,6 +1770,9 @@ pub struct Core<M: TextEngine> {
     /// The windows of the app's own, by the app's id: their root nodes,
     /// and whether their placement is kept.
     window_ids: rustc_hash::FxHashMap<String, (NodeId, bool)>,
+    /// Where the platform lays each window's root view on the screen, by
+    /// root node, as it reports it ([`Core::set_window_origin`]).
+    window_origins: rustc_hash::FxHashMap<NodeId, Point<Points>>,
     /// Explicit quit mode set by the app (`nsh.json` `application.quitMode`,
     /// `Application.setQuitMode`, [`Core::set_quit_mode`]); `None` until
     /// the app chooses one.
@@ -1873,6 +1876,7 @@ impl<M: TextEngine> Core<M> {
             denied: Default::default(),
             windows: Default::default(),
             window_ids: Default::default(),
+            window_origins: Default::default(),
             runs: Default::default(),
             folded: Default::default(),
             // Until the host or app sets one: a bare core keeps running
@@ -2078,6 +2082,37 @@ impl<M: TextEngine> Core<M> {
         {
             root.reported = Some(size);
             root.insets = insets;
+            self.needs_layout = true;
+        }
+    }
+
+    /// Where the platform lays the root view of window `id` (the main
+    /// window's is [`ROOT_ID`]) on the screen: its top left corner, in
+    /// screen coordinates. An overlay anchored to an element of another
+    /// window ([`element::overlay`](crate::element::overlay)) is placed
+    /// as the two windows lie ([`Core::overlay_origin`]). `None` when the
+    /// platform cannot know it (a window a window manager places by its
+    /// own rules): the anchor is then taken as in the overlay's own
+    /// window, where it cannot be followed.
+    pub fn set_window_origin(&mut self, id: NodeId, origin: Option<Point<Points>>) {
+        let had = self.window_origins.get(&id).copied();
+        if had == origin {
+            return;
+        }
+        match origin {
+            Some(origin) => {
+                self.window_origins.insert(id, origin);
+            }
+            None => {
+                self.window_origins.remove(&id);
+            }
+        }
+        // An overlay placed against an element of that window, or in it,
+        // lies somewhere else now.
+        if self.overlays.iter().any(|key| {
+            self.anchored_window(*key) == Some(id)
+                || self.key(*key).ok().map(|k| self.window_of(k)) == Some(id)
+        }) {
             self.needs_layout = true;
         }
     }

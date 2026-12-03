@@ -1603,6 +1603,9 @@ enum Message {
     /// The displays (desktops).
     Displays(Arc<[nsh_core::desktop::Display]>),
     RootSize(NodeId, Size<Points>, EdgeInsets),
+    /// Where the platform lays a window's root view on the screen
+    /// ([`EngineControl::set_window_origin`]).
+    WindowOrigin(NodeId, Option<Point<Points>>),
     /// Where the root view's anchored overlays may go
     /// ([`EngineControl::set_overlay_area`]).
     OverlayArea(Option<nsh_core::Bounds<Points>>),
@@ -1821,6 +1824,14 @@ impl EngineControl {
     /// back after its layout ([`MountSink::root_resized`]).
     pub fn set_root_size(&self, id: NodeId, size: Size<Points>, insets: EdgeInsets) {
         let _ = self.tx.send(Message::RootSize(id, size, insets));
+    }
+
+    /// Where the platform lays the root view of window `id` on the screen
+    /// (its top left corner; `None` when it cannot know), for overlays
+    /// anchored to an element of another window
+    /// ([`nsh_core::Core::set_window_origin`]).
+    pub fn set_window_origin(&self, id: NodeId, origin: Option<Point<Points>>) {
+        let _ = self.tx.send(Message::WindowOrigin(id, origin));
     }
 
     /// Where the root view's anchored overlays may be placed, in its
@@ -4659,6 +4670,7 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
             }
         }
         Message::OverlayArea(area) => state.core.set_overlay_area(area),
+        Message::WindowOrigin(id, origin) => state.core.set_window_origin(id, origin),
         Message::PressBeyondRoot(page) => {
             let pressed = state.core.presses_beyond_root(page);
             press_outside(script, &mut state.core, pressed);
