@@ -2225,10 +2225,11 @@ impl<M: TextEngine> Core<M> {
         }
         // An overlay placed against an element of that window, or in it,
         // lies somewhere else now.
-        if self.overlays.iter().any(|key| {
-            self.anchored_window(*key) == Some(id)
-                || self.key(*key).ok().map(|k| self.window_of(k)) == Some(id)
-        }) {
+        if self
+            .overlays
+            .iter()
+            .any(|key| self.anchored_window(*key) == Some(id) || self.window_of(*key) == id)
+        {
             self.needs_layout = true;
         }
     }

@@ -33393,15 +33393,18 @@ mod rust_windows {
             frame_of(&batch, overlay),
             Some(rect(280.0, 728.0, 120.0, 40.0))
         );
-        // A window the platform cannot place is taken as the overlay's
-        // own: the clock as if 10 points down the popup.
+        // The popup's own window loses its report: where the anchor really
+        // is is unknowable, and a placement made now would stand where the
+        // window happens to start. The overlay parks off the screen, and
+        // the report lays it out again.
         c.set_window_origin(popup_root, None);
         let batch = c.commit().expect("commit");
         assert_eq!(
             frame_of(&batch, overlay),
-            Some(rect(280.0, 32.0, 120.0, 40.0))
+            Some(rect(-100_000.0, -100_000.0, 120.0, 40.0))
         );
         c.set_window_origin(popup_root, Some(point(px(0.0), px(0.0))));
+        // The report is back: placed as before.
         let batch = c.commit().expect("commit");
         assert_eq!(
             frame_of(&batch, overlay),

@@ -1113,24 +1113,42 @@ impl<M: TextEngine> Core<M> {
     /// the overlay's: by the two corners on the screen as the platform
     /// reports them ([`super::Core::set_window_origin`]). The same window,
     /// or one the platform cannot place, leaves the box where it is: the
-    /// anchor is then taken as in the overlay's own window.
-    fn across_windows(&self, key: Key, bounds: Bounds<Points>) -> Bounds<Points> {
+    /// anchor is then taken as in the overlay's own window. `None` when
+    /// Whether the overlay's anchor element lies in another window than
+    /// the one that hosts the overlay ([`Self::across_windows`] translated
+    /// it into the host's coordinates).
+    fn anchor_lies_across(&self, host: NodeId, anchor: OverlayAnchor) -> bool {
+        match anchor {
+            OverlayAnchor::Node(id) => self.window_of(id) != host,
+            _ => false,
+        }
+    }
+
+    /// the overlay's own window has not reported where it lies yet: where
+    /// the anchor really is is unknowable, and a placement made now would
+    /// stand where the window happens to start — nothing is placed this
+    /// frame, and the report lays the overlay out again.
+    fn across_windows(&self, key: Key, bounds: Bounds<Points>) -> Option<Bounds<Points>> {
         let Some(from) = self.anchored_window(key) else {
-            return bounds;
+            return Some(bounds);
         };
         let to = self.window_of(key);
         if from == to {
-            return bounds;
+            return Some(bounds);
         }
         match (self.window_origins.get(&from), self.window_origins.get(&to)) {
-            (Some(from), Some(to)) => Bounds {
-                origin: point(
-                    bounds.origin.x + from.x - to.x,
-                    bounds.origin.y + from.y - to.y,
-                ),
-                size: bounds.size,
-            },
-            _ => bounds,
+            (Some(from), Some(to)) => {
+                let out = Bounds {
+                    origin: point(
+                        bounds.origin.x + from.x - to.x,
+                        bounds.origin.y + from.y - to.y,
+                    ),
+                    size: bounds.size,
+                };
+                Some(out)
+            }
+            (Some(_), None) => None,
+            _ => Some(bounds),
         }
     }
 
@@ -2281,7 +2299,17 @@ impl<M: TextEngine> Core<M> {
             return origin;
         };
         // An element of another window lies where that window lies.
-        let anchor = self.across_windows(key, anchor);
+        let Some(anchor) = self.across_windows(key, anchor) else {
+            // The overlay's own window has not said where it lies on the
+            // screen yet: where the anchor really is is unknowable, and a
+            // placement made now would stand where the window happens to
+            // start. The overlay parks far off its window's screen —
+            // every display's reach ends long before this — so nothing of
+            // it shows; the report relays the layout
+            // ([`super::Core::set_window_origin`]) and this runs again
+            // with both origins known.
+            return point(Points(-100_000.0), Points(-100_000.0));
+        };
         let Some(area) = self.overlay_area(key, host) else {
             return frame.origin;
         };
@@ -2415,9 +2443,14 @@ impl<M: TextEngine> Core<M> {
         };
         // Placed by the platform: where it said it went while its anchor
         // and size are those it was placed for, told the room it was laid
-        // out in.
+        // out in. An overlay anchored across windows is not the platform's
+        // to place: its own window was merely told a room because it
+        // shares the screen with another window's popups, so it keeps the
+        // placement computed above.
         let placed = match self.overlay_room(host) {
-            Some(OverlayRoom::PlacedByPlatform(_)) => {
+            Some(OverlayRoom::PlacedByPlatform(_))
+                if !self.anchor_lies_across(host, resolved_anchor) =>
+            {
                 let room = self
                     .overlay_layout_room(key, host, Some(anchor))
                     .unwrap_or(placed.available);

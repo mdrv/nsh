@@ -63,7 +63,7 @@ of the bar read the screen before the fake compositor's answer landed
 cross-window patch: there the overlay still belongs to the window its
 anchor is in. Upstream also moved the motion controller's `leave` into
 `pointer_left` (`input.rs`), which clears what `79e238bcc`'s arm
-clears: see that patch and *Considered, not patched*.
+clears: see that patch and _Considered, not patched_.
 
 Verified: `cargo build -p nsh-cli`, `cargo check --workspace` and
 `cargo clippy --workspace --all-targets` (one warning, upstream's own,
@@ -186,6 +186,25 @@ another_window`); `layer::axis` has a unit test per layer-shell rule
 were screenshotted above, below, beside-left and beside-right of the
 clock, the card's edge at the clock's edge with a 6 px gap.
 
+_Since 2026-12-05._ A card placed before its own window's origin was
+reported stood where the window happened to start — the bar's date
+card flashed at the screen's top-left until the report caught up.
+`across_windows` now holds (returns `None`) while the overlay's own
+window has no origin report: `overlay_origin` parks the overlay far
+off its window's screen for that frame, and the report's
+`needs_layout` lays the overlay out again the moment the report
+lands, so the first frame a card paints is a correct one. The test
+asserts the parked frame and the restored one.
+
+_Since 2026-12-05, later._ A window is also told an overlay room for
+popups of _another_ window's overlays (#3985), and the room's
+platform-placed path was answering the card's placement with reports
+that were never its own — the card wandered between three origins in
+one hover. An overlay anchored across windows keeps the placement
+computed here (`anchor_lies_across` tells it from one the platform
+placed); with that, the card holds one origin and the bar needed no
+gate of its own.
+
 ### linux: clear the hover on the pointer's leaving (79e238bcc, 2026-12-03)
 
 _Why._ The Wayland leave event never reached the hover bookkeeping, so
@@ -204,7 +223,7 @@ popup of the window goes too. That `leave` handler is upstream's, from
 the GTK backend's first commit: it is what a real pointer's leaving
 runs. The arm above sits in the legacy match, which the file's own
 comment says a crossing never reaches. It is kept for now: see
-*Considered, not patched*.
+_Considered, not patched_.
 
 ### linux: hover the view a pointer enters (b29796f45, 2026-12-03)
 
