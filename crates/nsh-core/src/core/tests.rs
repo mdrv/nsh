@@ -33324,8 +33324,8 @@ mod rust_windows {
             let _entered = c.components.runtime.enter();
             element_ref()
         };
-        let (in_strip, in_popup) = (clock.clone(), clock.clone());
-        let strip = {
+        let (in_strip, in_popup) = (clock, clock);
+        {
             let _entered = c.components.runtime.enter();
             open_window(
                 window()
@@ -33342,7 +33342,7 @@ mod rust_windows {
             )
             .expect("opens on a desktop");
         };
-        let popup = {
+        {
             let _entered = c.components.runtime.enter();
             open_window(
                 window()
