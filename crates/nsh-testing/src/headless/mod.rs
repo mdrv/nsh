@@ -38,6 +38,7 @@
 mod animation;
 mod audio;
 mod browser;
+mod engine_panic;
 mod keyboard;
 #[cfg(feature = "live")]
 mod live;
@@ -92,6 +93,11 @@ use crate::{
 pub const WAIT: Duration = Duration::from_secs(5);
 /// How long the app must render nothing after a step for it to be done.
 const QUIET: Duration = Duration::from_millis(100);
+
+/// How long a look of [`Headless::next_frame`] waits in real time on a
+/// paused clock ([`Headless::pause_clock`]), as `waitUntil` looks on the
+/// system's clock.
+const PAUSED_LOOK: Duration = Duration::from_millis(50);
 /// How long a step waits for the app to be quiet at most: an app with a
 /// running timer or animation never is.
 const SETTLE: Duration = Duration::from_secs(2);
@@ -118,6 +124,21 @@ struct ChannelSink {
     wanted: Option<Arc<AtomicBool>>,
     /// On the system's clock: frames asked for and not yet given.
     frames: Arc<AtomicUsize>,
+    /// Why the engine stopped, once its thread panicked ([`Drop`]).
+    stopped: Arc<OnceLock<String>>,
+}
+
+impl Drop for ChannelSink {
+    /// The engine owns its sink on its thread: dropped while that thread
+    /// unwinds, the engine is gone. Recorded before the channels close, so
+    /// a driver that finds them closed finds why too.
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = self
+                .stopped
+                .set(engine_panic::failure(engine_panic::take()));
+        }
+    }
 }
 
 impl MountSink for ChannelSink {
@@ -165,6 +186,8 @@ struct Launched {
     wanted: Option<Arc<AtomicBool>>,
     /// On the system's clock: frames asked for and not yet given.
     frames: Arc<AtomicUsize>,
+    /// Why the engine stopped, once it did (`ChannelSink::stopped`).
+    stopped: Arc<OnceLock<String>>,
 }
 
 /// Reports `url` as a link the system handed the app.
@@ -215,12 +238,19 @@ where
     let control = Arc::new(OnceLock::new());
     let wanted = config.clock.is_manual().then(Arc::default);
     let frames = Arc::new(AtomicUsize::new(0));
+    let stopped = Arc::new(OnceLock::new());
     let sink = ChannelSink {
         batches,
         errors,
         control: control.clone(),
         wanted: wanted.clone(),
         frames: frames.clone(),
+        stopped: stopped.clone(),
+    };
+    // Made on the engine's thread: its panics are kept for the sink.
+    let text_engine = move || {
+        engine_panic::watch_this_thread();
+        text_engine()
     };
     let engine = Engine::start_with(config, text_engine, sink, |control| {
         // Steps reach every view of a page, below its fold too.
@@ -239,6 +269,7 @@ where
         errors: errors_rx,
         wanted,
         frames,
+        stopped,
     })
 }
 
@@ -379,6 +410,10 @@ pub struct Headless {
     touches: Vec<touches::HeldTouch>,
     /// Milliseconds since the first of [`Headless::touches`] went down.
     touch_time: f64,
+    /// When [`Headless::touch_time`] last moved, on the app's clock: the
+    /// app's time a later `touch` step finds passed since (a `wait`)
+    /// passed for the fingers down too.
+    touch_at: Option<nsh_core::time::Instant>,
     /// The selection of the selectable view the mouse last pressed in.
     selection: Option<selection::AreaSelection>,
     screen: Screen,
@@ -413,6 +448,28 @@ pub struct Headless {
     /// The app left (`process.exit`, `Command::ExitApp`): no more batches
     /// come, and waits end.
     exited: bool,
+    /// Why the manual clock can no longer be trusted: a move the engine
+    /// took up did not finish, so it may still move the clock under a later
+    /// step. Every step fails from then on (`check`).
+    clock_lost: Option<String>,
+    /// Why the step's clock move did not happen: the engine took it up
+    /// neither in [`MAX_IDLE`] (it was busy, or stalled), so it was
+    /// withdrawn and the clock stayed. The step fails with it (`check`).
+    clock_stalled: Option<String>,
+    /// Why the engine stopped: its thread panicked. Every step fails with
+    /// it from then on (`check`), and no wait waits for the engine.
+    stopped: Arc<OnceLock<String>>,
+    /// A step failed with `stopped`.
+    stop_reported: bool,
+    /// The test paused the manual clock ([`Headless::pause_clock`]): only
+    /// its explicit steps move it.
+    clock_paused: bool,
+    /// How long a move of the manual clock is waited for before it is
+    /// withdrawn ([`MAX_IDLE`]).
+    clock_wait: Duration,
+    /// How much longer a move the engine took up by then is waited for
+    /// before the clock is lost ([`MAX_IDLE`]).
+    clock_grace: Duration,
     /// The surface's environment and size, as the platform last reported.
     environment: Environment,
     viewport: Size<Points>,
@@ -615,6 +672,7 @@ impl Headless {
             errors,
             wanted,
             frames,
+            stopped,
         } = launch(config, displays, text_engine, link)?;
         let mut screen = Screen::default();
         screen.set_viewport(viewport);
@@ -636,6 +694,7 @@ impl Headless {
             finger: None,
             touches: Vec::new(),
             touch_time: 0.0,
+            touch_at: None,
             selection: None,
             screen,
             animator: Animator::new(clock.clone()),
@@ -652,6 +711,13 @@ impl Headless {
             applied: 0,
             reported: 0,
             exited: false,
+            clock_lost: None,
+            clock_stalled: None,
+            stopped,
+            stop_reported: false,
+            clock_paused: false,
+            clock_wait: MAX_IDLE,
+            clock_grace: MAX_IDLE,
             environment,
             viewport,
             observer: None,
@@ -678,7 +744,9 @@ impl Headless {
 
     /// The step `clock.runFor(<ms>)`: moves the app's manual clock by
     /// `time`, a display frame at a time (timers, frames and native
-    /// animations run as they come due), then settles.
+    /// animations run as they come due), then settles. A paused clock
+    /// ([`Headless::pause_clock`]) stays paused, with a frame the app asks
+    /// for after it waiting for the next move.
     pub fn run_for(&mut self, time: Duration) -> Result<(), String> {
         self.manual_clock("runFor")?;
         self.step(format!("clock.runFor({})", time.as_millis()));
@@ -688,13 +756,51 @@ impl Headless {
 
     /// The step `clock.fastForward(<ms>)`: moves the app's manual clock by
     /// `time` at once, as a device waking from sleep does: the timers due
-    /// meanwhile run once each, then the app settles.
+    /// meanwhile run once each, then the app settles. On a paused clock a
+    /// frame the app asked for comes once, at the new time.
     pub fn fast_forward(&mut self, time: Duration) -> Result<(), String> {
         self.manual_clock("fastForward")?;
         self.step(format!("clock.fastForward({})", time.as_millis()));
         self.clock.advance_to(self.clock.now() + time);
-        self.advance(Duration::ZERO);
+        if self.clock_paused {
+            self.frame(Duration::ZERO);
+        } else {
+            self.advance(Duration::ZERO);
+        }
         self.done()
+    }
+
+    /// The step `clock.pause()`: from now on only the test's explicit
+    /// steps move the app's manual clock (`clock.runFor`,
+    /// `clock.fastForward`, and gestures by the time they take). Other
+    /// steps and settling run what is due at the current time and leave
+    /// the clock where it is: a frame the app asks for waits for the next
+    /// move, and native animations keep their values. Waits wait in real
+    /// time only and fail at their timeout, as Playwright's
+    /// `clock.pauseAt`.
+    pub fn pause_clock(&mut self) -> Result<(), String> {
+        self.manual_clock("pause")?;
+        // Such a clock moves with every frame the engine runs, which a
+        // pause cannot hold.
+        if self.clock.moves_with_frames() {
+            return Err(
+                "clock.pause needs a manual clock that moves only when told, not one that moves \
+                 with the display's frames (`Clock::with_frames`)"
+                    .into(),
+            );
+        }
+        self.step("clock.pause()");
+        self.clock_paused = true;
+        Ok(())
+    }
+
+    /// The step `clock.resume()`: steps and waits move the app's manual
+    /// clock again while the app animates ([`Headless::pause_clock`]).
+    pub fn resume_clock(&mut self) -> Result<(), String> {
+        self.manual_clock("resume")?;
+        self.step("clock.resume()");
+        self.clock_paused = false;
+        Ok(())
     }
 
     /// Sets the wall time of the app's manual clock (`Date.now()`) to `at`,
@@ -705,9 +811,11 @@ impl Headless {
         Ok(())
     }
 
-    /// An error unless the app's clock is manual.
+    /// An error unless the app's clock is manual, and still trusted.
     fn manual_clock(&self, what: &str) -> Result<(), String> {
-        if self.clock.is_manual() {
+        if let Some(lost) = &self.clock_lost {
+            Err(lost.clone())
+        } else if self.clock.is_manual() {
             Ok(())
         } else {
             Err(format!(
@@ -717,29 +825,76 @@ impl Headless {
     }
 
     /// Moves the manual clock by `by` and waits until the engine got
-    /// there (its batches sent).
-    fn advance(&self, by: Duration) {
+    /// there (its batches sent), [`MAX_IDLE`] at most.
+    ///
+    /// A move the engine has not taken up by then is withdrawn: the clock
+    /// stays where it is, instead of moving when a stalled engine comes
+    /// back, under a later step that holds it still, and the step fails
+    /// (`clock_stalled`). One the engine took up is waited for as long
+    /// again, so it lands in this step; one that outlasts that leaves the
+    /// clock untrusted, and every later step fails (`clock_lost`). False
+    /// when the clock did not get there.
+    fn advance(&mut self, by: Duration) -> bool {
+        // A failed move asks for no more: the step fails at its check.
+        if self.clock_failed() {
+            return false;
+        }
         let (tx, rx) = crossbeam_channel::bounded(1);
-        self.engine.control().advance_clock(by, move || {
-            let _ = tx.send(());
-        });
-        // A gone engine never moves the clock: the steps that wait for it
-        // to move would wait for good.
-        if let Err(crossbeam_channel::RecvTimeoutError::Disconnected) = rx.recv_timeout(MAX_IDLE) {
-            panic!("the engine stopped (its thread panicked?): the manual clock cannot move");
+        let advance = self
+            .engine
+            .control()
+            .advance_clock_withdrawable(by, move || {
+                let _ = tx.send(());
+            });
+        let mut waited = rx.recv_timeout(self.clock_wait);
+        if let Err(crossbeam_channel::RecvTimeoutError::Timeout) = waited {
+            if advance.withdraw() {
+                self.clock_stalled = Some(format!(
+                    "the engine did not take up a {} ms move of the manual clock in {} ms (it \
+                     was busy or stalled): the clock stayed where it was",
+                    by.as_millis(),
+                    self.clock_wait.as_millis()
+                ));
+                return false;
+            }
+            // The engine is moving the clock: it gets there in this step.
+            waited = rx.recv_timeout(self.clock_grace);
+        }
+        match waited {
+            Ok(()) => true,
+            // A gone engine never moves the clock: the steps that wait for
+            // it to move would wait for good. Its thread panicked (the sink
+            // said why), or it stopped some other way.
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                self.await_stop();
+                let _ = self
+                    .stopped
+                    .set("the app's engine stopped: the manual clock cannot move".to_owned());
+                false
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                self.clock_lost = Some(format!(
+                    "the engine took up a {} ms move of the manual clock and did not finish it \
+                     in {} ms: it may still move the clock under a later step, so this run \
+                     cannot go on",
+                    by.as_millis(),
+                    (self.clock_wait + self.clock_grace).as_millis()
+                ));
+                false
+            }
         }
     }
 
     /// Has the engine run everything sent to it and due now, its batches
     /// sent ([`EngineControl::flush`]): whether it is idle, nothing left to
     /// run and no request in flight. False if it took until `deadline`.
-    fn flush(&self, deadline: Instant) -> bool {
+    fn flush(&mut self, deadline: Instant) -> bool {
         self.flush_until_due(deadline).0
     }
 
     /// [`Headless::flush`], also with when the engine's next timer is due
     /// ([`EngineControl::flush_until_due`]).
-    fn flush_until_due(&self, deadline: Instant) -> (bool, Option<Instant>) {
+    fn flush_until_due(&mut self, deadline: Instant) -> (bool, Option<Instant>) {
         let (tx, rx) = crossbeam_channel::bounded(1);
         self.engine.control().flush_until_due(move |idle, due| {
             let _ = tx.send((idle, due));
@@ -748,35 +903,81 @@ impl Headless {
             Ok(answer) => answer,
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => (false, None),
             // A gone engine sends nothing more.
-            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => (true, None),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                self.await_stop();
+                (true, None)
+            }
         }
+    }
+
+    /// The engine dropped a reply it owed: its thread is ending. Its
+    /// unwinding may drop the reply before the sink, which records why it
+    /// stopped (`ChannelSink`'s drop) before its channels close: waits for
+    /// them to close, so the step this happened in fails with the panic.
+    fn await_stop(&mut self) {
+        let deadline = Instant::now() + SETTLE;
+        while let Ok(error) = self.errors.recv_deadline(deadline) {
+            self.seen.push(error);
+        }
+    }
+
+    /// A move of the manual clock failed in this step, or for good (the
+    /// engine is gone: no move can succeed).
+    fn clock_failed(&self) -> bool {
+        self.clock_lost.is_some() || self.clock_stalled.is_some() || self.engine_stopped()
+    }
+
+    /// The engine's thread is gone (`stopped`): no batch comes
+    /// any more, and every step fails.
+    fn engine_stopped(&self) -> bool {
+        self.stopped.get().is_some()
+    }
+
+    /// Why the engine stopped (its thread panicked), when no step failed
+    /// with it yet (`check`); given once.
+    #[cfg(feature = "js")]
+    pub(crate) fn unreported_stop(&mut self) -> Option<String> {
+        let stopped = self.stopped.get().filter(|_| !self.stop_reported)?;
+        self.stop_reported = true;
+        Some(stopped.clone())
     }
 
     /// One display frame on the manual clock, `by` after the last: the
     /// clock moves, then the frame comes if the engine asked for one, and
-    /// the native animations take it.
-    fn frame(&mut self, by: Duration) {
-        self.advance(by);
+    /// the native animations take it. False when a move of the clock failed
+    /// (`clock_failed`): a frame whose move was withdrawn is not sent, so it
+    /// never runs at the time before.
+    fn frame(&mut self, by: Duration) -> bool {
+        if !self.advance(by) {
+            return false;
+        }
         if self
             .wanted
             .as_ref()
             .is_some_and(|w| w.swap(false, Ordering::Relaxed))
         {
             self.engine.control().frame();
-            self.advance(Duration::ZERO);
+            if !self.advance(Duration::ZERO) {
+                return false;
+            }
         }
         self.animator.tick();
         self.report_finished();
+        true
     }
 
     /// Whether, on a manual clock, the app wants frames: it asked for one,
     /// or a native animation that ends by itself runs (one looping forever
     /// would move the clock for as long as the driver waits).
+    /// False while the clock is paused: the frames wait for the test's
+    /// next move.
     fn wants_frames(&self) -> bool {
-        self.wanted
-            .as_ref()
-            .is_some_and(|w| w.load(Ordering::Relaxed))
-            || (self.clock.is_manual() && self.animator.finishing())
+        !self.clock_paused
+            && (self
+                .wanted
+                .as_ref()
+                .is_some_and(|w| w.load(Ordering::Relaxed))
+                || (self.clock.is_manual() && self.animator.finishing()))
     }
 
     /// Lets the app's time pass by `time`: real time on the system's clock,
@@ -784,16 +985,11 @@ impl Headless {
     /// applied as they come.
     fn elapse(&mut self, time: Duration) {
         if !self.clock.is_manual() {
-            let end = Instant::now() + time;
-            while Instant::now() < end {
-                if let Pumped::Exited = self.pump(end) {
-                    return;
-                }
-            }
+            self.pass_real_time(time);
             return;
         }
         let end = self.clock.now() + time;
-        while !self.exited && self.clock.now() < end {
+        while !self.exited && !self.clock_failed() && self.clock.now() < end {
             let by = end.saturating_duration_since(self.clock.now()).min(FRAME);
             self.frame(by);
             self.drain();
@@ -1093,6 +1289,19 @@ impl Headless {
         let answer = fake.call(method, args)?;
         self.done()?;
         Ok(answer)
+    }
+
+    /// The work the app's core did since it started
+    /// ([`nsh_core::WorkCounts`]), the steps taken so far all of it: counts
+    /// that only the app and the steps decide, which a test holds to a
+    /// number where a timing would vary with the machine.
+    pub fn work_counts(&self) -> Result<nsh_core::WorkCounts, String> {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.engine.control().work_counts(move |counts| {
+            let _ = tx.send(counts);
+        });
+        rx.recv_timeout(WAIT)
+            .map_err(|_| "the app's engine did not answer with its work counts".to_string())
     }
 
     /// What the app asked of the speaker so far (`Sound`, `AudioPlayer`),
@@ -1487,11 +1696,16 @@ impl Headless {
             if self.exited {
                 return Pumped::Exited;
             }
+            // Its closed channels would wake the wait at once until the
+            // deadline: the caller's check fails with why.
+            if self.engine_stopped() {
+                return Pumped::Error;
+            }
             // On a manual clock a wanted frame comes at once; with no
             // batch from it, the caller looks again (and bounds the frames).
             let framed = self.wants_frames();
-            if framed {
-                self.frame(FRAME);
+            if framed && !self.frame(FRAME) {
+                return Pumped::Error;
             }
             let wake = match self.animator.next_frame() {
                 _ if framed => Instant::now(),
@@ -1565,7 +1779,9 @@ impl Headless {
                 Pumped::Error | Pumped::Exited => return true,
                 Pumped::Timeout => {
                     let now = Instant::now();
-                    if !self.animator.finishing() && now >= last + quiet {
+                    // Paused, a native animation holds its values.
+                    let animating = self.animator.finishing() && !self.clock_paused;
+                    if !animating && now >= last + quiet {
                         return true;
                     }
                     if now >= end {
@@ -1588,7 +1804,7 @@ impl Headless {
         let end = Instant::now() + limit;
         let clock_end = self.clock.now() + limit;
         loop {
-            if self.exited || !self.errors.is_empty() {
+            if self.exited || !self.errors.is_empty() || self.clock_failed() {
                 return true;
             }
             if self.clock.now() >= clock_end || Instant::now() >= end {
@@ -1677,7 +1893,7 @@ impl Headless {
         let mut last = Instant::now();
         let host_calls = self.host_calls_sent;
         loop {
-            if self.exited || !self.errors.is_empty() {
+            if self.exited || !self.errors.is_empty() || self.engine_stopped() {
                 return true;
             }
             if Instant::now() >= end {
@@ -1752,6 +1968,16 @@ impl Headless {
     /// failure is the log's only), or with what it asked that only a real
     /// platform answers.
     fn check(&mut self) -> Result<(), String> {
+        if let Some(stopped) = self.stopped.get() {
+            self.stop_reported = true;
+            return Err(stopped.clone());
+        }
+        if let Some(lost) = &self.clock_lost {
+            return Err(lost.clone());
+        }
+        if let Some(stalled) = self.clock_stalled.take() {
+            return Err(stalled);
+        }
         while let Ok(error) = self.errors.try_recv() {
             self.seen.push(error);
         }
@@ -1770,6 +1996,13 @@ impl Headless {
     /// caller answers them), and fails if the app threw.
     fn done(&mut self) -> Result<(), String> {
         self.settle();
+        if (!self.errors.is_empty() || !self.seen.is_empty()) && !self.exited {
+            // `settle()` stops as soon as an error arrives; do a single flush of
+            // events already queued by this step (such as a drag's release) so
+            // their errors are drained here rather than leaking into the next step.
+            let _ = self.flush(Instant::now() + SETTLE);
+            self.drain();
+        }
         self.check()?;
         loop {
             match (&mut self.dialogs, self.screen.pending_dialog()) {
@@ -1980,11 +2213,26 @@ impl Headless {
         self.done()
     }
 
+    /// Applies batches as they come for `time` of real time.
+    fn pass_real_time(&mut self, time: Duration) {
+        let end = Instant::now() + time;
+        while Instant::now() < end && !self.engine_stopped() {
+            if let Pumped::Exited = self.pump(end) {
+                return;
+            }
+        }
+    }
+
     /// The step `wait(<ms>)`: applies batches for `time` (timers and
-    /// animations run).
+    /// animations run). On a paused clock the time is real time only
+    /// ([`Headless::pause_clock`]).
     pub fn wait(&mut self, time: Duration) -> Result<(), String> {
         self.step(format!("wait({})", time.as_millis()));
-        self.elapse(time);
+        if self.clock_paused {
+            self.pass_real_time(time);
+        } else {
+            self.elapse(time);
+        }
         self.check()
     }
 
@@ -1994,7 +2242,9 @@ impl Headless {
     /// run on the way, as [`Headless::run_for`] runs them), looking after
     /// each frame, by `timeout` at most; it fails once the clock moved that
     /// far and `timeout` of real time passed too, so what comes from
-    /// outside the app (a route's function, the network) has that long.
+    /// outside the app (a route's function, the network) has that long. On
+    /// a paused clock ([`Headless::pause_clock`]) it waits in real time
+    /// only, as on the system's clock, and leaves the clock where it is.
     pub fn wait_until(
         &mut self,
         what: &str,
@@ -2002,7 +2252,9 @@ impl Headless {
         done: impl Fn(&Screen) -> bool,
     ) -> Result<(), String> {
         let deadline = Instant::now() + timeout;
-        let clock_end = self.clock.is_manual().then(|| self.clock.now() + timeout);
+        // A paused clock does not move: the wait is in real time only.
+        let clock_end =
+            (self.clock.is_manual() && !self.clock_paused).then(|| self.clock.now() + timeout);
         self.drain();
         self.check()?;
         while !done(&self.screen) {
@@ -2017,7 +2269,10 @@ impl Headless {
                 _ => self.pump(deadline),
             };
             match pumped {
-                Pumped::Batch => {}
+                // An app that keeps rendering does not hold the wait past
+                // its timeout: what it rendered is looked at once more.
+                Pumped::Batch if done(&self.screen) => break,
+                Pumped::Batch | Pumped::Timeout => {}
                 Pumped::Error => self.check()?,
                 Pumped::Exited => {
                     return Err(format!(
@@ -2025,17 +2280,15 @@ impl Headless {
                         self.on_screen()
                     ));
                 }
-                Pumped::Timeout => {
-                    let over = Instant::now() >= deadline
-                        && clock_end.is_none_or(|end| self.clock.now() >= end);
-                    if over {
-                        return Err(format!(
-                            "{}; {}",
-                            failure::never_happened(what, timeout),
-                            self.on_screen()
-                        ));
-                    }
-                }
+            }
+            let over =
+                Instant::now() >= deadline && clock_end.is_none_or(|end| self.clock.now() >= end);
+            if over {
+                return Err(format!(
+                    "{}; {}",
+                    failure::never_happened(what, timeout),
+                    self.on_screen()
+                ));
             }
         }
         Ok(())
@@ -2079,11 +2332,19 @@ impl Headless {
     /// What a test polling a condition waits for between looks, as
     /// [`Headless::wait_until`] waits: on a manual clock, moves it by a
     /// display frame (`timeout` of the app's time at most) and applies what
-    /// came, giving how far the clock moved; on the system's clock,
-    /// [`Headless::next_change`] (and zero).
+    /// came, giving how far the clock moved; on the system's clock or a
+    /// paused one ([`Headless::pause_clock`]), [`Headless::next_change`]
+    /// (and zero).
     pub fn next_frame(&mut self, timeout: Duration) -> Result<Duration, String> {
         if !self.clock.is_manual() {
             return self.next_change(timeout).map(|()| Duration::ZERO);
+        }
+        // A paused clock does not move: a short look in real time, so a
+        // condition polled between looks is looked at often.
+        if self.clock_paused {
+            return self
+                .next_change(timeout.min(PAUSED_LOOK))
+                .map(|()| Duration::ZERO);
         }
         // The wait looks at the app again only when a step brought
         // something: a timer due ten seconds away must not cost 625 round
@@ -2092,8 +2353,14 @@ impl Headless {
         while moved < timeout {
             // An app that left takes no frame, but the wait's time runs out.
             let by = WAIT_STEP.min(timeout - moved);
+            let before = self.clock.now();
             let pumped = self.wait_frame(by);
-            moved += by;
+            // A withdrawn move did not move the clock: it does not count.
+            moved += if self.exited {
+                by
+            } else {
+                self.clock.now().saturating_duration_since(before)
+            };
             if !matches!(pumped, Pumped::Timeout) {
                 break;
             }
@@ -2108,7 +2375,14 @@ impl Headless {
         if self.exited {
             return Pumped::Exited;
         }
-        self.frame(by);
+        if self.engine_stopped() {
+            return Pumped::Error;
+        }
+        if !self.frame(by) {
+            // The clock did not move: the wait would never see it reach
+            // its end. The step fails at its check.
+            return Pumped::Error;
+        }
         if self.drain() {
             return Pumped::Batch;
         }
@@ -2266,8 +2540,9 @@ impl Headless {
         // The finger, as platforms report it to the views around it that
         // listen to touches (an overlay's `onPressOutside` among them).
         let path = self.screen.touch_path(id);
+        let down = self.clock.now();
         if !path.is_empty() {
-            self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), at);
+            self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), at, down);
         }
         // A text field that listens to presses (a combobox's) takes the
         // focus as a tap's does, then hears the press.
@@ -2285,7 +2560,7 @@ impl Headless {
             self.send(id, kind, payload.clone());
         }
         if !path.is_empty() {
-            self.send_touch(id, nsh_core::TouchPhase::End, path, at);
+            self.send_touch(id, nsh_core::TouchPhase::End, path, at, down);
         }
         self.done()
     }
@@ -2318,15 +2593,16 @@ impl Headless {
         };
         self.activate_window_of(id);
         let path = self.screen.touch_path(id);
+        let down = self.clock.now();
         if !path.is_empty() {
-            self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), page);
+            self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), page, down);
         }
         let payload = self.press_payload(id, Some(at));
         for kind in [EventKind::PressDown, EventKind::PressUp, EventKind::Press] {
             self.send(id, kind, payload.clone());
         }
         if !path.is_empty() {
-            self.send_touch(id, nsh_core::TouchPhase::End, path, page);
+            self.send_touch(id, nsh_core::TouchPhase::End, path, page, down);
         }
         self.done()
     }
@@ -2407,8 +2683,9 @@ impl Headless {
         };
         self.activate_window_of(id);
         let path = self.screen.touch_path(id);
+        let down = self.clock.now();
         if !path.is_empty() {
-            self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), page);
+            self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), page, down);
         }
         let payload = self.press_payload(id, Some(at));
         self.send(id, EventKind::PressDown, payload.clone());
@@ -2416,7 +2693,7 @@ impl Headless {
         self.send(id, EventKind::LongPress, payload.clone());
         self.send(id, EventKind::PressUp, payload);
         if !path.is_empty() {
-            self.send_touch(id, nsh_core::TouchPhase::End, path, page);
+            self.send_touch(id, nsh_core::TouchPhase::End, path, page, down);
         }
         self.done()
     }
@@ -2434,8 +2711,9 @@ impl Headless {
         let delay = self.screen.long_press_delay(id).unwrap_or(500.0).max(0.0);
         self.activate_window_of(id);
         let path = self.screen.touch_path(id);
+        let down = self.clock.now();
         if !path.is_empty() {
-            self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), None);
+            self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), None, down);
         }
         let inside = self.screen.press_point(&parsed, id);
         let payload = self.press_payload(id, inside);
@@ -2444,7 +2722,7 @@ impl Headless {
         self.send(id, EventKind::LongPress, payload.clone());
         self.send(id, EventKind::PressUp, payload);
         if !path.is_empty() {
-            self.send_touch(id, nsh_core::TouchPhase::End, path, None);
+            self.send_touch(id, nsh_core::TouchPhase::End, path, None, down);
         }
         self.done()
     }
@@ -2643,18 +2921,23 @@ impl Headless {
     }
 
     /// A finger going down on (or lifting from) `target`, reported on the
-    /// root with the views around it that listen to touches.
+    /// root with the views around it that listen to touches. Its
+    /// `timestamp` is the milliseconds since it went `down`, on the app's
+    /// clock, as a drag's count from its start: a long press lifts its
+    /// delay after it went down.
     fn send_touch(
         &self,
         target: NodeId,
         phase: nsh_core::TouchPhase,
         path: Vec<NodeId>,
         at: Option<Point<Points>>,
+        down: nsh_core::time::Instant,
     ) {
         let location = at.and_then(|p| self.screen.bounds_in_root(target).map(|b| p - b.origin));
+        let since = self.clock.now().saturating_duration_since(down);
         let touch = nsh_core::TouchEvent {
             phase,
-            timestamp: 0.0,
+            timestamp: since.as_secs_f64() * 1000.0,
             points: vec![nsh_core::TouchPoint {
                 id: 0,
                 target,
@@ -3173,7 +3456,7 @@ mod tests {
         view()
             .on_press(move || {
                 count.update(|c| *c += 1);
-                drop(set_clipboard(format!("copied {}", count.get_untracked())));
+                drop(set_clipboard_text(format!("copied {}", count.get_untracked())));
             })
             .child(text("Copy"))
     }
@@ -3219,7 +3502,7 @@ mod tests {
             )
             .child(
                 view()
-                    .on_press(|| drop(set_clipboard("plain")))
+                    .on_press(|| drop(set_clipboard_text("plain")))
                     .child(text("Plain")),
             )
     }
@@ -4202,6 +4485,171 @@ mod tests {
         assert!(error.starts_with("no view matches `Nothing`"), "{error}");
     }
 
+    /// A pan that hears its touches, saying how long after its last move
+    /// the finger lifted (by the touches' `timestamp`) and how fast the pan
+    /// ended, and a key that long-presses after 50 ms.
+    #[component]
+    fn Resting() -> impl IntoElement {
+        let moved = signal(0.0_f64);
+        let lifted = signal(String::from("none"));
+        let speed = signal(String::from("none"));
+        let longs = signal(0);
+        let presses = signal(0);
+        view()
+            .flex_1()
+            .child(text(move || format!("Lifted {}", lifted.get())))
+            .child(text(move || format!("Speed {}", speed.get())))
+            .child(text(move || {
+                format!("Long presses {} presses {}", longs.get(), presses.get())
+            }))
+            .child(
+                view()
+                    .test_id("pad")
+                    .h(px(80.0))
+                    .on_touch(move |e: &nsh_core::TouchEvent| match e.phase {
+                        nsh_core::TouchPhase::End => {
+                            lifted.set(format!("{:.0} ms after", e.timestamp - moved.get()))
+                        }
+                        _ => moved.set(e.timestamp),
+                    })
+                    .on_pan_end(move |e: &PanEvent| {
+                        speed.set(format!("{}", e.velocity_x.round() as i32))
+                    }),
+            )
+            .child(
+                view()
+                    .h(px(40.0))
+                    .long_press_delay(50.0)
+                    .on_long_press(move || longs.update(|l| *l += 1))
+                    .on_press(move || presses.update(|p| *p += 1))
+                    .child(text("Key")),
+            )
+    }
+
+    /// `Resting` on a manual clock.
+    fn resting_app() -> Headless {
+        let mut config = EngineConfig::new(crate::windowed_root::<Resting>());
+        config.clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        app
+    }
+
+    #[test]
+    fn a_held_finger_lifts_at_rest_after_the_time_it_was_held() {
+        let mut app = resting_app();
+        let shows = |app: &Headless, text: &str| {
+            assert!(app.shows(text), "{text}: {:?}", app.screen().texts());
+        };
+        let right = point(px(100.0), px(0.0));
+        // A drag lifts at once, still moving.
+        app.drag("id:pad", right, DragOptions::default()).unwrap();
+        shows(&app, "Lifted 0 ms after");
+        shows(&app, "Speed 600");
+        // Held while the test waits, the finger lifts that much later, at
+        // rest.
+        app.drag_and_hold("id:pad", right, DragOptions::default())
+            .unwrap();
+        app.wait(Duration::from_millis(500)).unwrap();
+        app.drop_held().unwrap();
+        shows(&app, "Lifted 500 ms after");
+        shows(&app, "Speed 0");
+        // Dropped at once, it rests out the velocity window first.
+        app.drag_and_hold("id:pad", right, DragOptions::default())
+            .unwrap();
+        app.drop_held().unwrap();
+        shows(&app, "Lifted 100 ms after");
+        shows(&app, "Speed 0");
+        // A new drag lifts it the same way.
+        app.drag_and_hold("id:pad", right, DragOptions::default())
+            .unwrap();
+        app.drag("Key", point(px(0.0), px(0.0)), DragOptions::default())
+            .unwrap();
+        shows(&app, "Lifted 100 ms after");
+        shows(&app, "Speed 0");
+        // It rests still down: a long press due meanwhile comes first.
+        let pressing = DragOptions::default().hold(Duration::ZERO);
+        app.drag_and_hold("Key", point(px(0.0), px(0.0)), pressing)
+            .unwrap();
+        shows(&app, "Long presses 0 presses 1");
+        app.drop_held().unwrap();
+        shows(&app, "Long presses 1 presses 1");
+    }
+
+    #[test]
+    fn the_time_between_touch_steps_passes_for_the_fingers_down() {
+        use crate::touch::{TouchAction, TouchPointer};
+        let mut app = resting_app();
+        let down = TouchAction::Down {
+            target: "id:pad".into(),
+            position: None,
+        };
+        app.touch(&[TouchPointer::new(1, vec![down])]).unwrap();
+        app.wait(Duration::from_millis(500)).unwrap();
+        app.touch(&[TouchPointer::new(1, vec![TouchAction::Up])])
+            .unwrap();
+        // The step that put it down lasted a frame, then the wait.
+        assert!(
+            app.shows("Lifted 517 ms after"),
+            "{:?}",
+            app.screen().texts()
+        );
+    }
+
+    /// A pad that says how long the finger on it was down, from its
+    /// touches' timestamps, and what pressed it.
+    #[component]
+    fn HeldPad() -> impl IntoElement {
+        let down = signal(0.0_f64);
+        let held = signal(String::from("none"));
+        let longs = signal(0);
+        let presses = signal(0);
+        view()
+            .flex_1()
+            .child(text(move || format!("Held {}", held.get())))
+            .child(text(move || {
+                format!("Long presses {} presses {}", longs.get(), presses.get())
+            }))
+            .child(
+                view()
+                    .test_id("pad")
+                    .h(px(80.0))
+                    .long_press_delay(300.0)
+                    .on_touch(move |e: &nsh_core::TouchEvent| match e.phase {
+                        nsh_core::TouchPhase::Start => down.set(e.timestamp),
+                        nsh_core::TouchPhase::End => {
+                            held.set(format!("{:.0} ms", e.timestamp - down.get()))
+                        }
+                        _ => {}
+                    })
+                    .on_long_press(move || longs.update(|l| *l += 1))
+                    .on_press(move || presses.update(|p| *p += 1))
+                    .child(text("Pad")),
+            )
+    }
+
+    #[test]
+    fn a_pressing_finger_lifts_after_the_time_it_was_down() {
+        let mut config = EngineConfig::new(crate::windowed_root::<HeldPad>());
+        config.clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        // A long press holds the finger down for the view's delay.
+        app.long_press("id:pad").unwrap();
+        assert!(app.shows("Held 300 ms"), "{:?}", app.screen().texts());
+        assert!(app.shows("Long presses 1 presses 0"));
+        // A tap lifts at once.
+        app.press("id:pad").unwrap();
+        assert!(app.shows("Held 0 ms"), "{:?}", app.screen().texts());
+        assert!(app.shows("Long presses 1 presses 1"));
+        app.long_press_at("id:pad", point(px(5.0), px(5.0)))
+            .unwrap();
+        assert!(app.shows("Held 300 ms"), "{:?}", app.screen().texts());
+        app.press_at("id:pad", point(px(5.0), px(5.0))).unwrap();
+        assert!(app.shows("Held 0 ms"), "{:?}", app.screen().texts());
+        assert!(app.shows("Long presses 2 presses 2"));
+    }
+
     /// A drawer's pans: one from the window's left edge across a row (a
     /// strip at the edge, a block in the middle), and one that opens it to
     /// the right over a page of a pager, each saying what it heard.
@@ -5102,7 +5550,7 @@ mod tests {
     /// A list of 200 rows of its own, each a button showing its row.
     #[component]
     fn LongList() -> impl IntoElement {
-        virtual_list(200, |at| {
+        list(200, |at| {
             view()
                 .h(px(40.0))
                 .on_press(|| {})
@@ -5146,7 +5594,7 @@ mod tests {
             .flex_1()
             .child(text("Header").h(px(120.0)))
             .child(
-                virtual_list(200, |at| {
+                list(200, |at| {
                     view()
                         .h(px(40.0))
                         .on_press(|| {})
@@ -5188,7 +5636,7 @@ mod tests {
         view()
             .flex_1()
             .child(
-                virtual_list(30, move |at| {
+                list(30, move |at| {
                     view()
                         .h(px(40.0))
                         .on_press(|| {})
@@ -5276,7 +5724,7 @@ mod tests {
         let list = element_ref();
         let loaded = signal(false);
         let grown = signal(0.0f32);
-        let cards = virtual_list(200, move |at| {
+        let cards = nsh_core::element::list(200, move |at| {
             view()
                 .h(move || Length::from(px(card_height(at.index(), loaded.get(), grown.get()))))
                 .child(text(move || format!("Card {}", at.index())))
@@ -5392,7 +5840,7 @@ mod tests {
     #[component]
     fn InsertedRows() -> impl IntoElement {
         let rows = signal((0..100u32).collect::<Vec<_>>());
-        let list = virtual_list(
+        let list = list(
             move || rows.with(Vec::len),
             move |at| {
                 view().h(px(46.0)).child(text(move || {
@@ -7019,7 +7467,7 @@ mod tests {
                         });
                     })
                     .child(
-                        virtual_list(50, |at| {
+                        list(50, |at| {
                             view()
                                 .h(px(40.0))
                                 .items_start()
@@ -7060,5 +7508,290 @@ mod tests {
         )
         .unwrap();
         app.wait_for("Ends 3@6 4@6").unwrap();
+    }
+
+    /// A gate a stalled engine waits at until the test opens it (30 s at
+    /// most, so a failing test cannot hang the run).
+    struct Gate {
+        open: std::sync::Mutex<bool>,
+        opened: std::sync::Condvar,
+    }
+
+    impl Gate {
+        const fn new() -> Self {
+            Self {
+                open: std::sync::Mutex::new(false),
+                opened: std::sync::Condvar::new(),
+            }
+        }
+
+        fn wait(&self) {
+            let open = self.open.lock().unwrap();
+            let _ = self
+                .opened
+                .wait_timeout_while(open, Duration::from_secs(30), |open| !*open)
+                .unwrap();
+        }
+
+        /// Opens the gate `after` from now, from another thread.
+        fn open_after(&'static self, after: Duration) -> std::thread::JoinHandle<()> {
+            std::thread::spawn(move || {
+                std::thread::sleep(after);
+                *self.open.lock().unwrap() = true;
+                self.opened.notify_all();
+            })
+        }
+    }
+
+    /// One gate per test that stalls the engine inside a move of the clock.
+    static STALLS: [Gate; 3] = [Gate::new(), Gate::new(), Gate::new()];
+
+    /// "Stall <n>" starts a 5 ms timer that holds the engine at gate
+    /// [`STALLS`]`[n]`: the next move of the clock past it stalls midway.
+    #[component]
+    fn StallingTimer() -> impl IntoElement {
+        let mut root = view();
+        for (n, gate) in STALLS.iter().enumerate() {
+            root = root.child(text(format!("Stall {n}")).on_press(move || {
+                set_timeout(Duration::from_millis(5), move || gate.wait());
+            }));
+        }
+        root
+    }
+
+    fn open_stalling_timer() -> Headless {
+        let mut config = EngineConfig::new(crate::windowed_root::<StallingTimer>());
+        config.clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        app
+    }
+
+    /// Opens [`StallingTimer`] with stall `n`'s timer started but not due:
+    /// the next move of the clock stalls at its gate.
+    fn start_stalling(n: usize) -> Headless {
+        let app = open_stalling_timer();
+        // Pressed without a step, whose settling could move the clock past
+        // the timer; the flush answers once the press ran.
+        let id = app.screen().id(&format!("Stall {n}")).unwrap();
+        let control = app.engine().control();
+        control.dispatch_event(id, EventKind::Press, EventPayload::None);
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        control.flush(move |_| {
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        app
+    }
+
+    /// Stalls the engine on its thread (a flush's callback) until the
+    /// returned sender sends, or 30 s pass.
+    fn stall_engine(app: &Headless) -> crossbeam_channel::Sender<()> {
+        let (release, gate) = crossbeam_channel::bounded::<()>(1);
+        let (entered, stalled) = crossbeam_channel::bounded::<()>(1);
+        app.engine().control().flush(move |_| {
+            let _ = entered.send(());
+            let _ = gate.recv_timeout(Duration::from_secs(30));
+        });
+        stalled.recv_timeout(Duration::from_secs(5)).unwrap();
+        release
+    }
+
+    #[test]
+    fn a_clock_move_withdrawn_at_its_timeout_fails_its_step_and_never_lands() {
+        let mut app = open_stalling_timer();
+        app.clock_wait = Duration::from_millis(50);
+        let release = stall_engine(&app);
+        let before = app.clock().now();
+        let err = app.run_for(FRAME).unwrap_err();
+        assert!(err.contains("did not take up"), "{err}");
+        assert_eq!(app.clock().now(), before);
+        // A wait fails the same way, counting no time it did not move.
+        let err = app.next_frame(FRAME).unwrap_err();
+        assert!(err.contains("did not take up"), "{err}");
+        let err = app
+            .wait_until("never", Duration::from_secs(5), |_| false)
+            .unwrap_err();
+        assert!(err.contains("did not take up"), "{err}");
+        assert_eq!(app.clock().now(), before);
+
+        // The engine comes back: the withdrawn moves never land, and the
+        // next steps move the clock as asked.
+        release.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(app.settle());
+        assert_eq!(app.clock().now(), before);
+        app.run_for(FRAME).unwrap();
+        assert_eq!(app.clock().now(), before + FRAME);
+        assert_eq!(app.next_frame(FRAME).unwrap(), FRAME);
+        assert_eq!(app.clock().now(), before + FRAME * 2);
+    }
+
+    #[test]
+    fn a_clock_move_already_taken_up_at_its_timeout_finishes_in_its_step() {
+        let mut app = start_stalling(0);
+        app.clock_wait = Duration::from_millis(50);
+        let before = app.clock().now();
+        let opener = STALLS[0].open_after(Duration::from_millis(300));
+        let started = Instant::now();
+        // One move, not a step that would ask again: it returns only once
+        // the move it timed out on got there.
+        assert!(app.advance(FRAME), "the move was withdrawn");
+        let took = started.elapsed();
+        assert_eq!(app.clock().now(), before + FRAME);
+        opener.join().unwrap();
+        assert!(
+            took >= Duration::from_millis(250),
+            "the move returned while it ran ({took:?})"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(app.settle());
+        assert_eq!(app.clock().now(), before + FRAME);
+    }
+
+    #[test]
+    fn a_wait_whose_clock_move_never_finishes_fails_at_once() {
+        let mut app = start_stalling(2);
+        app.clock_wait = Duration::from_millis(50);
+        app.clock_grace = Duration::from_millis(100);
+        let opener = STALLS[2].open_after(Duration::from_millis(500));
+        let started = Instant::now();
+        let err = app
+            .wait_until("never", Duration::from_secs(5), |_| false)
+            .unwrap_err();
+        assert!(err.contains("cannot go on"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_millis(450),
+            "the wait went on"
+        );
+        opener.join().unwrap();
+    }
+
+    #[test]
+    fn a_clock_move_that_never_finishes_fails_every_later_step() {
+        let mut app = start_stalling(1);
+        app.clock_wait = Duration::from_millis(50);
+        app.clock_grace = Duration::from_millis(100);
+        let opener = STALLS[1].open_after(Duration::from_millis(500));
+        let err = app.run_for(FRAME).unwrap_err();
+        assert!(err.contains("cannot go on"), "{err}");
+
+        // Even once the engine finished the move, the run stays failed.
+        opener.join().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(app.press("Stall 1").is_err());
+        // Steps that move the clock fail at once instead of asking again,
+        // or waiting for a clock that no longer moves.
+        let started = Instant::now();
+        let err = app.run_for(Duration::from_secs(1)).unwrap_err();
+        assert!(err.contains("cannot go on"), "{err}");
+        let err = app
+            .wait_until("never", Duration::from_secs(5), |_| false)
+            .unwrap_err();
+        assert!(err.contains("cannot go on"), "{err}");
+        assert!(app.next_frame(Duration::from_secs(5)).is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "a step kept asking or waiting"
+        );
+        // Nor do the other clock changes go through.
+        let now = app.clock().now();
+        assert!(app.fast_forward(Duration::from_secs(1)).is_err());
+        assert!(app.set_system_time(std::time::SystemTime::now()).is_err());
+        assert_eq!(app.clock().now(), now);
+    }
+
+    #[component]
+    fn DraggingSelection() -> impl IntoElement {
+        let state = signal(String::from("none"));
+        let nested_input = element_ref();
+        view()
+            .flex_1()
+            .items_start()
+            .child(
+                view()
+                    .selectable(true)
+                    .on_text_selection_change(move |e: &nsh_core::element::TextSelectionEvent| {
+                        state.set(format!("{}:{}", e.text, e.dragging));
+                    })
+                    .child(text("alpha beta gamma"))
+                    .child(
+                        input()
+                            .element_ref(&nested_input)
+                            .test_id("nested-input")
+                            .value("inside field"),
+                    ),
+            )
+            .child(
+                view()
+                    .test_id("select-from-input")
+                    .on_press(move || nested_input.select_all())
+                    .child(text("Select from input")),
+            )
+            .child(text("outside"))
+            .child(text(move || format!("State {}", state.get())))
+    }
+
+    #[test]
+    fn selection_drag_reports_dragging_until_release() {
+        let mut config = EngineConfig::new(crate::windowed_root::<DraggingSelection>());
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        let read_state = |app: &Headless| -> String {
+            app.screen()
+                .texts()
+                .into_iter()
+                .find(|t| t.starts_with("State "))
+                .expect("state text")
+                .trim_start_matches("State ")
+                .to_string()
+        };
+
+        // Dragging inside a nested Input must not claim the outer selectable view.
+        app.drag_and_hold(
+            "id:nested-input",
+            point(px(30.0), px(0.0)),
+            DragOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(read_state(&app), "none");
+        app.drop_held().unwrap();
+        assert_eq!(read_state(&app), "none");
+
+        // While the mouse is held mid-drag, dragging is true; releasing flips it to false
+        // while keeping the exact same selected text.
+        app.drag_and_hold(
+            "alpha beta gamma",
+            point(px(40.0), px(0.0)),
+            DragOptions::default(),
+        )
+        .unwrap();
+        let held = read_state(&app);
+        let (held_text, held_dragging) = held.rsplit_once(':').unwrap();
+        assert!(
+            !held_text.is_empty(),
+            "expected non-empty selection, got {held:?}"
+        );
+        assert_eq!(
+            held_dragging, "true",
+            "expected dragging=true while held, got {held:?}"
+        );
+
+        app.drop_held().unwrap();
+        assert_eq!(
+            read_state(&app),
+            format!("{held_text}:false"),
+            "expected dragging=false with same text after release"
+        );
+
+        app.drag("outside", point(px(20.0), px(0.0)), DragOptions::default())
+            .unwrap();
+        assert_eq!(read_state(&app), ":false");
+
+        // Programmatic ref.selectAll() on the nested Input still selects the enclosing area.
+        app.press("id:select-from-input").unwrap();
+        assert_eq!(read_state(&app), "alpha beta gamma:false");
     }
 }

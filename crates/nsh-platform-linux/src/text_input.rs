@@ -15,8 +15,9 @@
 //! `onChangeText` with it (always, as the engine keeps the text); a value
 //! from JS based on an older count is stale and dropped, with a selection
 //! JS set in its batch, so fast typing is never overwritten. The report
-//! waits until the main loop is idle (or the input submits or loses the
-//! focus), so an edit GTK makes in steps
+//! waits until the main loop is idle (or the input submits, loses the focus,
+//! or a shortcut, menu item or focus-keeping press acts on it), so an edit
+//! GTK makes in steps
 //! reports its result once: a text view replaces a selection (a paste,
 //! undo, redo) by a deletion and an insertion, each a `changed` signal. Programmatic changes (JS values, swapping
 //! editors) report nothing. Lengths and offsets JS sees are UTF-16 units;
@@ -179,6 +180,7 @@ impl Editor {
     }
 
     fn focus(&self) {
+        choose_focus(&self.widget());
         match self {
             // Selecting everything on focus is GtkEntry's habit, not an
             // app's.
@@ -467,6 +469,7 @@ impl Ctx {
         {
             old.disconnect(handler);
         }
+        settle_initial_focus(&window);
         let c = self.clone();
         let handler = window.connect_focus_widget_notify(move |_| c.focus_changed());
         *watched = Some((window.downgrade(), handler));
@@ -543,6 +546,18 @@ impl Ctx {
             .root()
             .and_then(|r| r.focus())
             .is_some_and(|f| f == widget || f.is_ancestor(&widget));
+        // GTK hands the focus to the first field as a window shows: an
+        // input without `autoFocus` gives it back, or its caret would blink
+        // (and repaint) until the user does something.
+        if focused
+            && !input.config.borrow().auto_focus
+            && !focus_chosen(&widget)
+            && !crate::key_focus::tabbing()
+            && !initial_focus_settled(&widget)
+        {
+            unfocus(&widget);
+            return;
+        }
         if input.focused.replace(focused) == focused {
             return;
         }
@@ -733,6 +748,62 @@ impl InputState {
             cx.selection_changed();
         }
     }
+}
+
+/// The window data key set once the focus in a window was chosen: by the
+/// app (`focus()`, `autoFocus`).
+const FOCUS_CHOSEN: &str = "nsh-focus-chosen";
+/// The window data key set once [`settle_initial_focus`] is scheduled.
+const INPUT_TRACKED: &str = "nsh-initial-focus-watched";
+
+/// Records that the focus in `widget`'s window is chosen from now on, so
+/// it no longer counts as GTK's own hand-out as the window shows.
+pub(crate) fn choose_focus(widget: &gtk::Widget) {
+    if let Some(window) = widget.root().and_downcast::<gtk::Window>() {
+        // SAFETY: the key is only ever set to a `bool`.
+        unsafe { window.set_data(FOCUS_CHOSEN, true) };
+    }
+}
+
+/// Whether the focus in `widget`'s window was chosen ([`choose_focus`]).
+fn focus_chosen(widget: &gtk::Widget) -> bool {
+    widget
+        .root()
+        .and_downcast::<gtk::Window>()
+        // SAFETY: the key is only ever set to a `bool`.
+        .is_none_or(|window| unsafe { window.data::<bool>(FOCUS_CHOSEN).is_some() })
+}
+
+/// The window data key set once a shown window's initial focus settled.
+const INITIAL_FOCUS_SETTLED: &str = "nsh-initial-focus-settled";
+
+/// Ends `window`'s initial-focus period once idle after its editors map:
+/// GTK hands the focus out as the window shows, before that idle. Later
+/// focus moves (Tab, clicks) are left alone.
+fn settle_initial_focus(window: &gtk::Window) {
+    // SAFETY: the keys are only ever set to a `bool`.
+    unsafe {
+        if window.data::<bool>(INPUT_TRACKED).is_some() {
+            return;
+        }
+        window.set_data(INPUT_TRACKED, true);
+    }
+    let weak = window.downgrade();
+    glib::idle_add_local_once(move || {
+        if let Some(window) = weak.upgrade() {
+            // SAFETY: the key is only ever set to a `bool`.
+            unsafe { window.set_data(INITIAL_FOCUS_SETTLED, true) };
+        }
+    });
+}
+
+/// Whether `widget`'s window is past its initial focus hand-out.
+fn initial_focus_settled(widget: &gtk::Widget) -> bool {
+    widget
+        .root()
+        .and_downcast::<gtk::Window>()
+        // SAFETY: the key is only ever set to a `bool`.
+        .is_none_or(|window| unsafe { window.data::<bool>(INITIAL_FOCUS_SETTLED).is_some() })
 }
 
 /// Takes the focus from `widget` if it has it.
@@ -1062,6 +1133,9 @@ pub(crate) fn config(_surface: &Rc<Surface>, view: &NshView, config: &InputConfi
         gtk::TextDirection::Ltr
     };
     let xalign = xalign(config.align, config.rtl);
+    let pango_lang = config
+        .locale
+        .map(|locale| gtk::pango::Language::from_string(locale.as_str()));
     let (purpose, hints) = purpose(config);
     match &editor {
         Editor::Line(t) => {
@@ -1073,6 +1147,7 @@ pub(crate) fn config(_surface: &Rc<Surface>, view: &NshView, config: &InputConfi
             t.set_input_purpose(purpose);
             t.set_input_hints(hints);
             t.set_direction(direction);
+            t.pango_context().set_language(pango_lang.as_ref());
         }
         Editor::Area { scroller, view } => {
             // A built-in bar of the app's takes the indicator's place.
@@ -1093,6 +1168,10 @@ pub(crate) fn config(_surface: &Rc<Surface>, view: &NshView, config: &InputConfi
             view.set_input_purpose(purpose);
             view.set_input_hints(hints);
             view.set_direction(direction);
+            // GTK 4's GtkTextView builds private LTR/RTL Pango contexts and
+            // GtkTextLayout's add_text_attrs() does not forward GtkTextTag's
+            // language property to Pango for committed body runs, so only
+            // single-line GtkText and the placeholder GtkLabel shape by locale.
         }
     }
     if let Editor::Area { view, .. } = &editor {
@@ -1102,6 +1181,7 @@ pub(crate) fn config(_surface: &Rc<Surface>, view: &NshView, config: &InputConfi
     label.set_label(&config.placeholder);
     label.set_xalign(xalign);
     label.set_direction(direction);
+    label.pango_context().set_language(pango_lang.as_ref());
     if config.multiline {
         label.set_yalign(0.0);
         label.set_wrap(true);
@@ -1315,8 +1395,9 @@ impl LineBoxes {
         if self.measured.as_ref() == Some(&measured) {
             return;
         }
+        let table = view.buffer().tag_table();
         for (_, tag) in self.tags.drain(..) {
-            view.buffer().tag_table().remove(&tag);
+            table.remove(&tag);
         }
         self.main = font_line(view, &measured.1, "Ag");
         let main = paragraph_box(height, self.main, self.main);
@@ -1704,6 +1785,22 @@ pub(crate) fn blur_in(root: &gtk::Widget) {
     }
 }
 
+/// Reports any pending edit of the focused input under `root` before the
+/// main loop reaches idle, so a shortcut, menu item or press that keeps the
+/// field focused sees the text already typed.
+pub(crate) fn flush_in(root: &gtk::Widget) {
+    if let Some(cx) = root
+        .root()
+        .and_then(|window| window.focus())
+        .filter(|focus| focus.is_ancestor(root))
+        .and_then(|focus| focus.ancestor(NshView::static_type()))
+        .and_downcast::<NshView>()
+        .and_then(|view| view.state().input.as_ref()?.cx.get().cloned())
+    {
+        cx.flush_change();
+    }
+}
+
 /// `setSelection` (UTF-16 offsets).
 pub(crate) fn set_selection(view: &NshView, start: u32, end: u32) {
     let Some(input) = view.state().input.clone() else {
@@ -2085,5 +2182,176 @@ mod tests {
         assert_eq!(xalign(TextAlign::Auto, false), 0.0);
         assert_eq!(xalign(TextAlign::Auto, true), 1.0);
         assert_eq!(xalign(TextAlign::Center, true), 0.5);
+    }
+
+    /// A pending user edit waits for the main loop to be idle, and `flush_in`
+    /// reports it immediately for the focused input under `root` without
+    /// touching an input in a sibling subtree of the same window.
+    #[test]
+    fn flush_in_reports_pending_edits_under_root_only() {
+        use nsh_core::{MountItem, ROOT_ID, ViewKind};
+
+        use crate::gtk_test::{apply, frame, run, surface, view, wait_until};
+
+        run(|| {
+            for multiline in [false, true] {
+                let surface = surface();
+                apply(
+                    &surface,
+                    &[
+                        MountItem::Create {
+                            id: 2,
+                            kind: ViewKind::Input,
+                        },
+                        MountItem::Insert {
+                            parent: ROOT_ID,
+                            child: 2,
+                            before: None,
+                        },
+                        MountItem::Frame {
+                            id: 2,
+                            frame: frame(0.0, 0.0, 160.0, 40.0),
+                        },
+                        MountItem::Input {
+                            id: 2,
+                            config: Box::new(InputConfig {
+                                multiline,
+                                ..Default::default()
+                            }),
+                        },
+                    ],
+                );
+                let field = view(&surface, 2);
+                surface.root.set_hexpand(true);
+                surface.root.set_vexpand(true);
+                let host = gtk::Box::new(gtk::Orientation::Vertical, 0);
+                let other = gtk::Box::new(gtk::Orientation::Vertical, 0);
+                host.append(&surface.root);
+                host.append(&other);
+                let window = gtk::Window::new();
+                window.set_default_size(200, 200);
+                window.set_child(Some(&host));
+                window.present();
+                assert!(wait_until(|| field.is_mapped() && field.width() > 0));
+                focus(&field);
+                assert!(wait_until(|| {
+                    RootExt::focus(&window).is_some_and(|f| f.is_ancestor(&field))
+                }));
+                let input = field.state().input.clone().expect("input state");
+                let editor = input.editor.borrow().clone();
+                // User edit (outside `applying`): queues `flush_change` for idle.
+                editor.set_text("hello");
+                assert!(
+                    input.pending.get(),
+                    "edit waits for idle (multiline={multiline})"
+                );
+
+                // A sibling root in the same window does not flush this input.
+                flush_in(other.upcast_ref());
+                assert!(
+                    input.pending.get(),
+                    "sibling root leaves edit pending (multiline={multiline})"
+                );
+
+                // Flushing the input's own root reports the edit synchronously.
+                flush_in(surface.root.upcast_ref());
+                assert!(
+                    !input.pending.get(),
+                    "flush_in clears pending before idle (multiline={multiline})"
+                );
+                window.destroy();
+            }
+        });
+    }
+
+    #[test]
+    fn single_line_input_and_placeholder_follow_pango_language() {
+        use nsh_core::{MountItem, ROOT_ID, ViewKind};
+
+        use crate::gtk_test::{apply, frame, run, surface, view};
+
+        run(|| {
+            let surface = surface();
+            let zh = nsh_core::platform::Locale::parse("zh-CN").unwrap();
+            let ja = nsh_core::platform::Locale::parse("ja").unwrap();
+            let mut cfg = InputConfig {
+                multiline: false,
+                placeholder: "直骨海".into(),
+                locale: Some(zh),
+                ..Default::default()
+            };
+            apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::Input,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 2,
+                        frame: frame(0.0, 0.0, 160.0, 32.0),
+                    },
+                    MountItem::Input {
+                        id: 2,
+                        config: Box::new(cfg.clone()),
+                    },
+                ],
+            );
+            let field = view(&surface, 2);
+            let input = field.state().input.clone().expect("input state");
+            let Editor::Line(text) = input.editor.borrow().clone() else {
+                panic!("expected single-line GtkText");
+            };
+            assert_eq!(
+                text.pango_context()
+                    .language()
+                    .map(|l| l.to_string())
+                    .as_deref(),
+                Some("zh-cn")
+            );
+            assert_eq!(
+                input
+                    .placeholder
+                    .pango_context()
+                    .language()
+                    .map(|l| l.to_string())
+                    .as_deref(),
+                Some("zh-cn")
+            );
+
+            cfg.locale = Some(ja);
+            config(&surface, &field, &cfg);
+            assert_eq!(
+                text.pango_context()
+                    .language()
+                    .map(|l| l.to_string())
+                    .as_deref(),
+                Some("ja")
+            );
+            assert_eq!(
+                input
+                    .placeholder
+                    .pango_context()
+                    .language()
+                    .map(|l| l.to_string())
+                    .as_deref(),
+                Some("ja")
+            );
+
+            cfg.locale = None;
+            config(&surface, &field, &cfg);
+            assert_ne!(
+                text.pango_context()
+                    .language()
+                    .map(|l| l.to_string())
+                    .as_deref(),
+                Some("ja")
+            );
+        });
     }
 }

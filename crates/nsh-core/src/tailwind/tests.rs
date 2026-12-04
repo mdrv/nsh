@@ -984,7 +984,9 @@ fn transitions_and_animations() {
     assert!(t.properties.has(crate::effects::TransitionProps::COLORS));
     assert!(!t.properties.has(crate::effects::TransitionProps::TRANSFORM));
     let s = styled("transition");
-    assert_eq!(s.view.transition.unwrap().duration, 150.0);
+    let t = s.view.transition.unwrap();
+    assert_eq!(t.duration, 150.0);
+    assert!(t.properties.has(crate::effects::TransitionProps::FILTER));
     // NSH's spring: it times itself, so the duration is kept but not used.
     let t = styled("transition-transform ease-spring-[620,36]")
         .view
@@ -2527,6 +2529,21 @@ fn token_values_reparse_previously_unknown_substitutions() {
     assert!(list.unknown().is_empty(), "{:?}", list.unknown());
     let style = applied(tailwind.theme(), &list, false);
     assert_eq!(style.layout.size.width, taffy::Dimension::length(4.0));
+}
+
+#[test]
+fn merged_class_lists_keep_their_union_of_dependencies() {
+    let mut tokens = crate::element::Tokens::default();
+    tokens.set_number("width", -1.0);
+    let mut tailwind = Tailwind::new();
+    tailwind.set_tokens(&tokens);
+    let base = tailwind.get("p-4").0;
+    let over = tailwind.get("w-(--width)").0;
+    assert_eq!(over.unknown().len(), 1);
+    assert_ne!(over.deps() & deps::THEME, 0);
+
+    let merged = base.merged(&over);
+    assert_eq!(merged.deps(), base.deps() | over.deps());
 }
 
 #[test]

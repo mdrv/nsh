@@ -1156,6 +1156,15 @@ impl AppView {
             self.surface.wake.notify();
             return Handled::Yes;
         }
+        // A key no binding took types its character for the bindings of
+        // typed characters (a list's typeahead).
+        if self
+            .keyboard
+            .typed(&self.tree, key, stroke, modifiers, repeat, &control)
+        {
+            self.surface.wake.notify();
+            return Handled::Yes;
+        }
         // The focused view and its ancestors hear the key before the
         // terminal's defaults do; a capture of theirs takes it from them.
         if let Some(phase) = phase
@@ -1816,10 +1825,11 @@ impl AppView {
                 if let Some(nodes) = kept {
                     control.keep_rendered(nodes);
                 }
-                for (id, text, start, ends) in changes {
+                for (id, text, start, ends, dragging) in changes {
                     let mut fields = vec![
                         ("text", nsh_core::PayloadValue::Str(text)),
                         ("start", nsh_core::PayloadValue::Number(f64::from(start))),
+                        ("dragging", nsh_core::PayloadValue::Bool(dragging)),
                     ];
                     // The core places them in list items.
                     if let Some(ends) = ends {

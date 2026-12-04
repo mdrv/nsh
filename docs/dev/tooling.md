@@ -294,6 +294,12 @@ applied to a model of the native views (`headless::Screen`, `headless/screen.rs`
 An observer sees every batch with the step it came in; `print_batch` prints it as `nsh test --trace` does
 (`── press(id:save): 8 items`).
 
+An engine thread that panics ends the app's run (`headless/engine_panic.rs`): the step it happened in and every step
+after it fail at once with the panic's message and location, instead of waiting for an engine that is gone, and the
+runner fails the test with it when no step came after (`Driver::unreported_stop`). The panic is still printed by the
+hook in place, with its backtrace under `RUST_BACKTRACE`. A panic in the app's own Rust code is not one: the core
+catches it and the app keeps running.
+
 Text is laid out with `ApproxTextEngine` (every character `0.55 ×` the font size wide, wrapped at the box's width,
 an inline view or image on the line its character wraps to) unless the test starts the app
 with `Headless::start_with_text_engine`, which takes a function that makes a platform's engine on the engine's thread
@@ -345,7 +351,9 @@ views that report it:
   (`clicks` 2 is a double press), as the platforms count them; `TestStep::PressAt` carries a point to a real host,
   `Headless::press_with` places it headless;
 - `long_press`: the match or its nearest ancestor hearing long presses or presses gets `PressIn`, then after its
-  `delayLongPress` (500 ms) `LongPress` and `PressOut`, at the match's center as `press` does;
+  `delayLongPress` (500 ms) `LongPress` and `PressOut`, at the match's center as `press` does. The finger either
+  step sends to the views listening to touches (`Headless::send_touch`) counts its `timestamp` from when it went down,
+  on the app's clock: a press lifts at once, a long press its delay later;
 - `clear`: the input takes the focus, gets a `KeyPress` of `Backspace` and an edit to nothing;
 - `type_text`: the input (the match or the first input in it) takes the focus (`Blur` to the one that had it,
   `Focus`), then each character is a `KeyPress` and a `ChangeText` with the edit count, within `maxLength`; a line
@@ -385,10 +393,16 @@ views that report it:
   submenu's as `"Share > Mail"`) until it is chosen from (the root hears `Menu` with the action's id, then
   `Menu { closed }`) or closed;
 - `drag_and_hold` / `drop_held` (`headless/pointer.rs`, `app.dragAndHold` / `app.drop`): a drag whose `Finger` stays
-  in `Headless.finger` until `drop()` lifts it (a new drag lifts it first), so a test reads the screen mid-drag.
+  in `Headless.finger` until `drop()` lifts it (a new drag lifts it first), so a test reads the screen mid-drag. It
+  lifts at rest, as the iOS agent's does: the app's time since the drag left it down (`Finger::held_at`, a `wait`)
+  passes for it, it rests out what that lacks of the velocity window still down (so a long press due meanwhile comes
+  first), and the lift is a velocity sample of its own, as a platform's up event: its touch's `timestamp` comes that
+  much after the last move, and the gesture ends with no speed.
 - `touch` (`headless/touches.rs`, `app.touch`): W3C WebDriver Actions' touch pointers. Fingers live in
   `Headless.touches` across steps; each tick sends one `TouchEvent` per phase (start, move, end, cancel) listing every
-  finger down, to the JS responder only (no native press, pan or scroll arbitration). Native agents reject it for now.
+  finger down, to the JS responder only (no native press, pan or scroll arbitration). The touches' time counts a
+  display frame (or the longest `pause`) per tick and the app's time between steps (`Headless.touch_at`, a `wait`).
+  Native agents reject it for now.
   On a real target `TestStep::DragAndHold` / `Drop` reach `Native::drag_and_hold` / `drop_at`
   (Linux with default timing, and iOS). `DragOptions.hold` is total milliseconds before movement, 100 by default;
   optional `TestStep::hold_ms` keeps old messages unchanged when omitted. Rust callers pass
@@ -419,8 +433,9 @@ views that report it:
   views `Blur` / `Focus` and the view its `FOCUSED` state, and Return or Space presses the view it is on when it takes
   presses (a press of the pointer takes it off; on such a view they reach only the focus' own bindings in the keymap
   above, `Keymap::find_at`, and the application menu not at all), and on the web and Linux Shift+F10 raises `ContextMenu` with no pointer on
-  the nearest view around it that listens (`pointerType: null`, at its bottom-start corner); else the focused input takes a character, Backspace or the return key, else
-  Escape goes back when there is something to go back from;
+  the nearest view around it that listens (`pointerType: null`, at its bottom-start corner); else the focused input takes a character, Backspace or the return key, and
+  on the desktops, the web and in a terminal Escape, which it reports (`KeyPress`) and which leaves it (`Blur`), as their
+  fields do, so a dialog around it closes on the next Escape; else Escape goes back when there is something to go back from;
 - `wait`, `wait_for` / `wait_for_gone` / `wait_until` (until a selector matches, matches no more, a condition on the
   screen holds), `next_change` (one batch or animation frame: what `nsh/test`'s `waitUntil` waits for between calls
   of its JS condition), `next_frame` (on a manual clock: one frame of the clock, `wait_frame`, then a moment for a
@@ -444,7 +459,9 @@ device's services; `RecordingNetwork` keeps the requests a network gets. On a ma
 sleeping thread, and while it is set or a native animation that ends by itself runs, every wait (`pump`) takes a frame at once
 (`Headless::frame`: `advance_clock` by a frame's time, the frame, the animator's tick on the clock's time); `wait`,
 a long press's hold and scroll frames move the clock by their time; `run_for` / `fast_forward` / `set_system_time` are
-the test's (`app.clock`); a loop that never ends takes no frames of its own (it would move the clock for as long as
+the test's (`app.clock`); after `pause_clock` (`app.clock.pause()`, `Headless.clock_paused`) only those and gestures
+move it: `wants_frames` is false, so neither settling nor `pump` runs a frame, `wait` passes real time, and
+`wait_until` / `next_frame` / `quiet` wait in real time; `fast_forward` then delivers a wanted frame once, at its time; a loop that never ends takes no frames of its own (it would move the clock for as long as
 a step or `waitFor` waits), its values move as the clock does; the settle limit is also 2 s of the clock's time; `StubNetwork::with_clock` holds delayed
 responses back as the clock's alarms. A step settles without waiting for quiet (`Headless::idle_on_manual_clock`):
 `EngineControl::flush` has the engine run what was sent to it and what is due at the clock's time, again while that
@@ -512,6 +529,11 @@ Headless runs play the platform's part NSH's protocol defines, and refuse what o
 - URLs the app opens (`Command::OpenUrl`) are recorded (`Screen::opened_urls`), never opened, and answered with
   `onOpenUrl` `{ opened: true }`, as a device with an app for every scheme would (`app.openedUrls()`), but
   `{ opened: false }` for those matching the globs of `Headless::fail_open_urls` (`app.failOpenUrls`);
+- `Headless::work_counts` (`app.workCounts()`) asks the engine for its core's `WorkCounts` once the messages sent
+  before are handled (`EngineControl::work_counts`): ops applied, commits and their mount items (`Core::commit`),
+  layouts computed rather than taken from a cache (`LayoutTree::computed`) and texts the text engine measured
+  (`MeasureCache::measures`, which no clearing resets). They are always counted, an add each, so a test reads them
+  without turning anything on; a driver on a real platform does not have them (`headless_only`);
 - the platform has no eyedropper (`Environment::screen_color` false) until a Rust test calls
   `Headless::on_screen_color(color)`: then `Command::PickScreenColor` is answered with `onScreenColor`, that color (or
   none, a cancel);
@@ -869,7 +891,7 @@ app; the screen keeps its device's size. Android (`nsh-platform-android`, featur
 `nsh-cli/src/test_android.rs`): the CLI installs the host on the device `--device` or `ANDROID_SERIAL` names, else the
 first one `adb devices` lists (`android::device`), and starts it per
 `open` with the dev server's port forwarded (`adb reverse`) and a data directory of its own in the host's cache
-(`dataDir`, emptied as it starts). As `nsh run --target android` does for a TSX app, it passes the variables of its
+(`dataDir`, emptied as it starts and kept when Android restores the activity after killing its process). As `nsh run --target android` does for a TSX app, it passes the variables of its
 environment that the app's `capabilities.process.env` declares as `nsh.env.<name>` string extras
 (`run::android_app_env`; values quoted for the device's shell, which `adb shell` hands the command line), and
 `DevActivity` sets them in its process's environment before the engine starts, so `process.env` reads them as on the
@@ -971,7 +993,10 @@ The attribute (`nsh-macros` `native_module.rs`) checks the specifier at compile 
 `nsh` or `nsh/...`) and makes a hidden entry of a fixed name, `__nsh_native_module() -> Registry`
 (`Registry::ui_set(specifier)`, then the function), which the generated code below calls, and a public, documented
 `pub fn registry() -> Registry` making the same set, for the crate's tests and other Rust code
-(`rust_exports_native::registry()` next to `nsh_base::registry()`; the hidden entry calls it). A second one in the crate
+(`rust_exports_native::registry()` next to `nsh_base::registry()`; the hidden entry calls it). For a function it splits
+into parts, one per component ([web.md](web.md)), it also makes a hidden entry that lists those parts, whose set the
+describe program compares with `registry()`'s, and the web runtime of a TSX app gates the parts themselves
+rather than calling `set_<crate>()`. A second one in the crate
 fails as that name defined twice; one outside the crate's root fails at the attribute (a glob of `crate::*` in a
 block finds the entry or a stand-in whose bound reports where it goes: `#[diagnostic::on_unimplemented]`). The
 generated code links each listed crate under a name of its own (`app_<package>`, `-` as `_`: `app_gallery_native`)
@@ -1075,6 +1100,17 @@ program that describes them, builds the hosts and runners with them, and does ev
   without building the TSX first: the new session builds it against the sets described anew
   (`dev::rust_changed_until`). After a restart a failing build reports the error and waits for the next change
   (`RustApp::wait_after`).
+  While a host that asks before reloading is connected (`HostInfo::reload_prompt`, `DevServer::prompting_clients`),
+  a Rust change does not end the session: `DevSession::rust_changed` builds what the next one runs
+  (`RustApp::prebuild`: the describer and each host this command built, recorded by `RustApp::runtime`) while the
+  hosts keep running, then `DevServer::restart_ready` sends `ServerMessage::RestartReady`; the host shows its update
+  prompt and its reload sends `ClientMessage::Reload` (`ClientEvent::Reload`), which ends the session with
+  `rust_app::Restart`. A failing prebuild goes to the hosts as a build error and the session goes on.
+- **Update prompt.** A host with `HostInfo::reload_prompt` runs the first build as it comes; `DevClient` keeps later
+  patches and the latest bundle (`client::Held`), suppresses `Building` while one waits, and sends
+  `DevEvent::UpdateReady`. `DevClient::reload` applies them in order (the host skips the bundle the patches reached),
+  or after `RestartReady` sends `Reload`. A test session (`Hello.test`) never holds; an attached session's `Step`
+  applies what waits first.
 - **Rust apps.** With `"root": "<path in the crate>"` in `nsh.json` (in the first crate `"rust"` lists), the app's
   directory resolves to its `nsh.json` (`entry::resolve`; a named `App.tsx` stays the TSX entry), and the app runs with
   no JS: `rust_app::RootConfig` (with `"theme"`, `"appearance"`, `"statusBar"` and `"id"`) adds the members `rust-linux`,
@@ -1322,6 +1358,10 @@ How users get it (`website/docs/installation.md`):
   nightly one compares `nsh-release.json`'s commit with its own (neither is an API call, so no rate limit). The
   archive is checked against its `.sha256` and swapped by `nsh_updater::install::Installation::directory`, the
   machinery packaged apps update with (on Windows, entry by entry, descending into `bin` past the running exe).
+  Release and component downloads share their timeouts with the TypeScript compiler download
+  (`self_update::download_config`). DNS and connection setup each have 30 s. Response headers
+  and individual reads each have 60 s. The total limit is 30 minutes per GET, with a separate
+  budget for each manual redirect in the release client.
 - `install.sh --source` clones the latest `main` into `~/.nsh/source`, builds the release CLI with
   Cargo's existing configuration and links to that executable. Re-running fetches `main`; dirty checkouts
   are preserved and rejected. The checkout stays available for on-demand native runtime builds.
@@ -1349,19 +1389,24 @@ the Linux runs of Core, Compat, Examples, TUI, Rust application's `check` and GP
 they time out waiting for what they press. The `examples` jobs run the TSX examples' tests beside the lints and unit
 tests, in a job of their own, because they spend minutes building what they run; the two examples with Rust crates
 stay in `check`, where those steps already built their hosts. So do the jobs that drive a browser (Rust application's `web`, Website). Pull requests from forks and the scheduled runs
-on `main` run every check on GitHub's runners. The release (its builds, `Plan`, `Release` and `Nightly`), the crates'
-publication, the Homebrew formula's update and the website's deployment run only on GitHub's runners: the jobs that
-hold write tokens or decide and build what users download run on fresh machines.
+on `main` run every check on GitHub's runners.
 
-The checks (Core, Linux, Windows, TUI, Rust application, Examples, Compat) run on pull requests, and on `main` every
-three hours (skipped when `main` has not moved since the last scheduled run, `changed.yml`) and on manual runs, never on every push: a push to `main` is a pull request that already passed
-them. The scheduled runs save the dependencies' caches the pull requests restore. TUI's
-macOS check runs only in the scheduled runs. So do Rust application's tests in Chrome, except the smoke set
-(`examples/gallery/tests/smoke.test.tsx`: typing, the focus a press gives, the keymap's shortcuts), which pull requests
-that touch `nsh-platform-web`, `nsh-base` or `nsh-testing` run too. The macOS workflow runs the same smoke set in AppKit
-windows (`nsh test --target macos`) on pull requests that touch the macOS backend, `nsh-platform-apple`,
-`nsh-macos-host` or `nsh-testing`, and on `main` every three hours. The Website workflow builds the site on pull
-requests only when `website/`, the skills, the tasks examples or `nsh-platform-web` change.
+The release (`release.yml`: `Plan`, the x86_64 Linux and Windows builds, `Release`, `Nightly`) and the crates'
+publication (`release-crate.yml`) run on the self-hosted runners first, so a release does not wait behind the
+organization's other jobs for GitHub's. Only the `public` runners serve this public repository, and they are x86_64
+Linux and Windows machines: the macOS and ARM builds stay on GitHub's runners. GitHub's runners take over:
+
+- for the whole run when it asks for them (the dispatch input *github-runners*, or the repository variable
+  `RELEASE_RUNNERS=github`): the way to release while the self-hosted runners are down, since `Plan`, which picks the
+  runners, cannot fall back on its own;
+- for a system whose self-hosted runners are all offline, when the secret `RUNNERS_TOKEN` (a token with the
+  organization permission "Self-hosted runners: Read") lets `Plan` see them (`.github/actions/runners`);
+- for a job that fails on a self-hosted runner: `dist-github` builds the archives still missing, `Release (GitHub)`
+  and `Nightly (GitHub)` run their job again, `publish-github` publishes the crates not on crates.io yet. A Linux build
+  checks that the runner is Ubuntu 24.04 first, since the archives need its glibc and GTK.
+
+`Release` and `Nightly` start once every platform built, either way, and check that no archive is missing. The
+Homebrew formula's update and the website's deployment run on GitHub's runners.
 
 ### Benchmarks
 

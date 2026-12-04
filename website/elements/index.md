@@ -89,7 +89,7 @@ Imported from `nsh` in TSX, from `nsh_core::prelude` in Rust.
 | `<Text>` | `text(content)` | CoreText view / StaticLayout view | [Text](./text.md) |
 | `<Image>` | `image(src)` | a view with an image layer / an image view | [Image](./image.md) |
 | `<Scroll>` | `scroll()` | UIScrollView / ScrollView | [Scroll](./scroll.md) |
-| `<List>` | `virtual_list(count, \|at\| row)` | UIScrollView / ScrollView with recycled cells | [List](./list.md) |
+| `<List>` | `list(count, \|at\| row)` | UIScrollView / ScrollView with recycled cells | [List](./list.md) |
 | `<Canvas>` | `canvas(painter)` | a view replaying a 2D drawing | [Canvas](./canvas.md) |
 | `<Shader>` | `shader(program)` | a view whose box a WGSL program draws on the GPU, under its children | [Shader](./shader.md) |
 | `<WebView>` | `web_view(url)`, `web_view_html(html, base)` | WKWebView / android.webkit.WebView | [WebView](./web-view.md) |
@@ -385,9 +385,9 @@ touch's. In Rust `delta` is a `Percentage` and `phase` a `PinchPhase`.
 `tooltip` gives any element a hint, shown above it on the desktops (macOS, Windows, Linux, the GPUI backend and
 desktop browsers) once the pointer has rested on it for half a second, until the pointer leaves or presses it (at
 once when the pointer comes from another element whose hint it showed, within 300 ms of leaving it), and on
-every device once the keyboard moves the focus to it, until the focus leaves or Escape is pressed (a click or a tap
-that focuses it leaves the hint to the pointer). The hint never takes the pointer or presses, so the element works
-exactly as it does without it.
+every device once the keyboard moves the focus to it, until the focus leaves (a click or a tap that focuses it leaves
+the hint to the pointer). The hint never takes the pointer, presses or keys, so the element works exactly as it does
+without it.
 
 | Prop | Rust | Type | Description |
 |---|---|---|---|

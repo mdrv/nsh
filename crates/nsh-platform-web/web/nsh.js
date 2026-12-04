@@ -132,6 +132,10 @@ function setAriaAttribute(el, name, value) {
  * links and `web={{ element }}` values). */
 const NATIVE_STOPS = "a[href], button, input, select, textarea, summary, [contenteditable]";
 
+/** Elements that can be Tab stops (`trapTab`, `overlayTab`): those with a
+ * `tabindex` of 0 or more among them are. */
+const TAB_STOPS = "[tabindex], input, textarea, select, button, [contenteditable]";
+
 /**
  * The HTML element a view or text is drawn as, from what its props say it
  * is: a heading (`role="header"`, `h1` to `h6` by `accessibilityLevel`,
@@ -149,6 +153,10 @@ export function elementTag(props) {
 /** How far a refreshable scroll view is pulled to refresh, and the room its spinner takes while refreshing (as on Linux and macOS), unless the app draws its own indicator (`refreshIndicator`: its height is both). */
 const REFRESH_PULL = 64;
 const REFRESH_SPACE = 56;
+/** How far a touch moves before its drag takes an axis (`nsh-core`'s
+ * `input::PAN_SLOP`): less than the browsers' own, so the move that
+ * decides comes before they start scrolling. */
+const PAN_SLOP = 6;
 /** Desktop scroll bars (`showBar`): thickness, margin, the band along the
  * edge a press grabs (points), and how long a shown bar stays (ms). */
 const BAR_THICK = 4;
@@ -162,6 +170,11 @@ const BAR_HOLD = 700;
  * starts over every time a command retargets it, which a list does as it
  * measures the rows the scroll passes. */
 const SCROLL_MS = 300;
+/** The browser's momentum or a snap moves (the test agent's `animating`)
+ * while its scroll events come at most this far apart, for this long at
+ * most: browsers without `scrollend` never end it. */
+const MOMENTUM_QUIET_MS = 250;
+const MOMENTUM_MOST_MS = 5000;
 
 /* Keyframe animations (animate-spin, -ping, -pulse, -bounce) run with
    animation-composition: add: their transforms follow the view's own (as the
@@ -230,7 +243,12 @@ function sameOrigin(src) {
 /** `logo@2x.png` → 2: the pixel density a file name declares, 1 without
  * (`nsh_core::image::loader::density`). */
 function imageDensity(uri) {
-  const name = String(uri).split(/[/\\]/).pop();
+  let s = String(uri);
+  if (s.startsWith("http://") || s.startsWith("https://")) {
+    const cut = s.search(/[?#]/);
+    if (cut >= 0) s = s.slice(0, cut);
+  }
+  const name = s.split(/[/\\]/).pop();
   const dot = name.lastIndexOf(".");
   const stem = dot < 0 ? name : name.slice(0, dot);
   const at = stem.lastIndexOf("@");
@@ -405,6 +423,9 @@ img.nsh-fill { pointer-events: none; }
    its run's color and decoration, none of the browser's link blue,
    underline or focus ring. */
 a.nsh-link { color: inherit; text-decoration: none; outline: none; }
+/* The keyboard focus on a link of text (linkFocus): the browser's ring
+   around each of its elements, as around a link of a web page. */
+.nsh-link.nsh-link-focus { outline: 2px solid Highlight; outline: -webkit-focus-ring-color auto 1px; outline-offset: 1px; }
 /* With the desktop idiom text is selectable as on a web page unless it is
    set off (selectable={false}) or inside something that takes presses
    or touches (nsh-press). */
@@ -689,6 +710,25 @@ function keyCode(e) {
   return CODE_CHARS[c]?.charCodeAt(0) ?? -1;
 }
 
+/**
+ * The text key event `e` types, in its case and layout (`e.key` when it is
+ * one printable user-perceived character: Shift's `A`, `é`, `ж`), for the
+ * app's bindings of typed characters (`nsh_key_typed`); "" for a named key
+ * (`Enter`, `Dead`), a control character or a key an input method composes
+ * (some browsers report 229 rather than `isComposing`).
+ */
+function typedText(e) {
+  if (e.isComposing || e.keyCode === 229) return "";
+  const k = typeof e.key === "string" ? e.key : "";
+  if (k === "" || /\p{Cc}/u.test(k)) return "";
+  graphemes ??= typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
+    ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+    : null;
+  // Without `Intl.Segmenter`, one code point.
+  const count = graphemes ? [...graphemes.segment(k)].length : charLength(k);
+  return count === 1 ? k : "";
+}
+
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
@@ -822,7 +862,9 @@ function setTextColor(el, color) {
  * `textLinkAddress`) is an `a`, as a `Link` is: the browser shows where it
  * goes, a click with a modifier key or the middle button opens it there
  * (`LINK_SELECTOR`), and its menu is the browser's link menu
- * (`contextMenu`). Any other link is a span.
+ * (`contextMenu`). Any other link that takes presses is a span read as a
+ * link (`role="link"`). Each link's elements are kept in its `parts`, in
+ * text order: the first is its stop of Tab (`linkStops`).
  */
 function fillRun(run, text, parts, links) {
   if (!parts) {
@@ -837,14 +879,15 @@ function fillRun(run, text, parts, links) {
     const el = document.createElement(presses && link.address ? "a" : "span");
     el.textContent = text.slice(from, to);
     el._link = link;
+    (link.parts ??= []).push(el);
     if (el.localName === "a") {
       el.setAttribute("href", link.address);
-      // A drag selects its characters, as a span's do. Tab passes it, as
-      // it passes every link of text here: the core's stops of links of
-      // text (`TextLink::focus_stop`) come to the web in a change of their
-      // own (docs/dev/elements.md, "Keyboard focus").
+      // A drag selects its characters, as a span's do. Tab reaches only
+      // the link's first element, when the link is a stop (`linkStops`).
       el.draggable = false;
       el.tabIndex = -1;
+    } else if (presses) {
+      el.setAttribute("role", "link");
     }
     // A link's pointer over the I-beam of selectable text, as a browser's
     // `<a>` and the other desktops' link spans.
@@ -869,6 +912,9 @@ function runPoint(run, offset) {
 
 /** The character standing for an attachment in a text's content. */
 const ATTACHMENT = String.fromCharCode(0xfffc);
+/** The vertical gap (points) between two texts from which a copy puts a
+ * blank line between them, as `nsh_core::selection::BLOCK_BREAK`. */
+const BLOCK_BREAK = 8;
 
 /**
  * The copy texts (`copyText`) of a text's attachments that a copy puts
@@ -891,6 +937,78 @@ function runOffset(run, container, offset) {
   range.setStart(run, 0);
   range.setEnd(container, offset);
   return range.toString().length;
+}
+
+/** The start (or, with `end`, the end) of `run`'s characters, as a
+ * selection boundary in its first or last text node; null when it has
+ * none. */
+function runEdge(run, end) {
+  const walker = document.createTreeWalker(run, NodeFilter.SHOW_TEXT);
+  let first = null;
+  let last = null;
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    first ??= node;
+    last = node;
+  }
+  if (!first) return null;
+  return end ? [last, last.data.length] : [first, 0];
+}
+
+/**
+ * Where a selection at the viewport point (`x`, `y`) goes in `text`, a
+ * text's element of absolutely placed runs, as a page's text would take
+ * it: on the line nearest `y` (the one whose runs reach it, else the
+ * nearest below or above), at its start left of it, at its end right of
+ * it (in a right-to-left line the other way), else at the character
+ * there. Null when the text has no characters. A browser hit-tests a
+ * point beside the runs (past a line's end, between lines) to the text's
+ * element itself, before every run.
+ */
+function textCaretAt(text, x, y) {
+  const runs = [...text.querySelectorAll(":scope > .nsh-run")].filter((run) => run.textContent);
+  if (!runs.length) return null;
+  const boxes = runs.map((run) => [run, run.getBoundingClientRect()]);
+  const away = (box) => (y < box.top ? box.top - y : y > box.bottom ? y - box.bottom : 0);
+  // The line: the nearest run's (the first, the upper one, of two as
+  // near), its runs left to right.
+  const [, near] = boxes.reduce((best, b) => (away(b[1]) < away(best[1]) ? b : best));
+  const line = boxes
+    .filter(([, box]) => box.top < near.bottom && near.top < box.bottom)
+    .sort((a, b) => a[1].left - b[1].left);
+  const [first, firstBox] = line[0];
+  const [last, lastBox] = line[line.length - 1];
+  const rtl = getComputedStyle(first).direction === "rtl";
+  if (x <= firstBox.left) return rtl ? runEdge(first, true) : runEdge(first, false);
+  if (x >= lastBox.right) return rtl ? runEdge(last, false) : runEdge(last, true);
+  // Over the line, above or below its runs: the character at `x` on it.
+  const [run, box] = line.find(([, b]) => x <= b.right) ?? line[line.length - 1];
+  const middle = (box.top + box.bottom) / 2;
+  const caret = document.caretPositionFromPoint?.(x, middle);
+  if (caret && run.contains(caret.offsetNode)) return [caret.offsetNode, caret.offset];
+  const range = document.caretRangeFromPoint?.(x, middle);
+  if (range && run.contains(range.startContainer)) return [range.startContainer, range.startOffset];
+  return runEdge(run, x - box.left > box.right - x);
+}
+
+/** The runs of the paragraph `run` is in: from the run after the last hard
+ * break before it to the run its own paragraph's hard break follows (a
+ * soft break, where a long line wrapped, is `" "`; a hard one `"\n"`). */
+function paragraphRuns(run) {
+  const isRun = (el) => el?.classList?.contains("nsh-run");
+  const sibling = (el, back) => {
+    let next = back ? el.previousElementSibling : el.nextElementSibling;
+    while (next && !isRun(next)) next = back ? next.previousElementSibling : next.nextElementSibling;
+    return next;
+  };
+  let first = run;
+  for (let before = sibling(first, true); before && before._after !== "\n"; before = sibling(before, true)) first = before;
+  let last = run;
+  while (last._after !== "\n") {
+    const after = sibling(last, false);
+    if (!after) break;
+    last = after;
+  }
+  return [first, last];
 }
 
 /** How many players the page made, kept on the document: every copy of the
@@ -959,69 +1077,65 @@ function measureContext() {
 }
 
 /**
- * The width of `text` in CSS `font` as the DOM draws it, measured in `cx`.
- * Canvas text places glyphs as at a pixel ratio of 1, the DOM at the page's:
- * a hinted font rounds its advances to device pixels, so at 1.25 or 1.5 the
- * DOM draws it narrower or wider than canvas measures it (NSimSun, Chrome's
- * `monospace` on Chinese Windows, at 13px: 6.5 against 7 per character).
- * Laid out at canvas widths, its runs then stand apart or overlap. At the
- * ratio's font size, and scaled back, canvas measures the DOM's width.
+ * The width of `text` in CSS `font` with `font-variant-numeric` `numeric`
+ * as the DOM draws it: measured on a hidden run where there is a document,
+ * in `cx` where there is none. Canvas `measureText` measures some text
+ * other than as the DOM draws it, and runs laid out at its widths overflow
+ * their boxes or stand apart: it has no numeric variants (tabular digits
+ * are wider than the proportional ones it measures), places glyphs as at a
+ * pixel ratio of 1 (a hinted font and color emoji draw narrower or wider
+ * at other ratios), and a font with optical sizes (the system font on
+ * Apple platforms) can draw at a different optical size than canvas
+ * measures it at. The run's layout is forced for each string; the engine
+ * caches the widths and measures figures by their characters.
  */
-function measureWidth(cx, font, text) {
-  const ratio = typeof devicePixelRatio === "number" && devicePixelRatio > 0 ? devicePixelRatio : 1;
-  if (ratio === 1) {
-    cx.font = font;
-    return cx.measureText(text).width;
-  }
-  // `css_font` puts the size first: `[italic ]<weight> <size>px <family>`.
-  cx.font = font.replace(/(\d*\.?\d+)px/, (_, size) => `${size * ratio}px`);
-  return cx.measureText(text).width / ratio;
+function measureWidth(cx, font, text, numeric = "normal") {
+  const width = measureDrawnText(font, numeric, text);
+  if (width != null) return width;
+  cx.font = font;
+  return cx.measureText(text).width;
 }
 
-/** The span `measureNumericText` measures in (one for the page's players). */
-let numericSpan = null;
+/** The span `measureDrawnText` measures in (one for the page's players). */
+let measureSpan = null;
 
 /**
- * The width of `text` in CSS `font` with `font-variant-numeric: numeric`
- * (`tabular-nums`, ...). Canvas text cannot have numeric variants: its
- * `font` takes only `small-caps`, and the context has `fontVariantCaps`
- * but no `fontVariantNumeric`, so `measureText` measures proportional
- * digits, narrower than the tabular ones the run is drawn with. A hidden
- * span with the run's CSS measures what the DOM draws (font-variant-numeric:
- * Chrome 52, Firefox 34, Safari 9.1). Its layout is forced, so the engine
- * asks only for text with a numeric variant, and caches the answers.
+ * The width of `text` in CSS `font` with `font-variant-numeric` `numeric`
+ * (`normal`, `tabular-nums`, ...), measured on a hidden span with a run's
+ * CSS (font-variant-numeric: Chrome 52, Firefox 34, Safari 9.1), or null
+ * without a document to measure in.
  */
-function measureNumericText(font, numeric, text) {
+function measureDrawnText(font, numeric, text) {
   if (typeof document === "undefined" || !document.body) return null;
-  if (!numericSpan?.isConnected) {
+  if (!measureSpan?.isConnected) {
     const box = document.createElement("div");
     box.setAttribute("aria-hidden", "true");
     box.style.cssText = "position:fixed;left:0;top:0;width:0;height:0;overflow:hidden;"
       + "visibility:hidden;pointer-events:none;contain:strict";
-    numericSpan = document.createElement("span");
-    numericSpan.style.cssText = "position:absolute;left:0;top:0;white-space:pre;"
+    measureSpan = document.createElement("span");
+    measureSpan.style.cssText = "position:absolute;left:0;top:0;white-space:pre;"
       + "letter-spacing:normal;word-spacing:normal;text-transform:none;font-kerning:auto;"
       + "font-feature-settings:normal";
-    box.append(numericSpan);
+    box.append(measureSpan);
     document.body.append(box);
   }
   // `font` resets the variant: set it first, as the run's CSS does.
-  numericSpan.style.letterSpacing = "normal";
-  numericSpan.style.font = font;
-  numericSpan.style.fontVariantNumeric = numeric;
-  numericSpan.textContent = text;
-  return numericSpan.getBoundingClientRect().width;
+  measureSpan.style.letterSpacing = "normal";
+  measureSpan.style.font = font;
+  measureSpan.style.fontVariantNumeric = numeric;
+  measureSpan.textContent = text;
+  return measureSpan.getBoundingClientRect().width;
 }
 
 /** Cluster rectangles in a complete drawn run. Reuse the measuring span;
  * range queries keep shaping and bidi ordering exactly as the DOM draws them.
  * Only the first hit test of a layout pays for these measurements. */
 function textClusterBoxes(font, numeric, spacing, text, ranges) {
-  measureNumericText(font, numeric || "normal", text);
-  numericSpan.style.direction = "ltr";
-  numericSpan.style.letterSpacing = `${spacing}px`;
-  const origin = numericSpan.getBoundingClientRect().left;
-  const node = numericSpan.firstChild;
+  measureDrawnText(font, numeric || "normal", text);
+  measureSpan.style.direction = "ltr";
+  measureSpan.style.letterSpacing = `${spacing}px`;
+  const origin = measureSpan.getBoundingClientRect().left;
+  const node = measureSpan.firstChild;
   const range = document.createRange();
   return ranges.map(([start, end]) => {
     range.setStart(node, start);
@@ -1324,6 +1438,7 @@ class Player {
           return zone.length;
         },
         measure_text: (fp, fl, tp, tl) => {
+          // Without a document, text is measured on canvas (`measureWidth`):
           // Blink keeps every shaped string in the measuring context's
           // PlainTextPainter (a FrameShapeCache keyed by font), and drops it
           // only under critical memory pressure: an app that measures strings
@@ -1338,12 +1453,8 @@ class Player {
           }
           return measureWidth(this.measure, this.str(fp, fl), this.str(tp, tl));
         },
-        measure_numeric_text: (fp, fl, np, nl, tp, tl) => {
-          const font = this.str(fp, fl), text = this.str(tp, tl);
-          const width = measureNumericText(font, this.str(np, nl), text);
-          if (width != null) return width;
-          return measureWidth(this.measure, font, text);
-        },
+        measure_numeric_text: (fp, fl, np, nl, tp, tl) =>
+          measureWidth(this.measure, this.str(fp, fl), this.str(tp, tl), this.str(np, nl)),
         text_cluster_boxes: (fp, fl, np, nl, spacing, tp, tl, rp, op, count) => {
           const input = new Uint32Array(this.wasm.memory.buffer, rp, count * 2);
           const ranges = Array.from({ length: count }, (_, i) => [input[2*i], input[2*i+1]]);
@@ -1689,8 +1800,9 @@ class Player {
     const answer = JSON.parse(this.str(this.wasm.nsh_test_answer_ptr(), len));
     if (step.query?.query === "animating" && "done" in answer) {
       // The native graph's, or the page's own (a screen sliding in, a
-      // dialog fading): a finite animation still running.
-      return { outcome: "done", value: answer.done === true || this.pageAnimating() };
+      // dialog fading, a scroll animated here): a finite animation still
+      // running.
+      return { outcome: "done", value: answer.done === true || this.pageMoving() };
     }
     if ("done" in answer) return { outcome: "done", value: answer.done ?? null };
     if ("failed" in answer) return { outcome: "failed", message: answer.failed };
@@ -1699,6 +1811,26 @@ class Player {
     } catch (e) {
       return { outcome: "failed", message: String(e?.message ?? e) };
     }
+  }
+
+  /** Whether the page moves something of the app's itself now, with an
+   * end: an animated scroll (`_smooth`), a glide's frames (`_glide`), a
+   * pan's momentum (`_panGlide`), the browser's momentum or a snap
+   * (`_momentum`, while its scroll events come), a zoom or a pull
+   * (`_zoomAnimation`, `_pullAnimation`), a field's smooth scroll, a
+   * dialog's frames before it comes in (`_entering`), a shader transition,
+   * or a finite CSS or Web Animations animation (`pageAnimating`). Never
+   * what a person holds (a wheel, a key, a drag) nor the app's own frame
+   * loops. */
+  pageMoving() {
+    const now = performance.now();
+    for (const el of this.views.values()) {
+      if (el._smooth || el._glide?.frame || el._panGlide || el._zoomAnimation || el._pullAnimation || el._entering) return true;
+      if (el._momentum && now - el._scrolledAt < MOMENTUM_QUIET_MS && now - el._momentumAt < MOMENTUM_MOST_MS) return true;
+      if (el._field && now < (el._field._smoothUntil ?? 0)) return true;
+    }
+    for (const el of this.shaderViews) if (el._shader?.running && el.isConnected) return true;
+    return this.root ? this.pageAnimating() : false;
   }
 
   /** Whether a finite CSS or Web Animations animation of the app runs. */
@@ -2974,6 +3106,7 @@ class Player {
     if (seen !== this.seenByKeys(el)) {
       if (el._pressable || el._props?.focusable || el.matches?.(NATIVE_STOPS)) this.updateFocusable(el);
       if (el._field) this.fieldStop(el);
+      if (el._links) this.linkStops(el);
     }
     this.placeFrame(el);
     this.readingChanged(el.parentNode);
@@ -3246,13 +3379,19 @@ class Player {
         `border-radius:${r}px;background:${color}`;
       frag.append(box);
     }
-    // Nested texts that take presses: `[node, events, href?]`, which runs
-    // name; one that goes somewhere a browser opens is drawn as an `a`.
-    const spans = (links ?? []).map(([node, events, href]) => ({
+    // Nested texts that take presses: `[node, events, stop, href?]`, which
+    // runs name (`stop`: a stop of Tab, `TextLink::focus_stop`); one that
+    // goes somewhere a browser opens is drawn as an `a`.
+    const spans = (links ?? []).map(([node, events, stop, href]) => ({
       node,
       events: new Set(events),
+      stop: !!stop,
       address: this.textLinkAddress(href),
     }));
+    // A link with the focus keeps it as its text is drawn again (a style
+    // of its `focus:` state, new characters): its new element takes it.
+    const active = document.activeElement;
+    const focused = active?._link && el.contains(active) ? active._link.node : null;
     runs.forEach(([x, y, text, style, start, parts, after, height], i) => {
       const span = document.createElement("span");
       const name = this.styleClass(styles[style]);
@@ -3268,9 +3407,23 @@ class Player {
       if (el._animation.color) span.style.color = el._animation.color;
       frag.append(span);
     });
-    for (const span of [...el.querySelectorAll(":scope > .nsh-run, :scope > .nsh-run-bg")]) span.remove();
-    el.insertBefore(frag, el.firstChild);
+    el._relinking = true;
+    try {
+      for (const span of [...el.querySelectorAll(":scope > .nsh-run, :scope > .nsh-run-bg")]) span.remove();
+      el.insertBefore(frag, el.firstChild);
+      el._links = spans.length ? spans : null;
+      this.linkStops(el);
+      const part = focused === null ? null : spans.find((l) => l.node === focused && l.parts?.[0]?.tabIndex === 0)?.parts[0];
+      part?.focus({ preventScroll: true });
+    } finally {
+      el._relinking = false;
+    }
+    // The keyboard focus left with a link that is gone or no stop now.
+    const now = document.activeElement;
+    if (el._focusedLink != null && !(now?._link?.node === el._focusedLink && el.contains(now))) this.linkFocus(el, null);
+    else this.linkRing(el);
     this.lineBreaks(el);
+    if (spans.some((l) => l.stop) && !el._linkFocusListeners) this.installLinkFocus(el);
     if (!el._linkHoverListeners && spans.some((l) => l.events.has("onMouseEnter") || l.events.has("onMouseLeave"))) {
       this.installLinkHover(el);
     }
@@ -3290,7 +3443,14 @@ class Player {
       if (e.pointerType !== "mouse") return;
       const link = e.type === "pointerleave" ? null : (e.target?._link ?? null);
       const old = el._linkHover;
-      if ((old?.node ?? null) === (link?.node ?? null)) return;
+      if ((old?.node ?? null) === (link?.node ?? null)) {
+        // Moving on the same link: a hint waiting on it follows the
+        // pointer, to show below where it rests.
+        if (e.type === "pointermove" && link?.events.has("onMouseEnter")) {
+          this.event(link.node, "onMouseMove", this.mouseEvent(el, e, true));
+        }
+        return;
+      }
       el._linkHover = link;
       if (old?.events.has("onMouseLeave")) this.event(old.node, "onMouseLeave", this.mouseEvent(el, e, true));
       if (link?.events.has("onMouseEnter")) this.event(link.node, "onMouseEnter", this.mouseEvent(el, e, true));
@@ -3298,6 +3458,98 @@ class Player {
     el.addEventListener("pointerover", follow);
     el.addEventListener("pointermove", follow);
     el.addEventListener("pointerleave", follow);
+  }
+
+  /**
+   * The stops of Tab among the links of text `el` (`TextLink::focus_stop`),
+   * as the core and the other platforms have them: a link that takes
+   * presses comes after its text, in text order, its first element the
+   * stop (a link over two lines is one stop). Not while the text is out of
+   * the keyboard's reach (`seenByKeys`), disabled or hidden.
+   */
+  linkStops(el) {
+    const p = el._props;
+    const reach = this.seenByKeys(el) && !p?.disabled && !p?.hidden;
+    for (const link of el._links ?? []) {
+      const stop = reach && link.stop && PRESS_EVENTS.some((e) => link.events.has(e));
+      link.parts?.forEach((part, i) => {
+        if (stop && i === 0) part.tabIndex = 0;
+        // An `a` is a stop of its own unless told otherwise.
+        else if (part.localName === "a") part.tabIndex = -1;
+        else part.removeAttribute("tabindex");
+      });
+      if (!stop && document.activeElement?._link === link) document.activeElement.blur();
+    }
+  }
+
+  /**
+   * The keyboard focus on the links of text `el`, as on its stops of Tab
+   * (`installFocus`): a link the keyboard (or `focus()`) focused is
+   * `focus:` and hears `onFocus`, then `onBlur` as the focus leaves it,
+   * and shows the focus ring over all its characters (`linkRing`). A link
+   * has no view to hold its states: it is focused or not.
+   */
+  installLinkFocus(el) {
+    el._linkFocusListeners = true;
+    el.addEventListener("focusin", (e) => {
+      const link = e.target._link;
+      if (el._relinking || !link?.stop) return;
+      if (!this.linkFocusCall && !e.target.matches(":focus-visible")) return;
+      this.linkFocus(el, link.node);
+    });
+    el.addEventListener("focusout", (e) => {
+      if (el._relinking || !e.target._link) return;
+      this.linkFocus(el, null);
+    });
+  }
+
+  /** Link `node` of text `el` takes the keyboard focus (`null`: none of
+   * its links has it). */
+  linkFocus(el, node) {
+    const old = el._focusedLink ?? null;
+    if (old === node) return;
+    el._focusedLink = node;
+    this.linkRing(el);
+    if (old !== null) this.call((w) => w.nsh_states(old, 0));
+    if (node !== null) this.call((w) => w.nsh_states(node, FOCUSED));
+    if (old !== null) this.event(old, "onBlur");
+    if (node !== null) this.event(node, "onFocus");
+  }
+
+  /** The focus ring on the elements of text `el`'s focused link. */
+  linkRing(el) {
+    for (const link of el._links ?? []) {
+      for (const part of link.parts ?? []) part.classList.toggle("nsh-link-focus", link.node === el._focusedLink);
+    }
+  }
+
+  /** `focus()` on link `node` of a text: its stop takes the keyboard
+   * focus, as a view's does (`focusPressable`). */
+  focusLink(node) {
+    for (const part of this.root.querySelectorAll(".nsh-link")) {
+      if (part._link.node !== node || part.tabIndex !== 0) continue;
+      const text = this.viewOf(part);
+      if (document.activeElement === part) {
+        if (text) this.linkFocus(text, node);
+        return;
+      }
+      this.linkFocusCall = true;
+      try {
+        part.focus({ focusVisible: true, preventScroll: true });
+      } finally {
+        this.linkFocusCall = false;
+      }
+      return;
+    }
+  }
+
+  /** The press of the link of text whose element `focus` is, when it is a
+   * stop of Tab that takes presses: Return and Space press it, as they
+   * press a view (`keyDown`). */
+  focusedLinkPress(focus) {
+    if (!focus?._link?.stop || focus.tabIndex !== 0) return null;
+    const view = this.viewOf(focus);
+    return view ? this.linkPress(focus, view) : null;
   }
 
 
@@ -3309,8 +3561,12 @@ class Player {
     else this.mouseTracked.delete(id);
     if (el._events.has("onWheel")) this.wheelTracked.add(id);
     else this.wheelTracked.delete(id);
-    const pressable = PRESS_EVENTS.some((e) => el._events.has(e));
-    el._pressable = pressable;
+    // Taking presses (`onPress`) makes a Tab stop that Return and Space
+    // press (`ViewProps::focus_stop`); a view that hears only its press
+    // going down or up, or a long press, is none, as on the other
+    // platforms. A long press still makes a button (`updateAria`).
+    el._pressable = el._events.has("onPress");
+    el._button = el._pressable || el._events.has("onLongPress");
     this.updateFocusable(el);
     this.updateTouchAction(el);
     if (el._kind === "scroll" && el._events.has("onRefresh")) this.installPull(el);
@@ -3408,6 +3664,10 @@ class Player {
     if (props.href != null) el.setAttribute("href", this.siteBase ? this.linkHref(props.href) : props.href);
     else el.removeAttribute("href");
     el._props = props;
+    // A shown overlay's place in the Tab order (`overlayTab`).
+    el._tabAfter = props.tabAfter ?? null;
+    if (el._tabAfter == null) this.tabAfters?.delete(el);
+    else (this.tabAfters ??= new Set()).add(el);
     // A list in its parent's viewport: its cells are read in screen order.
     if (el._screenOrder !== props.screenOrder) {
       el._screenOrder = props.screenOrder;
@@ -3429,6 +3689,7 @@ class Player {
       else el.style.removeProperty("--nsh-slop");
     }
     this.updateFocusable(el);
+    if (el._links) this.linkStops(el);
     this.updateTouchAction(el);
   }
 
@@ -3475,7 +3736,7 @@ class Player {
     const set = (name, value) => setAriaAttribute(el, name, value);
     // An input that takes presses is still a text box, read on its field:
     // its view is no button around it.
-    const button = el._pressable && el._kind !== "input";
+    const button = el._button && el._kind !== "input";
     const role = ARIA_ROLES[p.role] ?? (p.role && p.role !== "none" ? p.role : button ? "button" : null);
     // A combo box or text box that is an input is its field, which keeps
     // the focus (`fieldAria`); the view around it is no second element.
@@ -3635,7 +3896,8 @@ class Player {
   updateTouchAction(el) {
     const pan = el._gestures?.pan || el._events.has("onPanStart") || el._events.has("onPanEnd");
     const pinch = el._gestures?.pinch || el._gestures?.rotation;
-    el.classList.toggle("nsh-press", !!(el._pressable || pan || pinch || el._events.has("onTouch")));
+    const presses = PRESS_EVENTS.some((e) => el._events.has(e));
+    el.classList.toggle("nsh-press", !!(presses || pan || pinch || el._events.has("onTouch")));
     const gate = el._props?.panActivation;
     const way = gate ? this.panWay(gate) : undefined;
     const horizontal = gate && (way ? way === "left" || way === "right" : gate[0] != null && gate[1] == null);
@@ -4834,7 +5096,9 @@ class Player {
     // A transition draws through its shader only while one runs.
     if ((role === 2 || role === 4) && !s.running) return;
     const [w, h, m] = box;
-    let ratio = (devicePixelRatio || 1) * Math.min(4, this.zoomOf(el));
+    // `renderScale` (a fill's): fewer pixels, which the canvas' CSS size
+    // stretches over the box.
+    let ratio = (devicePixelRatio || 1) * Math.min(4, this.zoomOf(el)) * (s.layer.renderScale ?? 1);
     ratio = Math.min(ratio, 4096 / Math.max(w + 2 * m, h + 2 * m, 1));
     const pw = Math.max(1, Math.round((w + 2 * m) * ratio));
     const ph = Math.max(1, Math.round((h + 2 * m) * ratio));
@@ -5318,12 +5582,14 @@ class Player {
   }
 
   scrolled(el) {
+    el._scrolledAt = performance.now();
     if (el._commandEnd) this.waitCommandEnd(el);
     if (this.desktopUI) this.showBar(el);
     // Still moving after the finger left (touch scrolling is the
     // browser's): a glide.
     if (el._released && !el._momentum && performance.now() - el._released < 150) {
       el._momentum = true;
+      el._momentumAt = el._scrolledAt;
       this.scrollEvent(el, "onMomentumStart");
     }
     // Pulled to refresh, the offset is negative, as on the native backends.
@@ -5381,9 +5647,10 @@ class Player {
     return el._kind === "scroll" && !!b && b.maxZoom > b.minZoom;
   }
 
-  /** Where the zoomed content starts in the scrolled area: centered while smaller than the viewport (`centerContent`). */
+  /** Where the zoomed content starts in the scrolled area: centered while smaller than the viewport in a zoomable
+   * view with `centerContent` (`ScrollState::centered`); a layer that only pulls (to refresh) centers nothing. */
   layerOffset(el) {
-    if (!el._behavior?.centerContent || !el._frame || !el._content) return [0, 0];
+    if (!this.zooms(el) || !el._behavior.centerContent || !el._frame || !el._content) return [0, 0];
     const z = el._zoom ?? 1;
     return [Math.max(0, (el._frame[2] - el._content[0] * z) / 2), Math.max(0, (el._frame[3] - el._content[1] * z) / 2)];
   }
@@ -5437,11 +5704,14 @@ class Player {
 
   /** Animates the zoom to `scale` with content point (cx, cy) moving to (fx, fy). */
   animateZoom(el, scale, cx, cy, fx, fy, done) {
-    cancelAnimationFrame(el._zoomAnimation);
+    this.stopZoom(el);
     const z0 = el._zoom;
     const [x0, y0] = this.contentPoint(el, fx, fy);
     const t0 = performance.now();
     const step = (now) => {
+      // Running while a frame is asked for: not after the last, nor after
+      // one that throws.
+      el._zoomAnimation = 0;
       const t = Math.min(1, (now - t0) / 250);
       const k = 1 - Math.pow(1 - t, 3);
       this.zoomContent(el, z0 + (scale - z0) * k, x0 + (cx - x0) * k, y0 + (cy - y0) * k, fx, fy);
@@ -5449,6 +5719,12 @@ class Player {
       else done?.();
     };
     el._zoomAnimation = requestAnimationFrame(step);
+  }
+
+  /** Stops `el`'s zoom animation (`animateZoom`) where it is. */
+  stopZoom(el) {
+    cancelAnimationFrame(el._zoomAnimation);
+    el._zoomAnimation = 0;
   }
 
   /** A zoom ended: back within the limits, and canvases drawn again at the new resolution. */
@@ -5494,7 +5770,7 @@ class Player {
     const dy = e.deltaMode === 1 ? e.deltaY * 33 : e.deltaY;
     const factor = Math.abs(dy) >= 50 ? Math.pow(1.25, -Math.sign(dy)) : Math.exp(-dy * 0.01);
     const [cx, cy] = this.contentPoint(el, fx, fy);
-    cancelAnimationFrame(el._zoomAnimation);
+    this.stopZoom(el);
     this.zoomContent(el, this.limitZoom(el, el._zoom * factor, false), cx, cy, fx, fy);
     clearTimeout(el._wheelZoomTimer);
     el._wheelZoomTimer = setTimeout(() => this.zoomEnded(el, fx, fy), 200);
@@ -5608,12 +5884,26 @@ class Player {
     let start = null;
     el.addEventListener("touchstart", (e) => {
       start = e.touches.length === 1 && this.refreshable(el) && el._behavior?.enabled !== false
-        ? { y: e.touches[0].clientY, v: el.scrollTop - el._pull, pulling: false }
+        ? { x: e.touches[0].clientX, y: e.touches[0].clientY, v: el.scrollTop - el._pull, vertical: false, pulling: false }
         : null;
     }, { passive: true });
     el.addEventListener("touchmove", (e) => {
       if (!start || e.touches.length !== 1) return;
-      const v = start.v - (e.touches[0].clientY - start.y);
+      const dy = e.touches[0].clientY - start.y;
+      if (!start.vertical) {
+        // As a vertical scroll view's drag on the native backends, the pull
+        // starts past the pan slop and only along its axis: a swipe more
+        // sideways than down (a horizontal scroll view inside) is the
+        // browser's, from its first move.
+        const dx = e.touches[0].clientX - start.x;
+        if (Math.hypot(dx, dy) <= PAN_SLOP) return;
+        if (Math.abs(dx) > Math.abs(dy)) {
+          start = null;
+          return;
+        }
+        start.vertical = true;
+      }
+      const v = start.v - dy;
       if (v >= 0 && el._pull <= 0) return;
       // Once the browser scrolls, the gesture is its own.
       if (!e.cancelable) {
@@ -5625,7 +5915,7 @@ class Player {
         start.pulling = true;
         el._pulling = true;
         if (!el._refreshing) el._refreshDismissing = false;
-        cancelAnimationFrame(el._pullAnimation);
+        this.stopPull(el);
       }
       this.dragPull(el, v);
     }, { passive: false });
@@ -5675,16 +5965,25 @@ class Player {
   }
 
   animatePull(el, target) {
-    cancelAnimationFrame(el._pullAnimation);
+    this.stopPull(el);
     const from = el._pull ?? 0;
     if (from === target) return;
     const t0 = performance.now();
     const step = (now) => {
+      // Running while a frame is asked for: not after the last, nor after
+      // one that throws.
+      el._pullAnimation = 0;
       const t = Math.min(1, (now - t0) / 250);
       this.setPull(el, from + (target - from) * (1 - Math.pow(1 - t, 3)));
       if (t < 1) el._pullAnimation = requestAnimationFrame(step);
     };
     el._pullAnimation = requestAnimationFrame(step);
+  }
+
+  /** Stops `el`'s pull animation (`animatePull`) where it is. */
+  stopPull(el) {
+    cancelAnimationFrame(el._pullAnimation);
+    el._pullAnimation = 0;
   }
 
   /** The spinner above the content: its spokes appear as it is pulled, turn while refreshing, and keep turning while fading out on dismiss. */
@@ -7288,8 +7587,12 @@ class Player {
     }
     this.scopeFocus();
     this.syncHistorySoon();
+    // Back to what had the focus when it came in, unless a modal or dialog
+    // left over it keeps that out of reach: closing a modal opened from
+    // another, the focus returns into the one under it.
     const restore = el._restoreFocus;
-    if (restore?.isConnected && !this.topModal()) restore.focus({ preventScroll: true });
+    const top = this.dialogs?.[this.dialogs.length - 1] ?? this.topModal();
+    if (restore?.isConnected && (!top || top.contains(restore))) restore.focus({ preventScroll: true });
     if (shader) return;
     setTimeout(() => {
       if (el._leaving) {
@@ -7771,6 +8074,8 @@ class Player {
           el._field.focus();
           this.pressFocus = el._field;
         } else if (el) this.focusPressable(el);
+        // No view: a link of a text (`TextLink`).
+        else this.focusLink(id);
         break;
       case "blur": {
         // A view that is not a field lets go of the focus it holds only: a
@@ -7778,7 +8083,7 @@ class Player {
         // blurs whatever has the focus.
         const active = document.activeElement;
         if (el?._field) el._field.blur();
-        else if (id === ROOT_ID || (el && el.contains(active))) active?.blur?.();
+        else if (id === ROOT_ID || (el && el.contains(active)) || active?._link?.node === id) active?.blur?.();
         break;
       }
       case "clearSelection": {
@@ -7821,7 +8126,15 @@ class Player {
         if (!el) break;
         // A textarea's text (a built-in bar's drags).
         if (el._field) {
-          el._field.scrollTo({ top: args[1], behavior: args[2] ? "smooth" : "instant" });
+          const field = el._field;
+          field.scrollTo({ top: args[1], behavior: args[2] ? "smooth" : "instant" });
+          // Moving until its `scrollend`, or its time without one (a
+          // browser without the event): a later scroll takes the time on.
+          field._smoothUntil = args[2] ? performance.now() + SCROLL_MS + 200 : 0;
+          if (args[2] && !field._smoothEnds) {
+            field._smoothEnds = true;
+            field.addEventListener("scrollend", () => { field._smoothUntil = 0; });
+          }
           break;
         }
         this.scrollCommand(el, args[0], args[1], args[2]);
@@ -9509,14 +9822,25 @@ class Player {
         p.scrolls = null;
         this.pointerUp({ pointerId, buttons: 0 }, true);
       }
+      if (this._selectionDrag != null) {
+        this._selectionDrag = null;
+        this.areaSelectionChanged();
+      }
     });
     // A drag never drags images or text out of the app.
     root.addEventListener("dragstart", (e) => e.preventDefault());
     root.addEventListener("mousedown", (e) => this.mouseDown(e));
     root.addEventListener("contextmenu", (e) => this.contextMenu(e));
     root.addEventListener("copy", (e) => this.copyText(e));
+    // A mouse drag that selects text, for `mendTextSelection`.
+    root.addEventListener("pointerdown", (e) => this.textDragPointer(e), true);
+    window.addEventListener("pointermove", (e) => this.textDragPointer(e), true);
+    window.addEventListener("pointerup", (e) => this.textDragPointer(e), true);
     // A selectable view's `onSelectionChange`: what a copy would give.
-    document.addEventListener("selectionchange", () => this.areaSelectionChanged());
+    document.addEventListener("selectionchange", () => {
+      this.mendTextSelection();
+      this.areaSelectionChanged();
+    });
     root.addEventListener("wheel", (e) => this.wheel(e), { passive: false });
     // Safari's touchpad pinches (it sends no ctrl+wheel).
     root.addEventListener("gesturestart", (e) => this.pinchEvent(e, 0) || this.gestureZoom(e, 0));
@@ -9628,8 +9952,18 @@ class Player {
    * another is part of it. */
   areaOf(el) {
     let area = null;
-    for (let a = el?.closest?.(".nsh-area"); a; a = a.parentElement?.closest(".nsh-area")) area = a;
+    const start = el?.closest ? el : el?.parentElement;
+    for (let a = start?.closest?.(".nsh-area"); a; a = a.parentElement?.closest(".nsh-area")) area = a;
     return area;
+  }
+
+  /** Whether a primary press on `target` can start a browser text selection
+   * inside a selectable view (`.nsh-area`). */
+  areaSelects(target) {
+    const el = target?.closest ? target : target?.parentElement;
+    if (!el || !this.areaOf(el)) return false;
+    if (el.closest(".nsh-field, [contenteditable], iframe, video, img, .nsh-noselect")) return false;
+    return this.editable(el);
   }
 
   /** This player takes the keys: the focus is in it, or it was the last
@@ -9737,6 +10071,25 @@ class Player {
     return this.wasm.nsh_key(code, mods, (editing ? 1 : 0) | (control ? 2 : 0), e.repeat ? 1 : 0);
   }
 
+  /**
+   * Matches the text `e` types (`typedText`) against the app's bindings of
+   * typed characters (`Keymap::find_typed`) and reports the one that fires
+   * with the text: true when the key is consumed (fired, or a held key's
+   * repeat). Never while an input method composes.
+   */
+  typedKey(e, editing, control) {
+    if (!this.wasm.nsh_key_typed || !(this.wasm.nsh_key_takes_typed?.() > 0)) return false;
+    const text = typedText(e);
+    if (!text) return false;
+    const altGraph = typeof e.getModifierState === "function" && e.getModifierState("AltGraph");
+    const mods = (e.ctrlKey ? 1 : 0) | (e.altKey ? 2 : 0) | (e.shiftKey ? 4 : 0) | (e.metaKey ? 8 : 0) | (altGraph ? 16 : 0);
+    const focus = (editing ? 1 : 0) | (control ? 2 : 0);
+    const found = this.withStrings([text], (p, l) =>
+      this.wasm.nsh_key_typed(p, l, mods, focus, e.repeat ? 1 : 0, APPLE ? 1 : 0));
+    if (found >= 0) this.call((w) => this.withStrings([text], (p, l) => w.nsh_key_typed_command(found, p, l)));
+    return found >= 0 || found === -2;
+  }
+
   keyDown(e) {
     // A key ends a tap's mouse events (`awaitFieldFocus`).
     this.dropFieldPress();
@@ -9754,7 +10107,9 @@ class Player {
     // The control the focus is on, which Return and Space press (a stop
     // that takes no presses, a `focusable` chart, hears them through the
     // shortcuts only); a system dialog over the page keeps its own keys.
-    const control = inRoot && !editing && !!focus._pressable && !this.dialogs?.length;
+    // A link of text with the focus is such a control (`focusedLinkPress`).
+    const link = inRoot && !editing ? this.focusedLinkPress(focus) : null;
+    const control = inRoot && !editing && (!!focus._pressable || !!link) && !this.dialogs?.length;
     // The app's shortcuts first, where the focus is (`nsh/keymap`), then
     // reported. On a control, Return and Space fire only the focus' own.
     const found = this.shortcut(e, editing, control);
@@ -9765,6 +10120,13 @@ class Player {
       e.preventDefault();
       e.stopPropagation();
       if (found >= 0) this.call((w) => w.nsh_key_command(found));
+      return;
+    }
+    // A key no binding took that types text goes to the bindings of typed
+    // characters (a list's typeahead), with the text in its case.
+    if (found === -1 && this.typedKey(e, editing, control)) {
+      e.preventDefault();
+      e.stopPropagation();
       return;
     }
     if (e.defaultPrevented || e.isComposing) return;
@@ -9788,10 +10150,14 @@ class Player {
       e.stopPropagation();
       if (e.repeat) return;
       // Return presses at once, Space when it is released, as buttons do.
-      this.keyPress = { press: focus, states: this.ancestors(focus).filter((v) => v._tracked & PRESSED) };
+      this.keyPress = { press: link ?? focus, states: this.ancestors(focus).filter((v) => v._tracked & PRESSED) };
       this.pressIn(this.keyPress);
       for (const v of this.keyPress.states) this.setState(v, PRESSED, true);
       if (e.key === "Enter") this.keyPressEnd(true);
+      return;
+    }
+    if (e.key === "Tab" && !e.ctrlKey && !e.altKey && !e.metaKey && (this.overlayTab(e.shiftKey, focus) || this.trapTab(e.shiftKey, focus))) {
+      e.preventDefault();
       return;
     }
     const dialog = this.dialogs?.[this.dialogs.length - 1];
@@ -9824,6 +10190,121 @@ class Player {
       return;
     }
     if (plain && this.scrollKey(e, inRoot ? focus : null)) e.preventDefault();
+  }
+
+  /** Tab (`back`: with Shift) in the newest modal: past its last stop (its
+   * first going back), or from outside it, the focus wraps around to the
+   * stop at its other end, as on the native targets; it never leaves for
+   * the page or the views behind. True when it moved the focus. */
+  trapTab(back, focus) {
+    if (this.dialogs?.length) return false;
+    const modal = this.topModal();
+    if (!modal) return false;
+    const stops = [...modal.querySelectorAll(TAB_STOPS)]
+      .filter((el) => el.tabIndex >= 0 && !el.disabled && !el.closest("[inert]") && el.getClientRects().length > 0);
+    if (!stops.length) return false;
+    const at = stops.indexOf(focus?.closest?.(TAB_STOPS) ?? focus);
+    const inside = at >= 0 && modal.contains(focus);
+    if (inside && (back ? at > 0 : at < stops.length - 1)) return false;
+    stops[back ? stops.length - 1 : 0].focus();
+    return true;
+  }
+
+  /** Tab (`back`: with Shift) while overlays shown are placed in the Tab
+   * order (`ViewProps::tab_after`, `tabAfter`): their views are at the end
+   * of the root (or of the newest modal), but their content comes right
+   * after the view the core names, as the other backends order it
+   * (`nsh_core::input::tab_order`): a popover's content follows its
+   * trigger. Where that order and the DOM's agree, the browser moves the
+   * focus itself; elsewhere this does. In a modal the focus wraps around,
+   * as `trapTab` has it; out of the page, the browser takes it from the
+   * last stop, with those overlays passed over. True when it moved the
+   * focus. */
+  overlayTab(back, focus) {
+    if (!this.tabAfters?.size || this.dialogs?.length) return false;
+    for (const el of this.tabAfters) if (!el.isConnected) this.tabAfters.delete(el);
+    const modal = this.topModal();
+    const scope = modal ?? this.root;
+    const overlays = [...this.tabAfters].filter((el) => scope.contains(el));
+    if (!overlays.length) return false;
+    const order = this.tabStops(scope, true);
+    if (!scope.contains(focus)) {
+      // From outside the modal: to the stop at its end the key goes to.
+      if (!modal || !order.length) return false;
+      order[back ? order.length - 1 : 0].focus();
+      return true;
+    }
+    const stop = focus?.closest?.(TAB_STOPS) ?? focus;
+    const at = order.indexOf(stop);
+    if (at < 0) return false;
+    const dom = this.tabStops(scope, false);
+    const near = dom[dom.indexOf(stop) + (back ? -1 : 1)];
+    let next = order[at + (back ? -1 : 1)];
+    if (!next && modal) next = order[back ? order.length - 1 : 0];
+    if (!next) {
+      // Out of the page: past the overlays the DOM puts after this stop
+      // (they came before it), until the browser has moved the focus.
+      if (!near) return false;
+      const passed = overlays.filter((el) => !el.inert && !el.contains(stop));
+      for (const el of passed) el.inert = true;
+      setTimeout(() => {
+        for (const el of passed) el.inert = false;
+        // A modal shown since makes what is under it inert again.
+        if (this.dialogs?.length || this.topModal()) this.scopeFocus();
+      });
+      return false;
+    }
+    if (next === near) return false;
+    next.focus();
+    return true;
+  }
+
+  /** The Tab stops under `scope`, in DOM order (a scroll view's content
+   * in its `reading-order`, as the browser reads it, `orderReading`), with
+   * overlays placed after the view their `tabAfter` names when `placed`,
+   * as `nsh_core::input::tab_order` walks: right after it, before its
+   * children; one whose view is not met stays where it is. */
+  tabStops(scope, placed) {
+    const out = [];
+    const waiting = new Map();
+    const visit = (el) => {
+      if (el.inert) return;
+      if (el.matches(TAB_STOPS) && el.tabIndex >= 0 && !el.disabled && el.getClientRects().length > 0) out.push(el);
+      let children = [...el.children];
+      if (el.style?.readingFlow === "source-order") {
+        children.sort((a, b) => (Number(a.style?.readingOrder) || 0) - (Number(b.style?.readingOrder) || 0));
+      }
+      const rest = [];
+      const overlays = [];
+      for (const child of children) {
+        const after = placed && child._tabAfter != null ? this.view(child._tabAfter) : null;
+        if (!after) {
+          rest.push(child);
+          continue;
+        }
+        overlays.push([after, child]);
+        const list = waiting.get(after);
+        if (list) list.push(child);
+        else waiting.set(after, [child]);
+      }
+      const own = waiting.get(el);
+      if (own) {
+        waiting.delete(el);
+        for (const overlay of own) visit(overlay);
+      }
+      for (const child of rest) visit(child);
+      // Not met under this view: where they are.
+      for (const [after, overlay] of overlays) {
+        const list = waiting.get(after);
+        const i = list ? list.indexOf(overlay) : -1;
+        if (i < 0) continue;
+        list.splice(i, 1);
+        if (!list.length) waiting.delete(after);
+        visit(overlay);
+      }
+    };
+    visit(scope);
+    return out;
   }
 
   keyUp(e) {
@@ -9861,6 +10342,39 @@ class Player {
     return el?.closest(".nsh-selectable") ?? this.textAt(el);
   }
 
+  /** The list marker of each selectable text (as
+   * `nsh_core::selection::marker_of`): the last unselectable text of its
+   * area before it, when that is short (up to 4 characters, one line) and
+   * drawn to its left on its first row (a list item's `•`, `2.` or `a)`). */
+  listMarkers() {
+    const out = new Map();
+    let chrome = null;
+    let last = null;
+    for (const run of this.root.querySelectorAll(".nsh-run")) {
+      const el = run.parentNode;
+      if (el === last) continue;
+      last = el;
+      const area = this.areaOf(el);
+      if (!area) continue;
+      if (!this.selectableText(run)) {
+        chrome = { el, area };
+        continue;
+      }
+      if (!chrome) continue;
+      const { el: c, area: chromeArea } = chrome;
+      chrome = null;
+      if (chromeArea !== area) continue;
+      const text = c.textContent.trim();
+      if (!text || [...text].length > 4 || text.includes("\n")) continue;
+      const scale = area.offsetHeight ? area.getBoundingClientRect().height / area.offsetHeight : 1;
+      const at = c.getBoundingClientRect();
+      const frame = el.getBoundingClientRect();
+      const beside = at.right <= frame.left + scale && at.top < frame.top + 24 * scale && frame.top < at.bottom;
+      if (beside) out.set(el, text);
+    }
+    return out;
+  }
+
   /** What copying the selection in text gives: its runs in order, each
    * line's break after its last run (`_after`) and a newline between
    * texts; absolutely placed runs would each be a line of their own. In a
@@ -9890,7 +10404,11 @@ class Player {
       if (!sel?.rangeCount || sel.isCollapsed || !this.root.contains(sel.anchorNode)) return null;
       range = sel.getRangeAt(0);
     }
-    let out = "";
+    // The copy's rows, each its texts' cells (side by side texts are a
+    // tab apart) and whether a block gap lies above it: a blank line
+    // goes between two single-text rows a gap of `BLOCK_BREAK` or more
+    // apart (two paragraphs), as on the native platforms.
+    const rows = [];
     let last = null;
     let lastArea = null;
     let lastBox = null;
@@ -9922,19 +10440,33 @@ class Player {
       const area = this.areaOf(run.parentNode);
       if (last !== run.parentNode) {
         const box = area ? run.parentNode.getBoundingClientRect() : null;
+        const cells = rows.at(-1)?.cells;
         if (last && area && area === lastArea && run.parentNode._props?.continuesText) {
-          out = out.replace(/\n$/, "");
+          cells[cells.length - 1] = cells.at(-1).replace(/\n$/, "");
         } else if (last && area && area === lastArea && box.top < lastBox.bottom && lastBox.top < box.bottom) {
-          out = out.replace(/\n$/, "") + "\t";
-        } else if (last && !out.endsWith("\n")) out += "\n";
+          cells[cells.length - 1] = cells.at(-1).replace(/\n$/, "");
+          cells.push("");
+        } else {
+          const scale = area && area.offsetHeight ? area.getBoundingClientRect().height / area.offsetHeight : 1;
+          const gap = !!last && !!area && area === lastArea && (box.top - lastBox.bottom) / scale >= BLOCK_BREAK - 0.5;
+          rows.push({ cells: [""], gap });
+        }
         last = run.parentNode;
         lastArea = area;
         lastBox = box;
       }
-      out += s;
+      const cells = rows.at(-1).cells;
+      cells[cells.length - 1] += s;
     };
+    let markers = null;
     for (const [run, text, from, to] of reached) {
       const span = covered.get(run.parentNode);
+      // A text taken from its start gets its list marker before it.
+      if (from === 0 && from < to) {
+        markers ??= this.listMarkers();
+        const marker = markers.get(run.parentNode);
+        if (marker && run === run.parentNode.querySelector(".nsh-run")) write(run, marker + " ");
+      }
       const copies = (before) => span ? copiesAround(run.parentNode._copyTexts, run._run, before, span[0], span[1]) : "";
       write(run, copies(true));
       if (from < to) {
@@ -9950,6 +10482,15 @@ class Player {
       if (from < to && to === text.length && run._after) write(run, run._after);
     }
     if (!found) return null;
+    let out = "";
+    rows.forEach((row, n) => {
+      if (n > 0) {
+        const block = row.gap && row.cells.length === 1 && rows[n - 1].cells.length === 1;
+        const breaks = block ? "\n\n" : "\n";
+        while (!out.endsWith(breaks)) out += "\n";
+      }
+      out += row.cells.join("\t");
+    });
     return given ? out : out.replace(/\s+$/, "");
   }
 
@@ -10026,10 +10567,11 @@ class Player {
     if (last && last !== area) {
       this._selectedArea = null;
       if (last._selectedText && last._events?.has("onSelectionChange") && last.isConnected) {
-        this.event(last._id, "onSelectionChange", { text: "", start: 0 });
+        this.event(last._id, "onSelectionChange", { text: "", start: 0, dragging: false });
       }
       last._selectedText = "";
       last._selectedBox = "";
+      last._selectedDragging = false;
     }
     if (!area) return;
     this._selectedArea = area;
@@ -10037,10 +10579,16 @@ class Player {
     const text = this.selectedText(area) ?? "";
     const box = text ? this.selectionBounds(area) : null;
     const key = box ? box.join() : "";
-    if (text === (area._selectedText ?? "") && key === (area._selectedBox ?? "")) return;
+    const dragging = Boolean(text && this._selectionDrag?.area === area);
+    if (
+      text === (area._selectedText ?? "")
+      && key === (area._selectedBox ?? "")
+      && dragging === (area._selectedDragging ?? false)
+    ) return;
     area._selectedText = text;
     area._selectedBox = key;
-    const payload = { text, start: text ? this.selectionStart(area) : 0 };
+    area._selectedDragging = dragging;
+    const payload = { text, start: text ? this.selectionStart(area) : 0, dragging };
     if (box) {
       const [x, y, width, height] = box;
       payload.bounds = { origin: { x, y }, size: { width, height } };
@@ -10497,6 +11045,7 @@ class Player {
     const h = !!el._horizontal;
     if (target == null || Math.abs(target - (h ? el.scrollLeft : el.scrollTop)) < 1) return false;
     el._momentum = true;
+    el._momentumAt = el._scrolledAt = performance.now();
     this.scrollEvent(el, "onMomentumStart");
     el.scrollTo({ [h ? "left" : "top"]: target, behavior: "smooth" });
     return true;
@@ -10752,6 +11301,10 @@ class Player {
       e.preventDefault();
       return;
     }
+    if (e.button === 0 && e.detail === 3 && this.selectParagraph(e.target)) {
+      e.preventDefault();
+      return;
+    }
     if (this.editable(e.target)) return;
     // A press on an input around its field (its padding) is the field's,
     // as on Linux and Windows: it takes the focus there, from a click as it
@@ -10779,6 +11332,68 @@ class Player {
     if (!document.hasFocus()) window.focus();
   }
 
+  /** A triple click in selectable text selects the paragraph under it, as
+   * on a page: the text's characters from its last hard break before the
+   * press to the next. A browser selects the line instead (each line is
+   * an absolutely placed run, a block of its own). False when `target` is
+   * no selectable text's. */
+  selectParagraph(target) {
+    const run = target?.closest?.(".nsh-run");
+    if (!run || !this.selectableText(run) || run.closest(".nsh-noselect")) return false;
+    const [first, last] = paragraphRuns(run);
+    const start = runEdge(first, false);
+    const end = runEdge(last, true);
+    if (!start || !end) return false;
+    getSelection()?.setBaseAndExtent(...start, ...end);
+    return true;
+  }
+
+  /** A primary mouse button's press, moves and release: where a drag that
+   * selects text went down and where it is (viewport points) while the
+   * button is held. On the release the selection is mended once more, as
+   * the drag left it. */
+  textDragPointer(e) {
+    if (e.pointerType !== "mouse") return;
+    if (e.type === "pointerdown") {
+      this.textDrag = e.button === 0 && this.editable(e.target)
+        ? { from: [e.clientX, e.clientY], to: [e.clientX, e.clientY] }
+        : null;
+      return;
+    }
+    if (!this.textDrag) return;
+    this.textDrag.to = [e.clientX, e.clientY];
+    if (e.type === "pointerup") {
+      this.mendTextSelection();
+      this.textDrag = null;
+    }
+  }
+
+  /** While a mouse drag selects text: an end of the selection whose point
+   * is beside a text's lines (over the text's element, on none of its
+   * runs) goes where that point is on the lines (`textCaretAt`). A browser
+   * hit-tests such a point (past the end of a line, between two lines) to
+   * the element, before every run, so a drag past the end of a short last
+   * line selected back to the text's start. The selection is set only
+   * when an end moves, so the `selectionchange` it makes mends nothing
+   * and sets nothing again. True when it was set. */
+  mendTextSelection() {
+    const drag = this.textDrag;
+    const sel = getSelection();
+    if (!drag || !sel?.rangeCount) return false;
+    const mend = ([x, y]) => {
+      const el = document.elementFromPoint(x, y);
+      if (!el || !this.root.contains(el) || !el.querySelector(":scope > .nsh-run") || !this.selectableText(el)) return null;
+      return textCaretAt(el, x, y);
+    };
+    const anchor = mend(drag.from);
+    const focus = mend(drag.to);
+    const [a, ao] = anchor ?? [sel.anchorNode, sel.anchorOffset];
+    const [f, fo] = focus ?? [sel.focusNode, sel.focusOffset];
+    if (a === sel.anchorNode && ao === sel.anchorOffset && f === sel.focusNode && fo === sel.focusOffset) return false;
+    sel.setBaseAndExtent(a, ao, f, fo);
+    return true;
+  }
+
   pointerDown(e) {
     this.lastPointer = e.pointerType;
     // The field this press makes the app focus, if any (`mouseDown`).
@@ -10799,6 +11414,9 @@ class Player {
     // A drag selects in selectable text and fields instead of panning a
     // zoomable view.
     const selects = this.editable(e.target);
+    if (this._selectionDrag == null && e.isPrimary !== false && this.areaSelects(e.target)) {
+      this._selectionDrag = { id: e.pointerId, area: this.areaOf(e.target) };
+    }
     // A press elsewhere clears a selection in text, as on a web page (the
     // browser does not, as presses here select nothing).
     const sel = getSelection();
@@ -11028,7 +11646,7 @@ class Player {
         p.at = [p.scroll.scrollLeft, p.scroll.scrollTop];
         p.dragged = [0, 0];
         p.handoff = [null, null];
-        cancelAnimationFrame(p.scroll._zoomAnimation);
+        this.stopZoom(p.scroll);
         this.drive(p.scroll, 1);
         this.scrollEvent(p.scroll, "onScrollDragStart");
       }
@@ -11185,6 +11803,10 @@ class Player {
   }
 
   pointerUp(e, cancelled) {
+    if (this._selectionDrag != null && e.pointerId === this._selectionDrag.id) {
+      this._selectionDrag = null;
+      this.areaSelectionChanged();
+    }
     if (e.pointerType === "mouse") {
       this.hoverButtons = e.buttons;
       // Before the press's end, as the desktops report it, and for every
@@ -11288,10 +11910,11 @@ class Player {
       s.scrollLeft += w * dt;
       v *= Math.pow(0.995, dt);
       w *= Math.pow(0.995, dt);
-      if (Math.abs(v) > 0.02 || Math.abs(w) > 0.02) requestAnimationFrame(step);
+      s._panGlide = 0;
+      if (Math.abs(v) > 0.02 || Math.abs(w) > 0.02) s._panGlide = requestAnimationFrame(step);
       else end();
     };
-    requestAnimationFrame(step);
+    s._panGlide = requestAnimationFrame(step);
   }
 
   startTwoFinger() {
@@ -11328,7 +11951,7 @@ class Player {
   /** Two fingers on a zoomable scroll view: the content point between them stays between them as they spread and move. */
   startPinchZoom(el, a, b) {
     for (const p of [a, b]) this.pressOut(p, false);
-    cancelAnimationFrame(el._zoomAnimation);
+    this.stopZoom(el);
     const [left, top] = this.corner(el, a.layer);
     const fx = (a.x + b.x) / 2 - left;
     const fy = (a.y + b.y) / 2 - top;

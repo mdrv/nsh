@@ -1941,7 +1941,7 @@
 //#endregion
 //#region ../nsh-platform-web/web/browser/standard.js
 	const { Buffer: Buffer$1 } = buffer_exports;
-	const bytes = (value, encoding) => typeof value === "string" ? Buffer$1.from(value, encoding) : Buffer$1.from(value);
+	const bytes = (value, encoding) => typeof value === "string" ? Buffer$1.from(value, encoding) : Buffer$1.from(new Uint8Array(value.buffer ?? value, value.byteOffset ?? 0, value.byteLength));
 	function createStandard(invoke, live) {
 		const nativeCrypto = globalThis.crypto;
 		const finalizers = new FinalizationRegistry((id) => {
@@ -1974,7 +1974,7 @@
 			size(offset);
 			size(count);
 			if (offset + count > target.byteLength) throw new RangeError("random fill exceeds buffer");
-			const view = new Uint8Array(target.buffer, target.byteOffset + offset, count);
+			const view = new Uint8Array(target.buffer ?? target, (target.byteOffset ?? 0) + offset, count);
 			for (let at = 0; at < view.length; at += 65536) nativeCrypto.getRandomValues(view.subarray(at, at + 65536));
 			return target;
 		};
@@ -4846,7 +4846,7 @@
 				ms
 			}, []),
 			stagger(ms, list, options) {
-				return group("parallel", (Array.isArray(list) ? list : []).map((item, index) => group("sequence", [this.delay(Number(ms) * call(506, [
+				return group("parallel", (Array.isArray(list) ? list : []).map((item, index) => group("sequence", [Animated.delay(Number(ms) * call(506, [
 					options,
 					index,
 					list.length
@@ -4969,7 +4969,7 @@
 					}, channels.map((channel) => motion[channel]));
 				},
 				play(value, config) {
-					return rejecting(() => this.animation(value, config).start());
+					return rejecting(() => motion.animation(value, config).start());
 				},
 				stop() {
 					for (const channel of channels) send(5, idOf(motion[channel]));
@@ -5451,9 +5451,9 @@
 			catalyst: false,
 			select(spec) {
 				if (!spec || typeof spec !== "object") return void 0;
-				const keys = this.name !== this.os ? [this.name, this.os] : [this.os];
-				keys.push(this.desktop ? "desktop" : "mobile");
-				if (this.os !== "web") keys.push("native");
+				const keys = platform.name !== platform.os ? [platform.name, platform.os] : [platform.os];
+				keys.push(platform.desktop ? "desktop" : "mobile");
+				if (platform.os !== "web") keys.push("native");
 				keys.push("default");
 				for (const key of keys) {
 					const value = spec[key];
@@ -5608,7 +5608,7 @@
 					const { locale = shown(), ...args } = options && typeof options === "object" ? options : {};
 					const text = lookup(String(locale), key);
 					if (text === void 0) return `${locale}.${key}`;
-					return text.replace(/%\{(\w+)\}/g, (pattern, name) => Object.hasOwn(args, name) ? String(args[name]) : pattern);
+					return text.replace(/%\{([^{}]+)\}/g, (pattern, name) => Object.hasOwn(args, name) ? String(args[name]) : pattern);
 				},
 				setLocale(locale) {
 					if (locale == null) {

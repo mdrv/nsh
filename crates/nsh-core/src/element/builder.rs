@@ -708,7 +708,7 @@ pub(crate) enum ElKind {
     EachChild(PlaceFn),
     /// The glue's list of an [`Items`] prop.
     List(Box<ListEl>),
-    /// A list of the component's own rows ([`super::virtual_list`]).
+    /// A list of the component's own rows ([`super::list`]).
     VirtualList(Box<super::virtual_list::VirtualListEl>),
     /// A piece of a text's content among its spans (a raw text node, as
     /// JS's strings in a `<text>`).
@@ -2062,7 +2062,12 @@ pub trait Interactive: Element {
     /// decision for this transition. It bubbles as [`Self::on_key_down`]
     /// does. A real release the source reports reaches the focused view
     /// even when its press went elsewhere; a window that loses the focus
-    /// invents no releases.
+    /// invents no releases. So not every key down gets its up: when
+    /// [`lifecycle`](crate::element::lifecycle) leaves
+    /// [`Lifecycle::Active`](crate::platform::Lifecycle::Active), the view
+    /// loses the focus, or the app opens a menu or an alert while a key is
+    /// held, treat the keys held as released (a hold's timer ends there
+    /// too).
     fn on_key_up<M>(self, listener: impl IntoListener<KeyEvent, M>) -> Self {
         self.on(
             EventKind::KeyUp,
@@ -2096,9 +2101,10 @@ pub trait Interactive: Element {
     /// ([`Self::selectable`]) changed: the selected text, as a copy gives
     /// it, empty once nothing is selected, where it starts in the view's
     /// whole text, the box around it in the view and in its root view, and
-    /// the list items its ends are in (TSX `onSelectionChange` of a
-    /// `<View selectable>`, `{ text, start, bounds, pageBounds, anchor,
-    /// focus }`). Only the outermost selectable view of an area
+    /// the list items its ends are in, and whether a drag is still active
+    /// (TSX `onSelectionChange` of a `<View selectable>`, `{ text, start,
+    /// bounds, pageBounds, anchor, focus, dragging }`). Only the outermost
+    /// selectable view of an area
     /// reports it; an [`Input`](super::Input)'s own selection is its
     /// `on_selection_change`.
     fn on_text_selection_change<M>(
@@ -2443,6 +2449,25 @@ pub trait Interactive: Element {
     /// The press ripple (Android).
     fn ripple(mut self, ripple: crate::props::Ripple) -> Self {
         super::host::set(self.node(), Prop::Ripple(Some(ripple)));
+        self
+    }
+
+    /// The view's corners are its parent's, inside the parent's borders:
+    /// a box clipping inside a parent whose style the app sets (a
+    /// component's root) clips to the parent's rounded corners.
+    #[doc(hidden)]
+    fn parent_corners(mut self) -> Self {
+        super::host::set(self.node(), Prop::ParentCorners(true));
+        self
+    }
+
+    /// The view is a box of its own even when nothing styles its layout:
+    /// a component's root holding one view of its own that fills it, which
+    /// would otherwise be laid out in the root's place and fill the root's
+    /// parent.
+    #[doc(hidden)]
+    fn own_box(mut self) -> Self {
+        super::host::set(self.node(), Prop::OwnBox(true));
         self
     }
 
@@ -2882,6 +2907,38 @@ impl View {
         super::host::bind_prop(&mut self.0, transition, Prop::FollowTransition);
         self
     }
+
+    /// It is the shared element `key` (TS: `sharedElement`): in the commit
+    /// that releases a view carrying the same key, it starts at the frame
+    /// that view showed at and moves to its own natively, with
+    /// [`Self::shared_transition`] (a list image opening as a large one, a
+    /// card moving to another column). Only views that show pair: a source
+    /// scrolled out or recycled by a list does not, and with reduced
+    /// motion it is placed at once. A view with no key costs nothing.
+    pub fn shared_element(mut self, key: impl IntoReactive<Option<std::sync::Arc<str>>>) -> Self {
+        super::host::bind_prop(&mut self.0, key, Prop::SharedElement);
+        self
+    }
+
+    /// It is the shared container `key` (TS: `sharedBounds`): it pairs and
+    /// moves as [`Self::shared_element`] does, for two ends whose content
+    /// differs (a card opening as its detail): the new content fades in
+    /// over the old one, which fades out, and the corners go from the old
+    /// view's to its own, with [`Self::shared_transition`].
+    pub fn shared_bounds(mut self, key: impl IntoReactive<Option<std::sync::Arc<str>>>) -> Self {
+        super::host::bind_prop(&mut self.0, key, Prop::SharedBounds);
+        self
+    }
+
+    /// How it moves as a shared element (TS: `sharedTransition`); `None`
+    /// (the default) eases in and out over 300ms.
+    pub fn shared_transition(
+        mut self,
+        transition: impl IntoReactive<Option<crate::LayoutTransition>>,
+    ) -> Self {
+        super::host::bind_prop(&mut self.0, transition, Prop::SharedTransition);
+        self
+    }
 }
 impl Interactive for SlotElement {}
 impl Interactive for Text {}
@@ -3119,12 +3176,23 @@ pub struct Child(ChildRef);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChildRef {
     /// A JS child, and whether it is text.
-    Js(NodeId, bool),
+    Js(NodeId, JsText),
     Row,
 }
 
+/// Whether a JS child is text, and which.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JsText {
+    /// Not text: a view, an image, a component.
+    No,
+    /// A `Text`.
+    Text,
+    /// A string (`<Button>Save</Button>`).
+    String,
+}
+
 impl Child {
-    pub(crate) fn js(id: NodeId, text: bool) -> Self {
+    pub(crate) fn js(id: NodeId, text: JsText) -> Self {
         Self(ChildRef::Js(id, text))
     }
 
@@ -3140,7 +3208,17 @@ impl Child {
     /// line, as tall as the text's line. A list row's content is never
     /// text.
     pub fn is_text(&self) -> bool {
-        matches!(self.0, ChildRef::Js(_, true))
+        matches!(self.0, ChildRef::Js(_, JsText::Text | JsText::String))
+    }
+
+    /// The child is a string (`<Button>Save</Button>`), not a `Text`: a
+    /// component whose children go in a view, where a string shows
+    /// nothing, wraps it in a text and places a `Text` as it is, a block
+    /// with its own layout. Internal: only the base components (`Button`)
+    /// use it; not part of the public API.
+    #[doc(hidden)]
+    pub fn __is_string(&self) -> bool {
+        matches!(self.0, ChildRef::Js(_, JsText::String))
     }
 }
 
@@ -3328,7 +3406,7 @@ impl<C: Component> ComponentElement<C> {
     /// and handled by this component; the layout and the styles are the
     /// placing component's ([`ParentElement::list`]), so `list`'s own are
     /// left out.
-    pub fn items(mut self, list: super::VirtualList) -> Self {
+    pub fn items(mut self, list: super::List) -> Self {
         match <C::Props as super::Props>::ITEMS {
             Some(name) => self.node.children.push(list.into_items(name)),
             None => {

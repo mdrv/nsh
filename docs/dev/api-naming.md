@@ -54,6 +54,9 @@ go elsewhere under these rules rather than into them.
 
 ## Conventions
 
+- **Native app directories.** `nsh_core::data_dir()` gives the app's `process.dataDir` and `${dataDir}` path.
+  `nsh_core::cache_dir()` names the app's directory for files it can regenerate. Both are
+  crate-root helpers available to Rust components and native module functions on the engine thread.
 - **Open state**: `open` + `onOpenChange({ open, reason })`, `defaultOpen` when uncontrolled (`Dialog::open`,
   `Dialog::on_open_change`, `Popover::default_open`). The reason is the variant that closed it (`DialogChangeReason`).
   Never `visible` / `onRequestClose`. *open/close* is an overlay's state, *show/hide* a transient request, *expand /
@@ -110,7 +113,9 @@ go elsewhere under these rules rather than into them.
   responder events keep React Native's `locationX` / `pageX`.
 - **Sides and runs**: which side of something a thing goes on is a `placement` (`Popover`'s, the tray's
   `titlePlacement`: `"right"` / `"left"`), never a `position`, which is a `Point`. Text in one style is a *run*
-  (GPUI's `TextRun`: `TrayTitleRun { text, color? }`, `TerminalRun`); a *part* is a component's part.
+  (GPUI's `TextRun`: `TrayTitleRun { text, color? }`, `TerminalRun`); a *part* is a component's part, and a *part of
+  a UI set* (`nsh_base::parts`, the hidden parts `#[native_module]` makes) is what a web runtime
+  links on its own; prose names the second in full the first time.
 - **Units**: one unit per quantity, everywhere, React Native's modules included. A length is points, an image's or a
   video's own size pixels (`PixelSize`, never `Size`: `onLoad`, `Image.getSize`, the clipboard's and the picker's
   images), a time milliseconds (`duration`, `delay`, `timeout`, `keyboardFrame().duration`), a velocity points per
@@ -282,7 +287,7 @@ release (item 3 of the API review); where code differs from one, the rule wins a
     not granted. `null` stays an answer to a query with nothing there (`groupOf`, `posAtCoords` over nothing,
     `Storage.getItem` of an absent key, `ViewRef.measure()` of a view not in the tree), and a cancel resolves empty.
     `host.post` is fire-and-forget, as an event is: with no embedding app it is dropped.
-  - It is the rule of what JS calls: Rust's own API (`clipboard_string`, `pick_images`, `open_url`) answers a
+  - It is the rule of what JS calls: Rust's own API (`clipboard_text`, `pick_images`, `open_url`) answers a
     refusal as it answers a cancel, as GPUI's do.
   - A command that runs at the commit (a component's or ref's method with no result: `DockArea.selectTab`,
     `Diff.goToHunk`) cannot throw: given an unknown id or an index out of range it does nothing and logs a warning;
@@ -999,7 +1004,7 @@ and `Input`'s React Native names follow the rules as well.
 | `popupStartingClass` / `popupStartingStyle`, `popupEndingClass` / `popupEndingStyle` (`Popover`, `HoverCard`, `Menu`, `ContextMenu`, `Select`, `Combobox`, `DatePicker`); `startingClass` / `startingStyle`, `endingClass` / `endingStyle` (`Tooltip`) | | none in gpui-kit (its popups vanish at once, `gpui-kit` `component/src/popover.rs`); Base UI's `data-starting-style` / `data-ending-style`; `Toast`'s `startingClass` / `endingClass` | A state's look of the part it styles: `<part>` + Toast's state names (`Tooltip` is its own bubble, so no part); classes and styles, as every part; the popup stays mounted through its ending look's transitions |
 | `onPosition({ placement, bounds, available })` of `Popover`, `HoverCard`, `Menu`, `ContextMenu` | | the core `Overlay`'s `onPosition` | The overlay's report, forwarded with its payload's names |
 | `onOpen`, `onClose`, `onCancel` of the popups | | `DialogTrigger::on_open`, `Dialog::on_close`, `Dialog::on_cancel` | One set with `Dialog`'s (`Popover`, `Menu`, `ContextMenu`, `Sheet`; `Tooltip` and `HoverCard` without `onCancel`): `onOpen` / `onClose` once it is all there / gone, whoever changed `open`; `onCancel` for each attempt of the user to close it (Escape or back, a press outside or on the backdrop), whether or not its `closeOn<Trigger>` let it close |
-| `gpui-base`'s `TooltipDefaults::grace_period` (300 ms, for the whole app) | none: `Tooltip` has a fixed 300 ms grace period (the core's `HINT_GRACE_PERIOD`): the pointer coming to a trigger this soon after it left a trigger whose tooltip it showed, or while that one is still up, shows it at once, without `delay`; a tooltip whose `delay` never ends still waits | `base/src/tooltip.rs:58-107`, `:264-283`; `gpui-component` `tooltip.rs:333-339` (a press `hide`s, with none); Radix `TooltipProvider`'s `skipDelayDuration`, Base UI `Tooltip.Provider`'s `timeout` | `gpui-base`'s default, as a behaviour rather than a prop: no app has needed another period, so no public surface is added for it. Not followed: the tooltip does not stay through the period after the pointer left (`gpui-base`'s one overlay per window lingers to switch to the next trigger): each trigger has a tooltip of its own, which hides as the pointer leaves, as Radix's do, while the next shows at once. A press on a trigger or Escape ends the period, as `gpui-component`'s press does |
+| `gpui-base`'s `TooltipDefaults::grace_period` (300 ms, for the whole app) | none: `Tooltip` has a fixed 300 ms grace period (the core's `HINT_GRACE_PERIOD`): the pointer coming to a trigger this soon after it left a trigger whose tooltip it showed, or while that one is still up, shows it at once, without `delay`; a tooltip whose `delay` never ends still waits | `base/src/tooltip.rs:58-107`, `:264-283`; `gpui-component` `tooltip.rs:333-339` (a press `hide`s, with none); Radix `TooltipProvider`'s `skipDelayDuration`, Base UI `Tooltip.Provider`'s `timeout` | `gpui-base`'s default, as a behaviour rather than a prop: no app has needed another period, so no public surface is added for it. Not followed: the tooltip does not stay through the period after the pointer left (`gpui-base`'s one overlay per window lingers to switch to the next trigger): each trigger has a tooltip of its own, which hides as the pointer leaves, as Radix's do, while the next shows at once. A press on a trigger ends the period, as `gpui-component`'s press does |
 | **Avatar** (new) | | | |
 | `gpui-base` `Avatar::image(AvatarImage::new(src))`, `Avatar::fallback(AvatarFallback)` | `src` (`<Image>`'s own type and decoder: `ImageSrc`'s `JsValue` reads it with `HostValue for ImageSource`); parts `imageClass` / `imageStyle`, `fallbackClass` / `fallbackStyle`; slot `fallback` | `gpui-base` `avatar.rs`; `gpui-component` `Avatar::src` | One component with parts, as every `nsh/base` component, not three elements: the avatar owns the loading state the two slots share, which `gpui-base` (whose `img` draws nothing until loaded) does not need. The fallback shows while the picture loads, fails or is missing, not only without an image |
 | `gpui-component` `Avatar::name` (initials) | `name`: the initials and what screen readers say | `avatar/avatar.rs` `extract_text_initials` | The same initials, but a single word in a script without letter case gives one character (a Han name's surname), not two |
@@ -1020,6 +1025,14 @@ options object leaves `DragBy` as a displacement and allows both `drag` and `dra
 `nsh_testing::DragOptions` mirrors it as the last parameter of `Headless::drag` / `drag_and_hold` and the agents'
 `Native::drag` / `drag_and_hold`, with `hold: Option<Duration>`, so each gesture keeps one entry point in both
 languages. This is a test-driver extension without a corresponding GPUI control API.
+
+## Test clock pause
+
+`app.clock.pause()` / `resume()` follow Playwright's Clock API, which `runFor`, `fastForward` and `setSystemTime`
+already follow: Playwright's `pauseAt(time)` jumps to `time` and pauses there; NSH's `pause()` takes no time and
+pauses where the clock stands (a test that wants a jump first calls `fastForward` or `runFor`). As there, a frame the
+app asks for while paused waits for the next explicit move. Rust's `Headless::pause_clock` / `resume_clock`. Native
+agents reject both for now. A test-driver extension without a corresponding GPUI control API.
 
 ## Test multi-touch
 

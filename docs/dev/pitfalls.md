@@ -85,6 +85,12 @@ Things that were found the hard way. Read the section of the area you change bef
   of layouts at many sizes) and measures them again; all the same, and only the text is mounted again. The record is cleared with the
   cache, never alone: an answer dropped while a layout above still holds what it was computed from would let a change through
   unseen. Texts with attachments always relayout (their views are placed by the text's final layout).
+- **Layouts are cached by the sides of the parent's size they read** (`layout_tree::reads_parent`, in `View::compute_child_layout`):
+  Taffy keys a node's final layout by its parent's size, so each row of a column whose height changed missed its cache and was laid
+  out again. The key leaves out a side the node's style reads nothing against: the height unless a percentage (or `calc`) is in its
+  size, minimum or maximum height; the width unless one is in those widths or in its padding, border or margins. The node is still
+  laid out with the whole parent size. A style property or a Taffy version that resolves something else against the parent's size
+  must be added there, or its layout stays at the size it was first cached at (`layouts_follow_the_parent_sizes_their_percentages_read`).
 - **List cells are independent Taffy roots** (not children of the list's Taffy node; their width follows the list's cross axis): scrolling only
   relays out dirty cells and only emits frames for relaid cell subtrees; when the main tree is clean, `compute_layout` and the frame walk of the
   main tree are skipped.
@@ -438,7 +444,8 @@ Things that were found the hard way. Read the section of the area you change bef
   `AccessibilityManager.isEnabled()` is false throws on the main thread.
 - **Android, JNI**: cache classes and method ids in `JNI_OnLoad`; wrap every call from the (permanently attached) engine thread in
   a local frame (`java::with_env`), or local references pile up.
-- **Android, text**: `StaticLayout` ignores `maxLines` without an ellipsis (clip mode counts lines itself and the view clips);
+- **Android, text**: `StaticLayout` ignores `maxLines` without an ellipsis: clip mode counts lines itself, and the view
+  clips at the last line shown, reported and hit (`TextLayouts.shownLines`), not at its box, which may be taller;
   build layouts from `PrecomputedText` with the same break strategy / hyphenation / text direction as its params, or it
   measures again. A layout of precomputed text does not draw `UnderlineSpan` / `StrikethroughSpan` (even ones set after
   `create`): runs carry a `TextLayouts.Decoration` marker and `TextBox` draws the lines. `Layout.Alignment` is relative to each
@@ -501,14 +508,28 @@ Things that were found the hard way. Read the section of the area you change bef
   back by its own scale, a property the RenderThread applies (a scale in the view's display list would stay stale
   when an older backdrop's pre-draw records the view first, #2101); a view with nothing on screen
   (`getGlobalVisibleRect`) records nothing. Four glass views of about the screen's size, without shadows, slid at
-  34 ms a frame on an emulator, 12 ms after. Every blurred view still records and blurs its backdrop again on
-  every frame, also when nothing behind it changed: a drawer sliding over blurred panes makes each of them blur
-  again (31 ms a frame on the emulator, 17 ms with the panes not blurred). A blurred view's display list holds its
+  34 ms a frame on an emulator, 12 ms after. A backdrop records again only after something that may show in it
+  changed (`Backdrop.changed`, reported by the outermost `Box` for every invalidation under it), and it records into
+  a `Picture` that is drawn into its node, so the node refers to no render node of the window: hwui's
+  `RenderNode::prepareTreeImpl` takes a node reached twice in a frame as wholly damaged, so a node that referred to
+  the siblings made every backdrop replay and blur again whenever anything in them animated, even far outside the
+  blur (#4229). Software drawing cannot draw a WebView, a video, a view with a `RenderEffect` or on its own layer,
+  nor the blur of a backdrop over this one; a backdrop holding any of those still records into the node directly
+  (`Backdrop.needsRenderNodes`), and so does one whose content changes on frame after frame and takes over a
+  millisecond to draw in software (`Backdrop.COSTLY`). A blurred view's display list holds its
   backdrop node, so a backdrop that records it holds everything behind it a second time, and hwui's `prepareTree`
   walks a node once for every display list that draws it: the five stacked layers of a progressive blur (the
   gallery's Styles page) walked the window 31 times a frame, 37 ms of a Pixel 10 Pro's RenderThread while scrolling
   and 808 ms in the first frame. A view that draws nothing but its blurred backdrop (`Backdrop.onlyBlurs`) is left
   out of the backdrops behind it, which then blur what lies behind the whole stack: about 3 ms a frame.
+  A press ripple drawn into the picture first would start its press or release animation there, in software,
+  where Android 12+ skips it, and then draw on the RenderThread with animations that never started: a view drawn
+  before any backdrop showed no ripple (#4281). NSH's ripples (`Ripple`) draw nothing into a backdrop's picture,
+  and a backdrop over one that is pressed or still animating records into its node, where the animation starts
+  on the RenderThread and shows in the blur too. The outline clip (`setClipToOutline`, a rounded `overflow:
+  hidden`) is a property of a view's render node too: on the picture's software canvas every view draws without
+  its node, and `View.draw` leaves out the node of each view the backdrop draws itself, so their children showed
+  square corners in the blur. `Decor.drawClipped` clips such a view to its shape by path there.
 - **Android, hidden views lose their display lists**: HWUI drops the display list of a RenderNode no longer drawn,
   and `setVisibility` tells every view under the one that changes, whose background `Drawable.setVisible` calls
   `invalidateSelf`. A whole screen hidden and shown again therefore records all of its views again (22–36 ms for the
@@ -542,7 +563,11 @@ Things that were found the hard way. Read the section of the area you change bef
   overlay that took them kept the screen reader from the views under it. `ViewGroup` keeps its own hover state
   (hover targets, whether it is hovered itself) and sends no exit or enter when only `pointerEvents` changes, so `Box`
   sends itself the exit when it turns inert while hovered, and the enter when it stops being `box-none` under the
-  pointer. `tests/hover-routing/run.py` checks the routing on a device or emulator.
+  pointer. `OnHoverListener` runs before `onHoverEvent`, so the listener is gated separately and receives
+  balanced enter/exit events too; one that replaces another under the pointer (the view's events changed) gets no
+  second enter. `ViewGroup` counts itself hovered whenever no child takes the hover, even while `box-none` ignores it,
+  and when a child takes it sends the box a last move before the exit, so the move that would bring the listener in is
+  held until the box's dispatch ends, and dropped if the exit follows. `tests/hover-routing/run.py` checks native and listener state on a device or emulator.
 - **Android, touches on overlapping siblings**: `ViewGroup` offers a DOWN to every child under it, top to bottom, until
   one takes it, so a press on a box that takes none itself (a sheet panel's text or padding) reached a pressable
   sibling under it (the dialog's backdrop, which closed the sheet, #3866). UIKit's hit test stops at the topmost view.
@@ -552,6 +577,13 @@ Things that were found the hard way. Read the section of the area you change bef
   with none, box-none away from its children, or alpha 0 (UIKit's hit test skips it) still passes it on. Views of
   other kinds under it (web views) do not check it. `tests/touch-routing/run.py` checks the routing on a device or
   emulator; `tests/covered-press.test.tsx` checks a Sheet with `nsh test --target android`.
+- **Android, `lifecycle()` and window focus**: the notification shade and system dialogs take the window's focus but
+  leave the activity resumed, so `lifecycle()` also follows the focus (`WindowFocus`): inactive while no window of the
+  app has it. NSH's own windows take it from the activity's too (a modal, an alert, a menu): each reports its focus
+  (`NshView`, `AppFocus.watch`), and a loss is decided once the reports of a hand-off have settled
+  (`WindowFocus.SETTLE_MS`; a gain at once), so they never make the app inactive. A new focus-taking window of NSH's needs
+  `AppFocus.watch`; windows NSH does not make (an embedding app's dialog, a WebView's native picker) count as other
+  windows. `tests/lifecycle-focus/run.py` checks the shade, an alert and a menu on a device or emulator.
 - **Android, an alert's first key**: Android focuses an `AlertDialog`'s positive button (NSH's last action) whatever
   its role, so a remote's first OK confirmed a destructive last action. It does so as the alert's window takes focus
   with keys, and on the first key after touches (in touch mode no button has focus until then).
@@ -1105,15 +1137,13 @@ Things that were found the hard way. Read the section of the area you change bef
   before `clipboard.write` loses. `writeClipboardImage` (`nsh.js`) starts the write at once with a promise of the
   PNG, the image encoded again when it is another format, and logs a failure with a warning. It decodes a `data:` URI
   itself: the `connect-src` of a published page whose app restricts `network` refuses `fetch` of `data:` URIs.
-- **Canvas `measureText` gives color emoji their 1x advance, the DOM draws them at the screen's pixel ratio**:
-  Apple Color Emoji at 14px measures 18 px on canvas and draws 14 at DPR 2 (16.8 at 1.25; Chrome 156 on macOS;
-  emulating the ratio over the DevTools protocol does not show it, `--force-device-scale-factor` does), so a line of
-  22 emoji was laid out 88 px too wide. Emoji clusters are measured in the DOM (`text.rs`, `emoji_excess`).
-- **Canvas `measureText` hints a font at a pixel ratio of 1, the DOM at the screen's**: a hinted font rounds its
-  advances to device pixels, so at 1.25 or 1.5 the DOM draws it narrower or wider than canvas measures it. NSimSun,
-  Chrome's `monospace` and its fallback for Han on Chinese Windows, measures 7 px per character at 13px and draws 6.5
-  at DPR 1.5 (Chrome 158 on Windows, `--force-device-scale-factor`), so runs of code stood up to 9 px apart. Canvas measures at
-  the font size times the ratio and scales back (`measureWidth` in `nsh.js`), which gives the DOM's width.
+- **Canvas `measureText` measures some text other than as the DOM draws it**: it has no numeric variants, places
+  glyphs as at a pixel ratio of 1 (hinted fonts and color emoji draw narrower or wider at other ratios), and the
+  system font on Apple platforms, which has optical sizes, can draw at a different optical size than canvas measured
+  it at (Chrome on a 2x Mac: lines drawn several percent wider than laid out, their last characters clipped). Text is
+  measured on a hidden run in the DOM (`measureWidth` in `nsh.js`), figures by their characters. A check of this
+  needs a real pixel ratio (`--force-device-scale-factor`, or a Retina screen): emulating it over the DevTools
+  protocol does not show every case.
 - **A field paints an input method's marks on its composing text whatever its colors**: an editor's sink (transparent
   text, no caret, 1 px wide) showed a bar at the caret while composing (Chrome 156, `Input.imeSetComposition`). A
   field that shows nothing is `opacity: 0` (`encode/input.rs`, `shows_nothing`); it keeps the focus and the input

@@ -802,6 +802,14 @@ impl Ed {
     /// it holds is what was just typed, which an input method may still
     /// replace).
     fn after_typing(&self, outcome: Outcome) {
+        if matches!(outcome, Outcome::Moved) {
+            // Stepping over an auto-closed character moves the caret without editing the text.
+            self.bump_selection();
+            self.report_selections();
+            self.show_caret();
+            self.restart_blink();
+            return;
+        }
         if let Outcome::Edited(changes) = outcome {
             {
                 let mut st = self.st.borrow_mut();
@@ -1065,7 +1073,7 @@ impl Ed {
             st.editing(1, |e| e.copy())
         };
         *self.line_copy.borrow_mut() = line_wise.then(|| text.clone());
-        drop(set_clipboard(text));
+        drop(set_clipboard_text(text));
     }
 
     pub(crate) fn cut(&self) {
@@ -1074,7 +1082,7 @@ impl Ed {
             st.editing(1, |e| e.cut())
         };
         *self.line_copy.borrow_mut() = line_wise.then(|| text.clone());
-        drop(set_clipboard(text));
+        drop(set_clipboard_text(text));
         self.after(outcome);
     }
 
@@ -1092,7 +1100,7 @@ impl Ed {
     pub(crate) fn paste_clipboard(&self) {
         let ed = self.clone();
         spawn(async move {
-            let text = clipboard_string().await;
+            let text = clipboard_text().await;
             ed.paste(&text);
         });
     }

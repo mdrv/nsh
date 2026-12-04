@@ -47,6 +47,7 @@ mod mount;
 mod native;
 mod navigation;
 mod notifications;
+mod popup;
 mod presenting;
 mod quit_request;
 mod scroll;

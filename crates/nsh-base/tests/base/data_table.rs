@@ -9,8 +9,9 @@ use std::{
 };
 
 use nsh_base::{
-    DataTableApi, DataTableColumn, DataTableColumnGroup, DataTableRows, DataTableSelection,
-    DataTableSort, DataTableSortDirection, data_table, resize_handle,
+    DataTableApi, DataTableCell, DataTableCellPosition, DataTableCellRange, DataTableColumn,
+    DataTableColumnGroup, DataTableRows, DataTableSelection, DataTableSort, DataTableSortDirection,
+    data_table, resize_handle,
 };
 use nsh_core::{
     Command, MountItem, NodeId, Size,
@@ -388,6 +389,50 @@ fn a_hidden_table_keeps_its_rows() {
     app.wait_for("AAPL").unwrap();
 }
 
+/// A table showing column `a` whose cells the app draws from its own rows:
+/// the note of the row, a field no column shows. `id:swap` changes the notes
+/// alone.
+#[component]
+fn NotesByRow() -> impl IntoElement {
+    let notes = signal(vec!["x0", "x1"]);
+    let rows = move || {
+        DataTableRows::new(2)
+            .texts("a", ["1", "2"])
+            .texts("note", notes.get())
+    };
+    view()
+        .child(
+            view()
+                .test_id("swap")
+                .h(px(20.0))
+                .on_press(move || notes.set(vec!["y0", "y1"]))
+                .child(text("Swap")),
+        )
+        .child(
+            data_table()
+                .h(px(120.0))
+                .columns(vec![column("a")])
+                .data(rows)
+                .render_cell(move |cell: &DataTableCell| {
+                    text(notes.with_untracked(|n| format!("Note {}", n[cell.row as usize])))
+                }),
+        )
+}
+
+#[test]
+fn new_rows_draw_the_cells_again_when_their_text_stays() {
+    let mut app = start::<NotesByRow>();
+    app.wait_for("text:Note x0").unwrap();
+    app.press("id:swap").unwrap();
+    app.wait_for("text:Note y0").unwrap();
+    app.wait_for("text:Note y1").unwrap();
+    assert!(
+        !app.screen().texts().iter().any(|t| t.starts_with("Note x")),
+        "{:?}",
+        app.screen().texts()
+    );
+}
+
 /// The table of [`Quotes`] beside a lone resize handle (`id:lone` inside),
 /// in a terminal.
 #[component]
@@ -516,6 +561,185 @@ fn a_terminals_titles_show_their_sort_in_one_glyph_and_no_lines_between() {
         !app.screen().texts().iter().any(|t| t.contains('│')),
         "no column line between the titles"
     );
+}
+
+#[component]
+fn CopyRange() -> impl IntoElement {
+    let table = component_ref::<nsh_base::DataTable>();
+    let mut last = column("last");
+    last.fixed = nsh_base::data_table::ColumnFixed::Right;
+    let mut hidden = column("hidden");
+    hidden.hidden = true;
+    let mut middle = column("middle");
+    middle.selectable = Some(false);
+    let rows = DataTableRows::new(100_001)
+        .texts(
+            "first",
+            ["A3", "A4", "A5"]
+                .into_iter()
+                .chain(std::iter::repeat_n("", 99_995))
+                .chain(["last copied", "after limit"]),
+        )
+        .texts("middle", ["line\nbreak", "tab\tcell", "quoted \"value\""])
+        .numbers("last", (1..=100_001).map(f64::from));
+    view()
+        .child(
+            data_table()
+                .component_ref(&table)
+                .h(px(68.0))
+                .cell_selectable(true)
+                .row_count(100_004u32)
+                .data_start(3)
+                .columns(vec![
+                    column("outside"),
+                    column("first"),
+                    last,
+                    hidden,
+                    middle,
+                ])
+                .data(rows),
+        )
+        .child(
+            view()
+                .test_id("select-range")
+                .h(px(20.0))
+                .on_press(move || {
+                    let api = table.api::<DataTableApi>().unwrap();
+                    let mut selected = DataTableSelection::default();
+                    selected.range = Some(DataTableCellRange::new(
+                        DataTableCellPosition::new(5, 2),
+                        DataTableCellPosition::new(2, 1),
+                    ));
+                    api.select(Some(selected));
+                    api.focus();
+                }),
+        )
+        .child(view().test_id("copy-range").h(px(20.0)).on_press(move || {
+            table.api::<DataTableApi>().unwrap().copy();
+        }))
+        .child(
+            view()
+                .test_id("copy-large-range")
+                .h(px(20.0))
+                .on_press(move || {
+                    let api = table.api::<DataTableApi>().unwrap();
+                    let mut selected = DataTableSelection::default();
+                    selected.range = Some(DataTableCellRange::new(
+                        DataTableCellPosition::new(100_003, 2),
+                        DataTableCellPosition::new(2, 1),
+                    ));
+                    api.select(Some(selected));
+                    api.copy();
+                }),
+        )
+}
+
+#[test]
+fn copy_uses_the_whole_range_in_display_order() {
+    let mut app = start::<CopyRange>();
+    app.press("id:select-range").unwrap();
+    app.wait_for("A5").unwrap();
+    assert!(!app.shows("A3"));
+    let expected =
+        Some("\t\t\nA3\t\"line\nbreak\"\t1\nA4\t\"tab\tcell\"\t2\nA5\t\"quoted \"\"value\"\"\"\t3");
+    app.press_key("mod+c").unwrap();
+    assert_eq!(app.screen().clipboard(), expected);
+    app.set_clipboard(None);
+    app.press("id:copy-range").unwrap();
+    assert_eq!(app.screen().clipboard(), expected);
+}
+
+#[test]
+fn copying_a_range_over_the_row_limit_keeps_every_selected_column() {
+    let mut app = start::<CopyRange>();
+    app.set_clipboard(Some("previous text".to_owned()));
+    app.press("id:copy-large-range").unwrap();
+
+    let screen = app.screen();
+    let text = screen.clipboard().unwrap();
+    assert!(text.starts_with("\t\t\nA3\t\"line\nbreak\"\t1\n"));
+    assert!(text.ends_with("\t\t99998\nlast copied\t\t99999"));
+    // There are 99,999 row separators and one newline inside a quoted cell.
+    assert_eq!(text.matches('\n').count(), 100_000);
+}
+
+/// Cells and ranges select; column `a` is fixed to the right, so the
+/// columns show as `b`, `c`, `a`. The selection is written under the table.
+#[component]
+fn KeyRange() -> impl IntoElement {
+    let chosen = signal(String::from("none"));
+    let mut a = column("a");
+    a.fixed = nsh_base::data_table::ColumnFixed::Right;
+    view()
+        .child(
+            data_table()
+                .h(px(160.0))
+                .cell_selectable(true)
+                .cell_range_selectable(true)
+                .columns(vec![a, column("b"), column("c")])
+                .data(
+                    DataTableRows::new(3)
+                        .texts("a", ["a0", "a1", "a2"])
+                        .texts("b", ["b0", "b1", "b2"])
+                        .texts("c", ["c0", "c1", "c2"]),
+                )
+                .on_selection_change(move |s: &Option<DataTableSelection>| {
+                    chosen.set(match s {
+                        Some(DataTableSelection { range: Some(r), .. }) => format!(
+                            "range {},{} to {},{}",
+                            r.start.row, r.start.column, r.end.row, r.end.column
+                        ),
+                        Some(s) => format!("cell {:?},{:?}", s.row, s.column),
+                        None => "none".into(),
+                    });
+                }),
+        )
+        .child(text(move || format!("Chosen {}", chosen.get())))
+}
+
+#[test]
+fn shift_and_the_arrows_grow_and_shrink_a_range_in_display_order() {
+    let mut app = start::<KeyRange>();
+    app.press("text:b0").unwrap();
+    app.wait_for("Chosen cell Some(0),Some(1)").unwrap();
+    app.press_key("shift+down").unwrap();
+    app.wait_for("Chosen range 0,1 to 1,1").unwrap();
+    // Right of `b` is `c`, then `a`, fixed to the right.
+    app.press_key("shift+right").unwrap();
+    app.wait_for("Chosen range 0,1 to 1,2").unwrap();
+    app.press_key("shift+right").unwrap();
+    app.wait_for("Chosen range 0,1 to 1,0").unwrap();
+    // The last column: the end stays.
+    app.press_key("shift+right").unwrap();
+    app.wait_for("Chosen range 0,1 to 1,0").unwrap();
+    app.press_key("mod+c").unwrap();
+    assert_eq!(app.screen().clipboard(), Some("b0\tc0\ta0\nb1\tc1\ta1"));
+    // Back to the start, the range is the cell again.
+    app.press_key("shift+up").unwrap();
+    app.press_key("shift+left").unwrap();
+    app.wait_for("Chosen range 0,1 to 0,2").unwrap();
+    app.press_key("shift+left").unwrap();
+    app.wait_for("Chosen cell Some(0),Some(1)").unwrap();
+    // Shift+End and Shift+Home move the end along the row.
+    app.press_key("shift+end").unwrap();
+    app.wait_for("Chosen range 0,1 to 0,0").unwrap();
+    app.press_key("shift+home").unwrap();
+    app.wait_for("Chosen cell Some(0),Some(1)").unwrap();
+}
+
+#[test]
+fn a_range_made_up_and_left_copies_from_its_top_left_cell() {
+    let mut app = start::<KeyRange>();
+    app.press("text:c2").unwrap();
+    app.wait_for("Chosen cell Some(2),Some(2)").unwrap();
+    app.press_key("shift+up").unwrap();
+    app.press_key("shift+left").unwrap();
+    app.wait_for("Chosen range 2,2 to 1,1").unwrap();
+    app.press_key("mod+c").unwrap();
+    assert_eq!(app.screen().clipboard(), Some("b1\tc1\nb2\tc2"));
+    // A plain arrow leaves the range for the cell next to its active one.
+    app.press_key("up").unwrap();
+    app.wait_for("Chosen cell Some(1),Some(2)").unwrap();
 }
 
 /// [`Quotes`] whose cells are chosen, the chosen cell and where the focus
