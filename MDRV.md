@@ -24,6 +24,75 @@ patch set stabilizes, in the mdrv-gpui style `mdrv-nsh-<version>`).
 
 ## Sync history
 
+**2026-12-04: merged upstream/main (the v0.8.1 line, 256 commits).**
+Merged on a topic branch (`sync-v0.8.1`, in a worktree under `target/`,
+with no target directory of its own), then fast-forwarded into
+`linux+android` once the checks below had passed. The target is
+upstream's main of that day (cf8b2f4c9, v0.8.0-305), not the `v0.8.1`
+tag: the tag is on `release/0.8`, a branch of cherry-picks, and main
+holds every change of it (103 of the release branch's commits are
+patch-identical on main, five of the other six are there under their
+own titles, and the last is the version bump) and 195 later ones. One
+conflict, in `nsh-engine/src/lib.rs`: the fork's `Message::WindowOrigin`
+arm and upstream's four new overlay arms (`RootOverlayArea`,
+`RootOverlayRoom`, `OverlayPlaced`) were added at one spot; both are
+kept, upstream's first.
+
+Every patch survived. Checked line by line: of what the fork had added
+since the previous base, 1,425 non-blank lines in 37 files, none is
+missing from the merged tree. PanMove still closes `EventKind`
+(`PAN_MOVE = 96` in `Native.java`; the order test is green), the
+`layer::sync` call is at `window.rs:1127`, and the fork differs from
+upstream in 37 files: 20 under core, engine, base and the Linux
+platform; a `WindowLevel::Desktop` arm in the macOS, Windows and GPUI
+crates (in a `match` that still covers the enum's five variants) and
+`PAN_MOVE` in Android's `Native.java`; the rest are the docs, five
+compat cases, `README.md`, `Cargo.toml`, `Cargo.lock` and this file.
+
+What the merge moved under the patches: upstream's "overlay: Show
+every anchored overlay past its window on the desktops" (#3985) draws
+an anchored overlay that does not fit its window in a popup of its own
+(`nsh-platform-linux/src/popup.rs`; an `xdg_popup` on Wayland). It
+places after the fork's cross-window translation in `overlay_origin`,
+so the anchor a popup is placed by is the translated one, and the core
+test of that still holds. In the bar it shows: the strip's tooltips,
+which flipped below the strip, now paint above it over the window
+beneath, and hide when the pointer leaves; and the headless title test
+of the bar read the screen before the fake compositor's answer landed
+(it waits for it now, mdrv-nsh-shell `462617e`). It does not retire the
+cross-window patch: there the overlay still belongs to the window its
+anchor is in. Upstream also moved the motion controller's `leave` into
+`pointer_left` (`input.rs`), which clears what `79e238bcc`'s arm
+clears: see that patch and *Considered, not patched*.
+
+Verified: `cargo build -p nsh-cli`, `cargo check --workspace` and
+`cargo clippy --workspace --all-targets` (one warning, upstream's own,
+in `nsh-core`'s tests); the tests of `nsh-core` (2,199), `nsh-base`
+(`--features emoji-picker --test base`: 1,381), `nsh-engine` (83, and
+506 with `--features websocket`), `nsh-cli` (561), `nsh-dev` (44) and
+`nsh-platform-linux` (298, without a display, as upstream's CI runs
+them), the fork's own three among them; `nsh test
+examples/counter/App.tsx --trace` at 56 ops, 50 mount items and 15
+nodes, the counts of `docs/dev/performance.md`; clippy for
+`wasm32-unknown-unknown` (`nsh-platform-web`) and the gpui workspace;
+and the bar on Hyprland: the strip at `y = 1044` under the open
+keyboard, a key washed by a pointer that enters and cleared when it
+leaves, a strip tooltip shown and hidden, the control card and the
+picker. Built in release, the bar idles as the 0.1.1 package does
+(0.95–1.00% of a core against 0.85–1.00%, 20 s each, pointer off the
+bar; a debug build of the same tree idles at 2.55%).
+
+Not run: the other desktops and Android (no device here; the fork's
+change in each is the one arm or constant above), `cargo xtask compat`
+(the checker's checkout is three commits behind, with its uncommitted
+pan patch as told below), `examples/bench/jank/jank.py`, and a hover
+that moves within one surface: on this Hyprland session a warped
+pointer's motion reaches a client only when it changes surface (a
+plain GTK4 program behaves the same), so that one takes the hand. The
+tests want a `TMPDIR` outside every Cargo workspace (inside one, cargo
+finds the workspace above a test's own project), and no `xvfb-run`
+exists on this machine.
+
 **2026-12-02: merged upstream/main (the v0.8.0 line, 444 commits).**
 Six conflicts, all small. `README.md` again (kept the fork banner). The
 desktop and capabilities docs, English and zh-CN (four files): upstream
@@ -127,6 +196,40 @@ new — a hover that works once and then never again.
 _What._ `T::LeaveNotify` now has an arm in the event match: it clears
 the hovered views (and the cursor's link) from the inside out, as the
 DOM's `pointerleave` does, so a re-enter enters again.
+
+_Since the 2026-12-04 sync._ Upstream's #3985 moved the motion
+controller's `leave` into `pointer_left` (`input.rs`), which clears the
+same two things from where the mouse was last, and calls it when a
+popup of the window goes too. That `leave` handler is upstream's, from
+the GTK backend's first commit: it is what a real pointer's leaving
+runs. The arm above sits in the legacy match, which the file's own
+comment says a crossing never reaches. It is kept for now: see
+*Considered, not patched*.
+
+### linux: hover the view a pointer enters (b29796f45, 2026-12-03)
+
+_Why._ Hover ran from a motion only, and a pointer can arrive without
+one: warped onto a view, or a tablet pen's first contact. It crosses
+into the window, which is an enter, and legacy controllers never see
+a crossing: nothing named the window's root for the pick, so the
+view's `hover:` styles and `onMouseEnter` never started until the
+pointer moved. The bar's keyboard keys and the strip's tooltips stood
+still under a pointer that was already there.
+
+_What._ `install_on` (`nsh-platform-linux/src/input.rs`) answers the
+`enter` of the motion controller, which upstream had for its `leave`,
+as it answers a motion: it names the root window (`input.window_root`,
+through a `WeakRef` captured before the legacy closure takes its own),
+sets `input.last`, then `hover`, `link_cursor` and `mouse_moved`. A
+surface under test is skipped, as the legacy handler skips the real
+pointer: there the agent's pointer is the only one.
+
+No test of its own: the file's tests are pure functions (upstream's CI
+has no display) and a `testing()` surface skips the hook. Covering it
+wants a native driver under xvfb (`nsh test <app> --target linux`).
+
+- _upstream?_ yes: a pointer that enters without a motion is every GTK
+  app's case, not a layer shell's.
 
 ### base: the picker still picks after a pick (2026-12-03)
 
@@ -307,6 +410,14 @@ No upstream-diff guard yet (mdrv-gpui has `script/check-upstream`).
 Adopt one when the diverged-file count stops fitting in this file's
 Patches sections.
 
+A sync checks its patches by line: what the fork added since the
+merge-base is the diff from it to the fork's tip, and every non-blank
+line of that must still be in the merged tree (2026-12-04: 1,425 lines
+in 37 files, none missing; the script is in the vault,
+`/x/m/v270/nsh/71-syncing-the-fork.md`). A grep for a patch's symbol is
+not that check: a wrong path, or a symbol upstream uses too, reads as
+a lost patch.
+
 ## Branch policy
 
 `linux+android` is the fork's working line and the repo's default branch:
@@ -354,3 +465,14 @@ fresh clone.
 - **Trimming nsh-engine / nsh-platform-web's `nsh-base` features**:
   impossible from the app side; upstream's `rust_sets()` delivers the win
   for Rust apps automatically.
+
+- **Retiring `79e238bcc`'s `T::LeaveNotify` arm.** Since #3985
+  (2026-12-04) upstream's `pointer_left` clears the hovered views and
+  the cursor's link when the pointer leaves, which is all the arm does;
+  the parent of `79e238bcc` already did so in the motion controller's
+  `leave`. If a legacy controller never sees a crossing, as the file's
+  comment says, no real pointer reaches the arm. To be shown before it
+  goes: that nothing else sends a leave through `handle` (the test
+  agent under `nsh test --target linux`, a GTK grab). Remove it, run the
+  Linux tests and the bar's device checks (a key washed on enter,
+  cleared on leave), then retire it here.
