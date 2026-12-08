@@ -2262,10 +2262,17 @@ impl Access {
     }
 
     /// True when nothing is restricted (no check needed, redirects may be
-    /// followed by the platform).
+    /// followed by the platform). The engine lets a standalone Rust root
+    /// (one without any declaration) open overlays on top of
+    /// [`Capabilities::all`]; that superset still withholds nothing.
     pub fn is_unrestricted(&self) -> bool {
         let all = Capabilities::all();
-        self.declared == all && self.granted.as_ref().is_none_or(|g| *g == all)
+        let mut with_overlays = all.clone();
+        if let Some(windows) = with_overlays.windows.as_mut() {
+            windows.overlay = true;
+        }
+        let unrestricted = |caps: &Capabilities| *caps == all || *caps == with_overlays;
+        unrestricted(&self.declared) && self.granted.as_ref().is_none_or(unrestricted)
     }
 
     /// Whether an exact command is declared and granted. These capabilities
@@ -3413,6 +3420,30 @@ mod tests {
         assert!(!access.allows_home_dir());
         assert!(!access.allows_host("getUserInfo"));
         assert!(Access::all().is_unrestricted());
+    }
+
+    #[test]
+    fn an_overlay_extra_alone_stays_unrestricted() {
+        // A standalone Rust root (no declaration at all) is granted overlays
+        // on top of `all()`; that superset withholds nothing, so its requests
+        // still go out as they are and the platform follows their redirects.
+        let mut caps = Capabilities::all();
+        caps.windows.as_mut().unwrap().overlay = true;
+        let access = Access {
+            declared: caps,
+            granted: None,
+        };
+        assert!(access.is_unrestricted());
+        // Anything withheld beyond the overlay extra is restricted, overlays
+        // or not.
+        let mut caps = Capabilities::all();
+        caps.windows.as_mut().unwrap().overlay = true;
+        caps.clipboard = false;
+        let access = Access {
+            declared: caps,
+            granted: None,
+        };
+        assert!(!access.is_unrestricted());
     }
 
     #[test]
