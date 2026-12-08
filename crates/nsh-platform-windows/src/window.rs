@@ -1817,6 +1817,22 @@ fn handle(
             update_cursor(surface, hwnd, scale);
             return Some(LRESULT(1));
         }
+        // A `windowDrag` view answers `HTCAPTION` in the hit test
+        // (chrome.rs): the view's own cursor applies there too (the
+        // launcher's drag dots ask for grab), while a real title bar
+        // keeps the system's.
+        WM_SETCURSOR if lo(lparam.0) == HTCAPTION as i32 => {
+            let mut p = POINT::default();
+            // SAFETY: plain calls with local out values.
+            unsafe {
+                let _ = GetCursorPos(&mut p);
+                let _ = ScreenToClient(hwnd, &mut p);
+            }
+            if crate::input::drag_view(surface, p.x as f32 / scale, p.y as f32 / scale).is_some() {
+                update_cursor(surface, hwnd, scale);
+                return Some(LRESULT(1));
+            }
+        }
         // The Menu key's or Shift+F10's own request (no pointer: -1) after
         // the key opened NSH's menu: answered here, as `DefWindowProc` would
         // pass it on to the parent window of an embedded surface.
