@@ -2769,6 +2769,18 @@ pub(crate) fn popup_message(
 
 /// Sets the cursor of what is under the mouse in the client area.
 fn update_cursor(surface: &Rc<Surface>, hwnd: HWND, scale: f32) {
+    // A held press on a windowDrag view grabs: the fist until it ends
+    // (the mouse's next cursor ask after it ends restores the view's own).
+    if surface
+        .input
+        .window_press
+        .borrow()
+        .as_ref()
+        .is_some_and(|p| p.hwnd == hwnd)
+    {
+        set_cursor(crate::input::Cursor::Grabbing);
+        return;
+    }
     let mut p = POINT::default();
     // SAFETY: plain calls with local out values.
     unsafe {
@@ -2864,6 +2876,13 @@ pub(crate) fn set_cursor(cursor: crate::input::Cursor) {
         Cursor::Wait => IDC_WAIT,
         Cursor::Progress => IDC_APPSTARTING,
         Cursor::Help => IDC_HELP,
+        // Windows ships no open-hand or fist cursor: the platform's own
+        // ([`crate::input::grab_cursor`], from embedded assets).
+        Cursor::Grab | Cursor::Grabbing => {
+            // SAFETY: cursors built once per process from embedded data.
+            unsafe { SetCursor(Some(crate::input::grab_cursor(cursor == Cursor::Grab))) };
+            return;
+        }
     };
     // SAFETY: system cursors are shared resources.
     unsafe {

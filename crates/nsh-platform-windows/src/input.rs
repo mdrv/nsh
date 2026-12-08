@@ -60,6 +60,7 @@
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
+    sync::OnceLock,
 };
 
 use nsh_core::{
@@ -75,6 +76,13 @@ use nsh_core::{
     tailwind::state::{HOVERED, PRESSED},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
+use windows::{
+    Win32::{
+        Graphics::Gdi::{CreateBitmap, DeleteObject},
+        UI::WindowsAndMessaging::{CreateIconIndirect, HCURSOR, HICON, ICONINFO},
+    },
+    core::BOOL,
+};
 
 use crate::{
     surface::Surface,
@@ -271,6 +279,10 @@ pub(crate) enum Cursor {
     Progress,
     /// Help.
     Help,
+    /// An open hand (`grab`): offers to take.
+    Grab,
+    /// A closed hand (`grabbing`): holds it.
+    Grabbing,
     /// No cursor (`cursor: none`).
     Hidden,
     /// A cursor of the system's or a page's (an `HCURSOR`): a web view's.
@@ -1085,10 +1097,11 @@ pub(crate) fn css_cursor(cursor: nsh_core::Cursor) -> Option<Cursor> {
         C::Help => Cursor::Help,
         C::Crosshair => Cursor::Crosshair,
         C::Move => Cursor::Move,
-        // Windows has no grab cursors: the hand offers to take, the four
-        // arrows show it is being moved.
-        C::Grab => Cursor::Hand,
-        C::Grabbing => Cursor::Move,
+        // The platform's own cursors: Windows ships no open-hand or fist
+        // system cursor (`IDC_HAND` points, four arrows are not a fist),
+        // so both are embedded assets ([`grab_cursor`]).
+        C::Grab => Cursor::Grab,
+        C::Grabbing => Cursor::Grabbing,
         C::NotAllowed => Cursor::NotAllowed,
         // Nor zoom cursors.
         C::ZoomIn | C::ZoomOut => Cursor::Crosshair,
@@ -1100,6 +1113,56 @@ pub(crate) fn css_cursor(cursor: nsh_core::Cursor) -> Option<Cursor> {
         C::NeswResize | C::NeResize | C::SwResize => Cursor::ResizeNesw,
         C::None => Cursor::Hidden,
     })
+}
+
+/// The embedded open-hand (`true`) or closed-fist (`false`) cursor,
+/// created once per process: Windows ships no system cursor for either,
+/// so like every browser the platform carries its own.
+pub(crate) fn grab_cursor(open: bool) -> HCURSOR {
+    // Raw handles, held as addresses: `HCURSOR` is a pointer, which no
+    // static can hold.
+    static CURSORS: OnceLock<(isize, isize)> = OnceLock::new();
+    let &(open_hand, closed) = CURSORS.get_or_init(|| {
+        // SAFETY: the embedded bytes are two well-formed 32×32 cursors.
+        unsafe {
+            (
+                embedded_cursor(include_bytes!("../assets/grab_open.cur")).0 as isize,
+                embedded_cursor(include_bytes!("../assets/grab_closed.cur")).0 as isize,
+            )
+        }
+    });
+    let handle = if open { open_hand } else { closed };
+    HCURSOR(handle as *mut _)
+}
+
+/// A cursor handle from a `.cur` file's bytes: the DIB starts after the
+/// file's 22-byte header (one 32×32 32-bpp image: its `BITMAPINFOHEADER`,
+/// then the XOR color bytes, then the AND mask), and the entry's planes
+/// / bit count carry the hotspot. `CreateIconFromResourceEx` turns
+/// well-formed images down, so the bitmaps are built directly.
+unsafe fn embedded_cursor(data: &[u8]) -> HCURSOR {
+    let x = u16::from_le_bytes([data[10], data[11]]) as u32;
+    let y = u16::from_le_bytes([data[12], data[13]]) as u32;
+    let img = &data[22..];
+    let (xor, and) = (&img[40..40 + 4096], &img[40 + 4096..40 + 4096 + 128]);
+    // SAFETY: plain calls with embedded data; the bitmaps go back at once.
+    unsafe {
+        let mask = CreateBitmap(32, 32, 1, 1, Some(and.as_ptr().cast()));
+        let color = CreateBitmap(32, 32, 1, 32, Some(xor.as_ptr().cast()));
+        let info = ICONINFO {
+            fIcon: BOOL(0),
+            xHotspot: x,
+            yHotspot: y,
+            hbmMask: mask,
+            hbmColor: color,
+        };
+        let cursor = CreateIconIndirect(&info)
+            .map(|icon: HICON| HCURSOR(icon.0))
+            .unwrap_or_default();
+        let _ = DeleteObject(mask.into());
+        let _ = DeleteObject(color.into());
+        cursor
+    }
 }
 
 /// A view's own cursor: its style's, the I-beam over text fields and
@@ -3934,6 +3997,17 @@ mod tests {
         assert_eq!(css_cursor(C::None), Some(Cursor::Hidden));
         assert_eq!(css_cursor(C::NwseResize), Some(Cursor::ResizeNwse));
         assert_eq!(css_cursor(C::NeswResize), Some(Cursor::ResizeNesw));
+        assert_eq!(css_cursor(nsh_core::Cursor::Grab), Some(Cursor::Grab));
+        assert_eq!(
+            css_cursor(nsh_core::Cursor::Grabbing),
+            Some(Cursor::Grabbing)
+        );
+    }
+
+    #[test]
+    fn grab_cursors_load() {
+        assert!(!grab_cursor(true).0.is_null());
+        assert!(!grab_cursor(false).0.is_null());
     }
 
     #[test]

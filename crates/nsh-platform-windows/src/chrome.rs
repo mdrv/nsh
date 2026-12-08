@@ -1695,7 +1695,7 @@ fn nc_context_menu_up(surface: &Surface, hwnd: HWND) -> Option<LRESULT> {
 /// itself and keep the release, so a press outside an open overlay on
 /// such a view would never reach the app.
 pub(crate) struct WindowPress {
-    hwnd: HWND,
+    pub(crate) hwnd: HWND,
     /// Where it went down, in client pixels: the drag rectangle's center.
     pixels: (i32, i32),
     /// The same in client points: where the click goes down.
@@ -1719,6 +1719,10 @@ fn hold_press(
     let view = crate::input::drag_view(surface, at.0, at.1)?;
     // SAFETY: a plain call on this window.
     unsafe { SetCapture(hwnd) };
+    // The press grabs at once: the fist until it ends (the mouse's next
+    // cursor ask after it ends restores the view's own).
+    // SAFETY: a plain call on this thread.
+    unsafe { SetCursor(Some(crate::input::grab_cursor(false))) };
     *surface.input.window_press.borrow_mut() = Some(WindowPress {
         hwnd,
         pixels,
@@ -1820,12 +1824,25 @@ pub(crate) fn press_moved(surface: &Surface, hwnd: HWND, lparam: LPARAM) -> bool
                     );
                 }
             }
+            // The move loop paints the class cursor on every mouse move:
+            // the fist while it drags, the old one back when it ends.
+            // SAFETY: plain calls on this window's class; the saved
+            // cursor is put back before returning.
+            let old = unsafe {
+                SetClassLongPtrW(
+                    hwnd,
+                    GCLP_HCURSOR,
+                    crate::input::grab_cursor(false).0 as isize,
+                )
+            };
             let _ = SendMessageW(
                 hwnd,
                 WM_SYSCOMMAND,
                 Some(WPARAM((SC_MOVE | HTCAPTION) as usize)),
                 Some(press.screen),
             );
+            // SAFETY: restores the class cursor saved above.
+            unsafe { SetClassLongPtrW(hwnd, GCLP_HCURSOR, old as isize) };
         }
     }
     // The move loop has ended by now (its `WM_EXITSIZEMOVE` said so), or
