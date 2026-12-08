@@ -219,6 +219,9 @@
   take the CSS names. AppKit uses its frame resize cursors for the edges and corners on macOS 15 and later (macOS 14:
   the barred, single-arrow or open-hand cursors it has); GPUI its column, row, single-arrow and double-arrow
   styles (its diagonals are double arrows); Windows and Android, which have only double arrows, their axis's.
+  `grab` / `grabbing` take the systems' hand cursors where they exist (AppKit's open and closed hand, GTK and the
+  web the CSS names); Windows ships neither, so its platform embeds an open hand and a fist of its own
+  (`nsh-platform-windows` `assets/`, made by the generator beside them).
   iPad and Mac Catalyst use UIKit's pointer effects. The terminal treats every horizontal or vertical resize
   cursor as a divider.
 - **`pointerEvents`** (the style key and the `pointer-events-*` classes) inherits `none` as CSS's `pointer-events`;

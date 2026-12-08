@@ -17,7 +17,9 @@
 //!   held with the mouse captured ([`WindowPress`]): moved past the
 //!   system's drag rectangle, it becomes the system's move of the window;
 //!   released before that, it reaches the app as a click, so overlays see
-//!   a press outside them and close.
+//!   a press outside them and close. The view's own cursor applies over
+//!   its caption hit, and the held press shows the fist until it ends
+//!   (the cursor decisions are `window.rs`'s and `input.rs`'s).
 //! - **Menus** are Win32 menus: the application menu is the menu bar
 //!   (`SetMenu`) of the surface's own window and of every normal window of
 //!   the app's own, each with a menu of its own, not shown while the

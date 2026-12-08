@@ -1161,6 +1161,14 @@ Things that were found the hard way. Read the section of the area you change bef
   views where the pointer is even in the area they hovered (the hover may have moved to another view there), without
   the buttons of the press they never heard, unless a move came first. A border's hit test code counts as the app's
   content only where a view answers it (`windowResize`), not where the window's frame does.
+- **`CreateIconFromResourceEx` turns well-formed cursor images down**: it answered 0 for NSH's own `.cur` assets
+  and for the system's `aero_arrow.cur` alike (as does `LoadCursorFromFileW`), so the embedded `grab` / `grabbing`
+  cursors are built by hand instead (`input::embedded_cursor`): the `.cur`'s 22-byte header carries the hotspot in
+  its planes / bit count fields, the 32-bpp DIB after it splits into XOR color bytes and an AND mask, and
+  `CreateBitmap` + `CreateIconIndirect` make the cursor (deleted again once the icon is made). A held press on a
+  `windowDrag` view shows the fist through the system's move loop by swapping the window class's cursor around
+  `SC_MOVE` (`chrome::press_moved`): the loop paints the class cursor on every mouse move and never asks
+  `WM_SETCURSOR`.
 
 ## Web, browsers
 
