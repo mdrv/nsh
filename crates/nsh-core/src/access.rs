@@ -23,8 +23,8 @@
 //! }
 //! ```
 //!
-//! `share` lets the app show the system's share sheet (`Share` of `nsh`,
-//! [`crate::share`]): what it shares leaves the app where the user sends
+//! `share` lets the app show the system's share sheet (`Share` of
+//! `nsh-extra`, which checks it): what it shares leaves the app where the user sends
 //! it, and the files it shares are also checked against `fs.read`.
 //! `openUrl` lets the app open URLs outside it (`openUrl` of `nsh/device`,
 //! [`crate::open_url`]: the browser, the mail or phone app, other apps'
@@ -569,6 +569,12 @@ thread_local! {
     static RESOLVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// How many local media paths this thread has resolved on the disk.
+#[cfg(test)]
+pub(crate) fn resolves() -> usize {
+    RESOLVES.with(std::cell::Cell::get)
+}
+
 /// Virtual browser paths use Unix roots. `Path::is_absolute` on
 /// wasm32-unknown-unknown always returns false because it has no OS prefix.
 pub(crate) fn absolute(path: &Path) -> bool {
@@ -657,7 +663,7 @@ pub struct Capabilities {
     /// The app may show the system's picker (`nsh/picker`): the files the
     /// user picks in it reach the app.
     pub picker: bool,
-    /// The app may show the system's share sheet (`Share` of `nsh`): the
+    /// The app may show the system's share sheet (`Share` of `nsh-extra`): the
     /// text, links and files it shares leave the app where the user sends
     /// them.
     pub share: bool,
@@ -704,7 +710,8 @@ pub struct WindowsGrant {
     /// How many windows it may have open at once, its first window included;
     /// `None`: any number.
     pub max: Option<u32>,
-    /// Overlays and click-through windows (`pointerEvents: "none"`).
+    /// Overlays and click-through windows (`pointerEvents: "none"` or
+    /// `"box-none"`).
     pub overlay: bool,
 }
 
@@ -1150,6 +1157,62 @@ impl std::fmt::Display for WebOrigin {
         write!(f, "{}://{}", self.scheme, self.host)?;
         if self.port != default_port(&self.scheme) {
             write!(f, ":{}", self.port)?;
+        }
+        Ok(())
+    }
+}
+
+/// The hosts one web view may show and navigate to, narrower than the
+/// app's grant: its `allowNavigation`, the same host patterns as
+/// `webview.hosts` (`*`, `*.example.com`, a host name). It only takes
+/// away: an `http` or `https` URL must match one of them as well as be
+/// granted by the app's capabilities, and an empty list refuses every web
+/// page. URLs of other schemes (`about:blank`, the app's own `file://`
+/// page and URL schemes) are left to the app's rules. The check runs where
+/// the platform decides a navigation, before its request is made.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WebHosts(Vec<HostPattern>);
+
+impl WebHosts {
+    /// Reads `patterns`, failing on the first that is not a host pattern.
+    pub fn parse<S: AsRef<str>>(patterns: &[S]) -> Result<Self, String> {
+        patterns
+            .iter()
+            .map(|p| HostPattern::new(p.as_ref()))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Self)
+    }
+
+    /// Whether `url` stays within these hosts: true for a URL that is not
+    /// `http` or `https`.
+    pub fn allows(&self, url: &str) -> bool {
+        let url = blob_origin(url).unwrap_or(url);
+        let scheme = url.split_once(':').map(|(s, _)| s.to_ascii_lowercase());
+        if !matches!(scheme.as_deref(), Some("http" | "https")) {
+            return true;
+        }
+        match read_url(url) {
+            Ok(parts) => self.0.iter().any(|h| h.matches(&parts.host)),
+            Err(Unread::Ambiguous(_)) => self.0.iter().any(HostPattern::is_any),
+            Err(Unread::NotUrl) => false,
+        }
+    }
+
+    /// The patterns, as written (lower case).
+    pub fn patterns(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(HostPattern::as_str)
+    }
+}
+
+/// The patterns one per line, which [`WebHosts::parse`] reads back after
+/// splitting the lines.
+impl std::fmt::Display for WebHosts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (i, p) in self.0.iter().enumerate() {
+            if i > 0 {
+                f.write_str("\n")?;
+            }
+            f.write_str(p.as_str())?;
         }
         Ok(())
     }
@@ -1783,7 +1846,10 @@ fn valid_command(command: &str) -> bool {
             || absolute(Path::new(command))
             // A bare name has no drive (`C:git` is relative to the host's
             // directory on drive C).
-            || (!command.contains(['/', '\\', ':']) && command != "." && command != ".."))
+            || (!command.contains(['/', '\\', ':']) && command != "." && command != "..")
+            // A bundled file of the app's, run where the host put it
+            // (`process.run` of an `asset:/…` program resolves it there).
+            || command.starts_with("asset:/"))
 }
 
 fn validate_path_pattern(path: &str) -> Result<(), String> {
@@ -1946,11 +2012,12 @@ const WINDOW_KINDS: [(&str, crate::desktop::WindowKind); 5] = [
     ("overlay", crate::desktop::WindowKind::Overlay),
 ];
 
-const WINDOW_LEVELS: [(&str, crate::desktop::WindowLevel); 4] = [
+const WINDOW_LEVELS: [(&str, crate::desktop::WindowLevel); 5] = [
     ("normal", crate::desktop::WindowLevel::Normal),
     ("floating", crate::desktop::WindowLevel::Floating),
     ("aboveDock", crate::desktop::WindowLevel::AboveDock),
     ("desktopIcon", crate::desktop::WindowLevel::DesktopIcon),
+    ("desktop", crate::desktop::WindowLevel::Desktop),
 ];
 
 fn window_kind_name(kind: crate::desktop::WindowKind) -> &'static str {
@@ -1984,7 +2051,7 @@ fn windows_grant(grant: &Map<String, Value>) -> Result<WindowsGrant, String> {
         for name in strings(levels, "capabilities.windows.levels")? {
             let Some((_, level)) = WINDOW_LEVELS.iter().find(|(n, _)| *n == name) else {
                 return Err(format!(
-                    "capabilities.windows.levels: unknown level `{name}` (normal, floating, aboveDock or desktopIcon)"
+                    "capabilities.windows.levels: unknown level `{name}` (normal, floating, aboveDock, desktopIcon or desktop)"
                 ));
             };
             out.levels.push(*level);
@@ -2468,6 +2535,18 @@ impl Access {
             || origin.is_some_and(|o| self.allows_runtime_origin() && o.contains(url))
     }
 
+    /// [`Self::allows_webview_with`], narrowed by the web view's own
+    /// `allowNavigation` (`hosts`, none: not narrowed). What a web view's
+    /// backend checks each top-level navigation with.
+    pub fn allows_webview_in(
+        &self,
+        url: &str,
+        origin: Option<&WebOrigin>,
+        hosts: Option<&WebHosts>,
+    ) -> bool {
+        hosts.is_none_or(|h| h.allows(url)) && self.allows_webview_with(url, origin)
+    }
+
     /// Whether a web view's `allowOrigin` may add an origin to the hosts
     /// it may show (`webview.runtimeOrigin`): declared and granted, never
     /// by default.
@@ -2540,8 +2619,8 @@ impl Access {
     }
 
     /// Leaves out of `attributes` what the app's capabilities do not grant
-    /// a window (an ungranted level, click-through without `overlay`) and
-    /// returns their
+    /// a window (an ungranted level, click-through or an exclusive keyboard
+    /// without `overlay`) and returns their
     /// names, for a warning. Without a `windows` grant only the defaults
     /// remain; no window is privileged.
     pub fn deny_window_attributes(
@@ -2567,6 +2646,12 @@ impl Access {
             attributes.pointer_events = None;
             denied.push("pointerEvents");
         }
+        if attributes.layer_keyboard == Some(crate::desktop::WindowLayerKeyboard::Exclusive)
+            && !grant(&|w| w.overlay)
+        {
+            attributes.layer_keyboard = None;
+            denied.push("layerKeyboard");
+        }
         denied
     }
 
@@ -2576,7 +2661,7 @@ impl Access {
     }
 
     /// Whether the app may show the system's share sheet (`Share` of
-    /// `nsh`).
+    /// `nsh-extra`, which checks it).
     pub fn allows_share(&self) -> bool {
         self.each(|c| c.share)
     }
@@ -2749,6 +2834,12 @@ mod tests {
             all.check_window(WindowKind::Normal, &click_through, 0)
                 .is_err()
         );
+        // Through where nothing in it takes the pointer: the same grant.
+        let box_none = WindowAttributes {
+            pointer_events: Some(WindowPointerEvents::BoxNone),
+            ..Default::default()
+        };
+        assert!(all.check_window(WindowKind::Popup, &box_none, 0).is_err());
         // Declared without `windows`: none.
         let declared = |json: &str| Access {
             declared: caps(json),
@@ -2776,6 +2867,11 @@ mod tests {
                 .check_window(WindowKind::Overlay, &click_through, 0)
                 .is_ok()
         );
+        assert!(
+            overlay
+                .check_window(WindowKind::Popup, &box_none, 0)
+                .is_ok()
+        );
         // `set()` keeps what is granted and leaves out the rest.
         let mut asked = WindowAttributes {
             title: Some("Notes".into()),
@@ -2785,6 +2881,26 @@ mod tests {
         assert_eq!(limited.deny_window_attributes(&mut asked), ["level"]);
         assert_eq!(asked.title.as_deref(), Some("Notes"));
         assert_eq!(asked.level, None);
+        // An exclusive keyboard is an overlay's power, and `desktop` names
+        // the wallpaper's level.
+        let keyboard = crate::desktop::WindowLayerKeyboard::Exclusive;
+        let mut grab = WindowAttributes {
+            layer_keyboard: Some(keyboard),
+            ..Default::default()
+        };
+        assert_eq!(limited.deny_window_attributes(&mut grab), ["layerKeyboard"]);
+        assert_eq!(grab.layer_keyboard, None);
+        grab.layer_keyboard = Some(keyboard);
+        assert!(overlay.deny_window_attributes(&mut grab).is_empty());
+        let wallpaper = WindowAttributes {
+            level: Some(WindowLevel::Desktop),
+            ..Default::default()
+        };
+        assert!(
+            declared(r#"{"windows":{"levels":["desktop"]}}"#)
+                .check_window(WindowKind::Normal, &wallpaper, 0)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -3361,6 +3477,39 @@ mod tests {
         ] {
             assert!(WebOrigin::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn allow_navigation_only_narrows_a_web_view() {
+        let access = Access {
+            declared: caps(r#"{ "webview": { "hosts": ["*"] } }"#),
+            granted: None,
+        };
+        let hosts = WebHosts::parse(&["127.0.0.1", "*.localhost"]).unwrap();
+        let ok = |url: &str| access.allows_webview_in(url, None, Some(&hosts));
+        assert!(ok("http://127.0.0.1:8001/"));
+        assert!(ok("http://app.localhost:3000/a"));
+        assert!(ok("blob:http://127.0.0.1:8001/1234"));
+        assert!(!ok("http://127.0.0.1.evil.test:8002/leaked"));
+        assert!(!ok("https://example.com/"));
+        assert!(!ok("http://localhost/"));
+        // Other schemes stay with the app's own rules.
+        assert!(ok("about:blank"));
+        // It never widens what the app grants.
+        let narrow = Access {
+            declared: caps(r#"{ "webview": { "hosts": ["example.com"] } }"#),
+            granted: None,
+        };
+        assert!(!narrow.allows_webview_in("http://127.0.0.1/", None, Some(&hosts)));
+        assert!(narrow.allows_webview_in("https://example.com/", None, None));
+        // An empty list refuses every web page.
+        let none = WebHosts::default();
+        assert!(!access.allows_webview_in("https://example.com/", None, Some(&none)));
+        // Bad patterns do not read; the written form reads back.
+        assert!(WebHosts::parse(&["http://127.0.0.1"]).is_err());
+        let text = hosts.to_string();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(WebHosts::parse(&lines).unwrap(), hosts);
     }
 
     #[test]

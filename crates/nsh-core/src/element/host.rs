@@ -186,23 +186,35 @@ host_element! {
     /// made by `nsh_base::nav_stack`:
     /// UINavigationController on iOS (swipe back, native header), a stack
     /// with a toolbar and predictive back on Android. Its children are its
-    /// [`Screen`]s, bottom to top.
-    Stack
+    /// [`NavPage`]s, bottom to top.
+    NavStack
 }
 
 host_element! {
-    /// One page of a [`Stack`] (`<screen>`, TS: `NavPage` of `nsh/base`),
+    /// One page of a [`NavStack`] (`<screen>`, TS: `NavPage` of `nsh/base`),
     /// made by `nsh_base::nav_page`: its header options and its content (its
     /// children).
-    Screen
+    NavPage
 }
 
 host_element! {
     /// A dialog (`<modal>`, TS: `Dialog` of `nsh/base`), made by
     /// `nsh_base::dialog`: presented while it is in the view, over everything
     /// else; its children are its content.
-    Modal
+    Dialog
 }
+
+/// The old name of [`NavStack`].
+#[deprecated(since = "0.9.0", note = "renamed to `NavStack`")]
+pub type Stack = NavStack;
+
+/// The old name of [`NavPage`].
+#[deprecated(since = "0.9.0", note = "renamed to `NavPage`")]
+pub type Screen = NavPage;
+
+/// The old name of [`Dialog`].
+#[deprecated(since = "0.9.0", note = "renamed to `Dialog`")]
+pub type Modal = Dialog;
 
 host_element! {
     /// A bar over the keyboard (`<inputaccessory>`, TS: `InputAccessoryView`
@@ -244,6 +256,13 @@ host_element! {
 }
 
 host_element! {
+    /// A view whose box a renderer of the app's own draws with the GPU,
+    /// under its children (`<gpuview>`, TS: `gpuView` of `nsh`), made by
+    /// [`gpu_view`] ([`crate::gpu`]).
+    GpuView
+}
+
+host_element! {
     /// Its children on top of the root view it is in (`<overlay>`, TS:
     /// `Overlay` of `nsh`), made by [`overlay`]: the surface, or the dialog
     /// around it; outside its parent's layout and clipping, while it stays
@@ -253,10 +272,11 @@ host_element! {
 
 impl ParentElement for Overlay {}
 impl ParentElement for ShaderView {}
+impl ParentElement for GpuView {}
 impl ParentElement for Scroll {}
-impl ParentElement for Stack {}
-impl ParentElement for Screen {}
-impl ParentElement for Modal {}
+impl ParentElement for NavStack {}
+impl ParentElement for NavPage {}
+impl ParentElement for Dialog {}
 
 /// Only iOS shows input accessories (`InputAccessoryView` in `nsh/ios`
 /// checks the same): elsewhere the bar keeps no content and takes no room.
@@ -309,8 +329,8 @@ pub fn scroll() -> Scroll {
 ///
 /// The core's part of `nsh_base::nav_stack`, which apps use.
 #[doc(hidden)]
-pub fn stack() -> Stack {
-    Stack(ElNode::new(Tag::Stack))
+pub fn stack() -> NavStack {
+    NavStack(ElNode::new(Tag::Stack))
 }
 
 /// A screen of a [`stack`]. What it shows reads its insets below the
@@ -318,11 +338,11 @@ pub fn stack() -> Stack {
 ///
 /// The core's part of `nsh_base::nav_page`, which apps use.
 #[doc(hidden)]
-pub fn screen() -> Screen {
+pub fn screen() -> NavPage {
     let mut node = ElNode::new(Tag::Screen);
     // Its insets come with this event.
     node.handlers.push((EventKind::Insets, Listener::noop()));
-    Screen(node)
+    NavPage(node)
 }
 
 /// A modal presenting its children. Put it in the view to present it (in
@@ -330,11 +350,11 @@ pub fn screen() -> Screen {
 ///
 /// The core's part of `nsh_base::dialog`, which apps use.
 #[doc(hidden)]
-pub fn modal() -> Modal {
+pub fn modal() -> Dialog {
     let mut node = ElNode::new(Tag::Modal);
     // Its insets (`Scope::insets` inside it) come with this event.
     node.handlers.push((EventKind::Insets, Listener::noop()));
-    Modal(node)
+    Dialog(node)
 }
 
 /// A bar shown over the keyboard of the inputs whose
@@ -453,7 +473,7 @@ fn svg_drawing(
                 uri: src.uri.as_str().into(),
                 size: None,
                 scales: crate::ImageScales::NONE,
-                data: None,
+                data: src.data,
             }
             .inline();
             let Some(location) = context.locate(&source) else {
@@ -649,6 +669,14 @@ impl ShaderView {
         self.set(Prop::MaxSampleOffset(offset))
     }
 
+    /// The fraction of the device's pixels per point a `shader_view`'s
+    /// frames are rendered at (above 0, at most 1; 1 by default), stretched
+    /// over the box (`renderScale`): a soft background at half the pixels
+    /// costs the GPU about a quarter. Effects and transitions ignore it.
+    pub fn render_scale(self, scale: impl IntoReactive<f32>) -> Self {
+        self.bind_prop(scale, Prop::ShaderRenderScale)
+    }
+
     /// A transition's value: when it changes, the transition runs (not for
     /// the first one).
     pub fn value(self, value: impl IntoReactive<crate::shader::TransitionKey>) -> Self {
@@ -690,6 +718,14 @@ pub fn video(url: impl IntoReactive<String>) -> Video {
     Video(ElNode::new(Tag::Video)).bind_prop(url, |url: String| {
         Prop::Native(NativeProp::Source(WebSource::Uri(url.into())))
     })
+}
+
+/// A view whose box a renderer of the app's own draws with the GPU, under
+/// its children: give it the renderer with `nsh-gpu`'s `GpuViewExt::renderer`
+/// (or one a UI set registered, [`GpuView::renderer_named`]) and its props
+/// with [`GpuView::prop`]. Without a renderer it draws nothing of its own.
+pub fn gpu_view() -> GpuView {
+    GpuView(ElNode::new(Tag::GpuView))
 }
 
 /// The embedder's native component registered as `name`.
@@ -979,7 +1015,7 @@ impl Scroll {
 
 impl super::Scrollable for Scroll {}
 
-impl Screen {
+impl NavPage {
     fn header_item(mut self, slot: HeaderSlot, key: &'static str, item: impl IntoElement) -> Self {
         let mut node = ElNode::new(Tag::HeaderItem);
         node.key = Some(key.into());
@@ -1006,6 +1042,15 @@ impl Screen {
     pub fn hides_bottom_bar_when_pushed(self, hides: impl IntoReactive<bool>) -> Self {
         self.bind_prop(hides, |v| {
             Prop::Screen(ScreenProp::HidesBottomBarWhenPushed(v))
+        })
+    }
+
+    /// The opaque background in the window's color under the page's content
+    /// (the desktops; on by default). Off, what is under the stack shows
+    /// through the page (TS: `contentBackground`).
+    pub fn content_background(self, content_background: impl IntoReactive<bool>) -> Self {
+        self.bind_prop(content_background, |v| {
+            Prop::Screen(ScreenProp::ContentBackground(v))
         })
     }
 
@@ -1161,6 +1206,29 @@ impl Screen {
         self.bind_prop(items, |items| {
             Prop::Screen(ScreenProp::HeaderRightItems(super::header::register(items)))
         })
+    }
+
+    /// The leading header buttons are UIKit's own (`ios={{ headerLeftItems
+    /// }}`), after the back button when one shows: as
+    /// [`Self::header_right_items`], a non-empty list wins over
+    /// [`Self::header_left_system_item`] / [`Self::header_left_symbol`] and
+    /// leaves the `header_left` view out of the iOS bar.
+    pub fn header_left_items(
+        self,
+        items: impl IntoReactive<Vec<super::header::HeaderItem>>,
+    ) -> Self {
+        self.bind_prop(items, |items| {
+            Prop::Screen(ScreenProp::HeaderLeftItems(super::header::register(items)))
+        })
+    }
+
+    /// The page zooms in from, and back into, the shared element `key`
+    /// showing on the pages below it (`ios={{ zoomTransition }}`: UIKit's
+    /// `preferredTransition = .zoom`, iOS 18+, with its swipe back and
+    /// pinch following the finger). Elsewhere, on older iOS or with no
+    /// such view showing, the page moves with its animation.
+    pub fn ios_zoom_transition(self, key: impl IntoReactive<Option<Arc<str>>>) -> Self {
+        self.bind_prop(key, |k| Prop::Screen(ScreenProp::ZoomTransition(k)))
     }
 
     /// Whether the back button shows (default true).
@@ -1328,6 +1396,34 @@ impl Overlay {
         self.bind_prop(anchor, |a| Prop::Overlay(OverlayProp::Anchor(a)))
     }
 
+    /// Internal (components): places it against `target` when set and mounted,
+    /// otherwise against what `trigger` draws ([`OverlayAnchor::Content`]),
+    /// and treats only `trigger` (not an external `target`) as inside for
+    /// `onPressOutside`.
+    #[doc(hidden)]
+    pub fn anchor_or_trigger(
+        self,
+        target: impl IntoReactive<Option<super::ElementTarget>>,
+        trigger: &super::ElementRef,
+    ) -> Self {
+        let target = target.into_reactive();
+        let fallback = *trigger;
+        let trigger = *trigger;
+        self.bind_prop(
+            move || match target.get().and_then(|t| t.node()) {
+                Some(id) => OverlayAnchor::Node(id),
+                None => fallback
+                    .node()
+                    .map_or(OverlayAnchor::None, OverlayAnchor::Content),
+            },
+            |a| Prop::Overlay(OverlayProp::Anchor(a)),
+        )
+        .bind_prop(
+            move || Some(trigger.node()),
+            |t| Prop::Overlay(OverlayProp::Trigger(t)),
+        )
+    }
+
     /// The side of the anchor it goes on (default below).
     pub fn placement(self, placement: impl IntoReactive<Placement>) -> Self {
         self.bind_prop(placement, |p| Prop::Overlay(OverlayProp::Placement(p)))
@@ -1359,9 +1455,18 @@ impl Overlay {
         )
     }
 
+    /// Internal (components): [`Self::on_press_outside`] leaves it open
+    /// (a `Popover` with `closeOnPressOutside={false}`), so a secondary
+    /// click outside it still opens the menu it asks for.
+    #[doc(hidden)]
+    pub fn stays_open_on_press_outside(self, stays: impl IntoReactive<bool>) -> Self {
+        self.bind_prop(stays, |s| Prop::Overlay(OverlayProp::StaysOpen(s)))
+    }
+
     /// Escape or the Android back button, while it is the top overlay
     /// listening (it takes them from those below, the pages and
-    /// [`super::on_back_press`]).
+    /// [`super::on_back_press`]). A dialog shown above it takes them first:
+    /// it hears them once no dialog is above.
     pub fn on_cancel<M>(self, listener: impl IntoListener<(), M>) -> Self {
         self.listen(EventKind::Cancel, listener.into_listener(), events::unit)
     }
@@ -1370,7 +1475,8 @@ impl Overlay {
     /// anchor (its parent without one) for `delay`, until the pointer
     /// leaves or presses the anchor, on the desktops only, and while the
     /// keyboard focus is on the anchor (or in it, outside an overlay), in
-    /// every idiom, until the focus leaves; Escape hides it. It is placed
+    /// every idiom, until the focus leaves. It binds no key: Escape does
+    /// with it shown what it does without it. It is placed
     /// against the anchor and should not take the pointer
     /// ([`Interactive::pointer_events`] none). [`Self::hint_open`] decides
     /// instead of the pointer.
@@ -1397,9 +1503,9 @@ impl Overlay {
         )
     }
 
-    /// The pointer left or pressed a hint's anchor, the focus left it,
-    /// Escape was pressed or the hint left the view, after it asked to
-    /// show: it asks to hide, with why.
+    /// The pointer left or pressed a hint's anchor, the focus left it or
+    /// the hint left the view, after it asked to show: it asks to hide,
+    /// with why.
     pub fn on_hint_hide<M>(self, listener: impl IntoListener<HintReason, M>) -> Self {
         self.listen(
             EventKind::Dismiss,
@@ -1419,7 +1525,7 @@ impl Overlay {
     }
 }
 
-impl Modal {
+impl Dialog {
     /// How it comes in (default: slides up).
     pub fn animation(self, animation: impl IntoReactive<ModalAnimation>) -> Self {
         self.bind_prop(animation, |animation: ModalAnimation| {
@@ -1488,6 +1594,15 @@ impl Modal {
     /// Swiping a sheet down closes it natively (default true).
     pub fn close_on_swipe(self, close: impl IntoReactive<bool>) -> Self {
         self.bind_prop(close, |v: bool| Prop::Modal(ModalProp::CloseOnSwipe(v)))
+    }
+
+    /// Opening it gives the keyboard focus to its first control (default
+    /// true; desktops and the web, TS: `autoFocus`). With `false` no
+    /// control in it has the focus until Tab moves it in, so a Return or
+    /// Space the user was pressing confirms nothing; Tab still goes round
+    /// inside it, and closing gives the focus back as before.
+    pub fn auto_focus(self, focus: impl IntoReactive<bool>) -> Self {
+        self.bind_prop(focus, |v: bool| Prop::Modal(ModalProp::AutoFocus(v)))
     }
 
     /// The heights an iOS sheet ([`ModalPresentation::PageSheet`] /
@@ -1565,7 +1680,7 @@ impl Modal {
     }
 }
 
-/// An orientation of the screen ([`Modal::supported_orientations`]).
+/// An orientation of the screen ([`Dialog::supported_orientations`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Orientation {
     /// Upright.
@@ -1629,6 +1744,17 @@ impl WebView {
         })
     }
 
+    /// The hosts the web view may show and navigate to, narrower than
+    /// `webview.hosts`: the same host patterns (`*`, `*.example.com`, a host
+    /// name); an empty list refuses every web page
+    /// ([`crate::access::WebHosts`]). The platform refuses any other `http`
+    /// or `https` page before its request is made and reports `on_error`
+    /// with `ERR_ACCESS_DENIED`. It never widens the app's grant.
+    pub fn allow_navigation<S: Into<Arc<str>>>(self, hosts: impl IntoIterator<Item = S>) -> Self {
+        let hosts = hosts.into_iter().map(Into::into).collect();
+        self.set(Prop::Native(NativeProp::AllowNavigation(Some(hosts))))
+    }
+
     /// Runs before each page's own scripts.
     pub fn injected_java_script_before_content(self, script: impl IntoReactive<String>) -> Self {
         self.bind_prop(script, |script: String| {
@@ -1681,12 +1807,13 @@ impl WebView {
     }
 
     /// Serves the page the URLs of `scheme` (`"app-image"` for
-    /// `<img src="app-image:1">`) from the app: `handler` answers each
+    /// `<img src="app-image://img/1">`, the form every platform passes on as
+    /// written) from the app: `handler` answers each
     /// request with bytes and a MIME type
     /// ([`WebResourceRequest::respond`](crate::web_resource::WebResourceRequest::respond)),
     /// now or later and from any thread, and the web engine loads them as
     /// it loads any subresource, with no `data:` URL or script in between
-    /// (iOS and macOS, Linux). The platform calls `handler` on its main
+    /// (iOS and macOS, Linux, Windows). The platform calls `handler` on its main
     /// thread, so it returns at once and leaves slow work to a thread of
     /// its own. Several schemes are several calls; one called again
     /// replaces its handler. `scheme` is a letter followed by letters,
@@ -1826,6 +1953,14 @@ impl WebView {
 }
 
 impl Video {
+    /// An image (a URL or `asset:/` URI) shown while the video loads,
+    /// until its first frame is ready.
+    pub fn poster(self, url: impl IntoReactive<String>) -> Self {
+        self.bind_prop(url, |url: String| {
+            Prop::Native(NativeProp::Poster(Some(url.into())))
+        })
+    }
+
     /// Paused.
     pub fn paused(self, paused: impl IntoReactive<bool>) -> Self {
         self.bind_prop(paused, |paused: bool| {
@@ -1952,6 +2087,53 @@ impl NativeView {
     }
 }
 
+impl GpuView {
+    /// Its renderer (`nsh-gpu` makes the source: `GpuViewExt::renderer`).
+    pub fn source(self, source: crate::gpu::GpuSource) -> Self {
+        self.set(Prop::GpuRenderer(Some(source)))
+    }
+
+    /// The renderer a UI set registered as `name`
+    /// ([`super::Registry::gpu_renderer_source`]), as TSX's `gpuView(name)`
+    /// names it.
+    pub fn renderer_named(self, name: &str) -> Self {
+        self.set(Prop::Component(name.into()))
+    }
+
+    /// Its renderer's prop `name` (any JSON value), handed to the renderer
+    /// before its next frame; a bound one is handed again when it changes.
+    pub fn prop(self, name: &str, value: impl IntoReactive<JsonValue>) -> Self {
+        let name: Arc<str> = name.into();
+        self.bind_prop(value, move |value| {
+            Prop::ComponentProp(name.clone(), Some(value))
+        })
+    }
+
+    /// Binds its renderer's prop `name` to an animated value: the platform
+    /// hands the renderer the value (a number or a color) on every frame it
+    /// changes, with no engine work per frame. A value set with
+    /// [`Self::prop`] under that name waits until the binding goes.
+    pub fn bind_animated_prop(mut self, name: &str, value: &impl super::Animated) -> Self {
+        if let Some(node) = value.animated_node().live() {
+            set(
+                &mut self.0,
+                Prop::ComponentPropBinding(name.into(), Some(node.id())),
+            );
+            self.0.attrs.rare_mut().bound.push(node);
+        }
+        self
+    }
+
+    /// Its renderer emitted an event.
+    pub fn on_native_event<M>(self, listener: impl IntoListener<NativeEvent, M>) -> Self {
+        self.listen(
+            EventKind::NativeEvent,
+            listener.into_listener(),
+            events::native,
+        )
+    }
+}
+
 /// A number in a drawing: a constant, or an animated value the canvas reads
 /// while it draws (it draws again natively as the value moves).
 #[derive(Debug, Clone, PartialEq)]
@@ -1973,6 +2155,12 @@ impl From<f32> for CanvasArg {
 impl From<Points> for CanvasArg {
     fn from(n: Points) -> Self {
         Self(CanvasArgKind::Const(n.0))
+    }
+}
+
+impl From<Point<Points>> for Point<CanvasArg> {
+    fn from(point: Point<Points>) -> Self {
+        point.map(Into::into)
     }
 }
 
@@ -2237,27 +2425,28 @@ impl Painter {
     }
 
     /// A quadratic Bézier curve to `to` (`quadraticCurveTo`).
-    pub fn quadratic_curve_to(self, control: Point<Points>, to: Point<Points>) -> Self {
-        let c = |v: Points| Num::Const(v.0);
-        self.path(PathOp::QuadTo([
-            c(control.x),
-            c(control.y),
-            c(to.x),
-            c(to.y),
-        ]))
+    /// Each coordinate can be a constant or an animated value.
+    pub fn quadratic_curve_to(
+        mut self,
+        control: impl Into<Point<CanvasArg>>,
+        to: impl Into<Point<CanvasArg>>,
+    ) -> Self {
+        let (control, to) = (control.into(), to.into());
+        let coords = [control.x, control.y, to.x, to.y].map(|v| self.num(v));
+        self.path(PathOp::QuadTo(coords))
     }
 
     /// A cubic Bézier curve to `to` (`bezierCurveTo`).
-    pub fn bezier_curve_to(self, c1: Point<Points>, c2: Point<Points>, to: Point<Points>) -> Self {
-        let c = |v: Points| Num::Const(v.0);
-        self.path(PathOp::CubicTo([
-            c(c1.x),
-            c(c1.y),
-            c(c2.x),
-            c(c2.y),
-            c(to.x),
-            c(to.y),
-        ]))
+    /// Each coordinate can be a constant or an animated value.
+    pub fn bezier_curve_to(
+        mut self,
+        c1: impl Into<Point<CanvasArg>>,
+        c2: impl Into<Point<CanvasArg>>,
+        to: impl Into<Point<CanvasArg>>,
+    ) -> Self {
+        let (c1, c2, to) = (c1.into(), c2.into(), to.into());
+        let coords = [c1.x, c1.y, c2.x, c2.y, to.x, to.y].map(|v| self.num(v));
+        self.path(PathOp::CubicTo(coords))
     }
 
     /// A circular arc around (`x`, `y`); angles clockwise from the x axis
@@ -2749,8 +2938,74 @@ mod tests {
             AnimatedValue,
             reactive::{Runtime, create_root, signal},
         },
+        geometry::{point, px},
         shader::{ShaderUniforms, UniformValue},
     };
+
+    #[test]
+    fn curves_accept_point_literals_and_record_constant_coordinates() {
+        use Num::Const;
+
+        let drawing = Painter::new()
+            .quadratic_curve_to(point(px(1.0), px(2.0)), point(px(3.0), px(4.0)))
+            .bezier_curve_to(
+                point(px(5.0), px(6.0)),
+                point(px(7.0), px(8.0)),
+                point(px(9.0), px(10.0)),
+            )
+            .finish();
+
+        assert!(drawing.slots.is_empty());
+        assert_eq!(
+            drawing.ops,
+            [
+                CanvasOp::Path(PathOp::QuadTo([1.0, 2.0, 3.0, 4.0].map(Const))),
+                CanvasOp::Path(PathOp::CubicTo([5.0, 6.0, 7.0, 8.0, 9.0, 10.0].map(Const))),
+            ]
+        );
+    }
+
+    #[test]
+    fn curves_share_animation_slots_across_control_points_and_endpoints() {
+        use Num::{Const, Slot};
+
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let executor = std::rc::Rc::new(super::super::task::Executor::default());
+        let (_owner, (x, y)) = create_root(|| {
+            (
+                AnimatedValue::new(&executor, 10.0),
+                AnimatedValue::new(&executor, 20.0),
+            )
+        });
+        let drawing = Painter::new()
+            .quadratic_curve_to(
+                point(CanvasArg::from(&x), 2.0.into()),
+                point(3.0.into(), CanvasArg::from(&y)),
+            )
+            .bezier_curve_to(
+                point(CanvasArg::from(&y), 6.0.into()),
+                point(7.0.into(), CanvasArg::from(&x)),
+                point(CanvasArg::from(&y), 10.0.into()),
+            )
+            .finish();
+
+        assert_eq!(drawing.slots, [x.node().id(), y.node().id()]);
+        assert_eq!(
+            drawing.ops,
+            [
+                CanvasOp::Path(PathOp::QuadTo([Slot(0), Const(2.0), Const(3.0), Slot(1)])),
+                CanvasOp::Path(PathOp::CubicTo([
+                    Slot(1),
+                    Const(6.0),
+                    Const(7.0),
+                    Slot(0),
+                    Slot(1),
+                    Const(10.0),
+                ])),
+            ]
+        );
+    }
 
     fn uniforms(attrs: &super::super::builder::Attrs) -> ShaderUniforms {
         attrs

@@ -32,6 +32,7 @@
 mod browser;
 
 mod animation;
+mod app_sets;
 mod canvas;
 mod encode;
 mod event;
@@ -99,9 +100,10 @@ thread_local! {
     static KEYMAP: RefCell<Option<std::sync::Arc<Keymap>>> = const { RefCell::new(None) };
     /// The UI sets apps import ([`set_ui_sets`]; by default `nsh/base`).
     static UI_SETS: RefCell<Option<Vec<nsh_core::element::Registry>>> = const { RefCell::new(None) };
-    /// The app's own UI sets their gates added ([`add_ui_set`], [`ui_set!`]),
-    /// served after `nsh/base`'s parts.
-    static APP_SETS: RefCell<Vec<nsh_core::element::Registry>> = const { RefCell::new(Vec::new()) };
+    /// The app's own UI sets their gates added ([`add_ui_set`], [`ui_set!`],
+    /// [`add_ui_set_part`], [`ui_set_part!`]), served after `nsh/base`'s
+    /// parts.
+    static APP_SETS: RefCell<app_sets::AppSets> = const { RefCell::new(app_sets::AppSets::new()) };
     /// What makes the Rust app's root ([`set_root`]), for [`nsh_start_rust`].
     static ROOT: RefCell<Option<Box<dyn Fn() -> nsh_core::element::Root>>> = const { RefCell::new(None) };
     /// What the last [`nsh_compile`] made: the module or the error.
@@ -123,23 +125,46 @@ pub fn set_ui_sets(sets: Vec<Registry>) {
 /// after `nsh/base`'s parts ([`ui_set!`]'s gate calls it). A set added
 /// again replaces nothing: the first stays.
 pub fn add_ui_set(set: Registry) {
+    APP_SETS.with(|s| s.borrow_mut().add(set));
+}
+
+/// Adds part `part` of the app's UI set imported as `specifier` (one
+/// registered in parts, `#[native_module]`), the set's
+/// `index`th, to the apps started from now on ([`ui_set_part!`]'s gate
+/// calls it): `register` registers it into the set of that specifier.
+/// Before the app starts, parts register in `index`
+/// order, whichever order their gates run in; a part added after joins the
+/// running set last, whatever its `index`. A part added again adds
+/// nothing.
+///
+/// Only the code `nsh` generates calls it; it may change.
+#[doc(hidden)]
+pub fn add_ui_set_part(
+    specifier: &'static str,
+    part: &'static str,
+    index: u32,
+    register: fn(&mut Registry),
+) {
     APP_SETS.with(|s| {
-        let mut sets = s.borrow_mut();
-        if !sets.iter().any(|t| t.specifier() == set.specifier()) {
-            sets.push(set);
-        }
+        s.borrow_mut().add_part(specifier, part, index, register);
     });
 }
 
 /// The UI sets engines serve: [`set_ui_sets`]'s, else `nsh/base`'s parts
-/// and the app's sets their gates added ([`add_ui_set`]).
+/// and the app's sets their gates added ([`add_ui_set`]). A Rust app's
+/// runtime (feature `rust-parts`) has no `nsh/base` default: `rust_app!`
+/// sets its sets before the page can start it, and a default would keep
+/// parts of `nsh/base` the app never uses in its module.
 fn ui_sets() -> Vec<Registry> {
     UI_SETS
         .with(|s| s.borrow().clone())
         .map(with_gated_parts)
         .unwrap_or_else(|| {
+            #[cfg(feature = "rust-parts")]
+            let mut sets = Vec::new();
+            #[cfg(not(feature = "rust-parts"))]
             let mut sets = vec![base_set()];
-            APP_SETS.with(|a| sets.extend(a.borrow().iter().cloned()));
+            APP_SETS.with(|a| sets.extend(a.borrow_mut().sets()));
             sets
         })
 }
@@ -289,8 +314,8 @@ pub extern "C" fn nsh_feature_math() {
 
 /// `nsh/base` in the lite runtime (feature `base-full` off): its controls
 /// (the core and the parts split from it), so the larger parts' code stays
-/// out of the module.
-#[cfg(not(feature = "base-full"))]
+/// out of the module. A Rust app's runtime (`rust-parts`) has none.
+#[cfg(not(any(feature = "base-full", feature = "rust-parts")))]
 fn base_set() -> Registry {
     use nsh_base::parts::{self, Part};
     nsh_base::registry_of([
@@ -337,6 +362,30 @@ macro_rules! ui_set {
         #[unsafe(no_mangle)]
         pub extern "C" fn $export() {
             $crate::add_ui_set($set);
+        }
+    };
+}
+
+/// Exports `$export`, the gate of part `$part` of the app's UI set
+/// imported as `$specifier` (`#[native_module]`), the set's
+/// `$index`th: `$register` is the part's function, named on its own so
+/// that the runtime links, and `nsh package` splits off, only its part's
+/// code. `nsh.js` calls it as it calls [`ui_set!`]'s gates; the parts of
+/// one set make up one set ([`add_ui_set_part`]): before the app starts,
+/// parts register in `$index` order; a part added after joins the running
+/// set last, whatever its `$index`. `nsh` names it
+/// `nsh_ui_set_<specifier>__<part>`.
+///
+/// Only the code `nsh` generates uses it; it may change.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! ui_set_part {
+    ($export:ident, $specifier:literal, $part:literal, $index:literal, $register:path) => {
+        /// Adds this part of one of the app's UI sets to the apps started
+        /// from now on.
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $export() {
+            $crate::add_ui_set_part($specifier, $part, $index, $register);
         }
     };
 }
@@ -541,7 +590,7 @@ fn page() -> Environment {
 /// `network()`, from `navigator.onLine` and `navigator.connection`),
 /// `host` (the page answers `nsh/host` calls:
 /// `createPlayer`'s `host`), `screenColor` (the browser has an
-/// `EyeDropper`), `share` (the browser has `navigator.share`) and `shaders` (`false` once a shader view found no
+/// `EyeDropper`) and `shaders` (`false` once a shader view found no
 /// WebGL 2); missing keys keep their value. Called before the app starts
 /// and on every change; the idiom and `host` are the ones at start, as on every
 /// platform. Returns the pump delay.
@@ -652,7 +701,6 @@ pub unsafe extern "C" fn nsh_environment(ptr: *const u8, len: usize) -> f64 {
     }
     env.screen_color = flag("screenColor").unwrap_or(env.screen_color);
     env.clipboard_write_result = flag("clipboardWriteResult").unwrap_or(env.clipboard_write_result);
-    env.share = flag("share").unwrap_or(env.share);
     env.notifications = flag("notifications").unwrap_or(env.notifications);
     env.audio = flag("audio").unwrap_or(env.audio);
     env.shaders = flag("shaders").unwrap_or(env.shaders);
@@ -673,13 +721,14 @@ pub unsafe extern "C" fn nsh_environment(ptr: *const u8, len: usize) -> f64 {
         e.network = env.network;
         e.screen_color = env.screen_color;
         e.clipboard_write_result = env.clipboard_write_result;
-        e.share = env.share;
         e.notifications = env.notifications;
         e.audio = env.audio;
         e.shaders = env.shaders;
         app.control.set_environment(app.environment);
-        // The DOM draws emoji as wide as the pixel ratio makes them.
-        if rescaled && app.text.emoji_measured() {
+        // Text is measured as the DOM draws it (`measureWidth` in
+        // `nsh.js`): a hinted font's widths and emoji change with the
+        // pixel ratio.
+        if rescaled {
             app.text.clear_caches();
             app.control.fonts_changed();
         }
@@ -1128,7 +1177,10 @@ fn flush() {
             for item in &batch.items {
                 app.animation.apply(item);
                 if let MountItem::Keymap(keymap) = item {
-                    let keymap = (!keymap.is_empty()).then(|| keymap.clone());
+                    // A table of typed characters alone (a list's typeahead)
+                    // is matched too.
+                    let used = !keymap.is_empty() || keymap.takes_typed();
+                    let keymap = used.then(|| keymap.clone());
                     KEYMAP.with(|k| *k.borrow_mut() = keymap);
                     continue;
                 }
@@ -1611,7 +1663,8 @@ pub unsafe extern "C" fn nsh_canvas_image(
 }
 
 /// Touches, as JSON `{ phase, time, points: [{ id, target, path, pageX,
-/// pageY, x, y, changed, pointerType, pressure, tiltX, tiltY }] }` (`phase`: 0 start, 1 move, 2 end, 3
+/// pageY, x, y, changed, pointerType, pressure, tiltX, tiltY, eraser, barrel, coalesced: [{
+/// pageX, pageY, pressure, tiltX, tiltY, time }] }] }` (`phase`: 0 start, 1 move, 2 end, 3
 /// cancel).
 ///
 /// # Safety
@@ -1637,38 +1690,60 @@ pub unsafe extern "C" fn nsh_touch(ptr: *const u8, len: usize) -> f64 {
         .map(|points| {
             points
                 .iter()
-                .map(|p| nsh_core::TouchPoint {
-                    id: f(p, "id") as u32,
-                    target: f(p, "target") as u32,
-                    path: p
-                        .get("path")
-                        .and_then(|p| p.as_array())
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|v| v.as_u64())
-                                .map(|v| v as u32)
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                    page: point(Points(f(p, "pageX") as f32), Points(f(p, "pageY") as f32)),
-                    location: point(Points(f(p, "x") as f32), Points(f(p, "y") as f32)),
-                    changed: p.get("changed").and_then(|v| v.as_bool()).unwrap_or(true),
-                    pointer_type: p
-                        .get("pointerType")
-                        .and_then(|v| v.as_str())
-                        .and_then(nsh_core::PointerType::from_name)
-                        .unwrap_or(nsh_core::PointerType::Touch),
-                    pressure: p.get("pressure").and_then(|v| v.as_f64()).map_or_else(
-                        || {
-                            nsh_core::TouchPoint::default_pressure(
-                                phase,
-                                p.get("changed").and_then(|v| v.as_bool()).unwrap_or(true),
-                            )
-                        },
-                        |v| v.clamp(0.0, 1.0) as f32,
-                    ),
-                    tilt_x: f(p, "tiltX") as f32,
-                    tilt_y: f(p, "tiltY") as f32,
+                .map(|p| {
+                    let mut touch = nsh_core::TouchPoint {
+                        id: f(p, "id") as u32,
+                        target: f(p, "target") as u32,
+                        path: p
+                            .get("path")
+                            .and_then(|p| p.as_array())
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|v| v.as_u64())
+                                    .map(|v| v as u32)
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                        page: point(Points(f(p, "pageX") as f32), Points(f(p, "pageY") as f32)),
+                        location: point(Points(f(p, "x") as f32), Points(f(p, "y") as f32)),
+                        changed: p.get("changed").and_then(|v| v.as_bool()).unwrap_or(true),
+                        pointer_type: p
+                            .get("pointerType")
+                            .and_then(|v| v.as_str())
+                            .and_then(nsh_core::PointerType::from_name)
+                            .unwrap_or(nsh_core::PointerType::Touch),
+                        pressure: p.get("pressure").and_then(|v| v.as_f64()).map_or_else(
+                            || {
+                                nsh_core::TouchPoint::default_pressure(
+                                    phase,
+                                    p.get("changed").and_then(|v| v.as_bool()).unwrap_or(true),
+                                )
+                            },
+                            |v| v.clamp(0.0, 1.0) as f32,
+                        ),
+                        tilt_x: f(p, "tiltX") as f32,
+                        tilt_y: f(p, "tiltY") as f32,
+                        coalesced: Vec::new(),
+                        eraser: p.get("eraser").and_then(|v| v.as_bool()).unwrap_or(false),
+                        barrel: p.get("barrel").and_then(|v| v.as_bool()).unwrap_or(false),
+                    };
+                    for c in p
+                        .get("coalesced")
+                        .and_then(|c| c.as_array())
+                        .into_iter()
+                        .flatten()
+                    {
+                        touch.push_coalesced(
+                            point(Points(f(c, "pageX") as f32), Points(f(c, "pageY") as f32)),
+                            c.get("pressure")
+                                .and_then(|v| v.as_f64())
+                                .map_or(touch.pressure, |v| v.clamp(0.0, 1.0) as f32),
+                            f(c, "tiltX") as f32,
+                            f(c, "tiltY") as f32,
+                            f(c, "time"),
+                        );
+                    }
+                    touch
                 })
                 .collect()
         })
@@ -1786,6 +1861,104 @@ pub extern "C" fn nsh_key_command(id: u32) -> f64 {
             ROOT_ID,
             EventKind::KeyCommand,
             EventPayload::Value(PayloadValue::Number(id as f64)),
+        )
+    })
+}
+
+/// The keymap's modifiers of `nsh_key`'s and [`nsh_key_typed`]'s bits: 1
+/// Ctrl, 2 Alt, 4 Shift, 8 Meta, 16 AltGraph (`getModifierState`).
+fn key_modifiers(bits: u32) -> Modifiers {
+    Modifiers {
+        ctrl: bits & 1 != 0,
+        alt: bits & 2 != 0,
+        shift: bits & 4 != 0,
+        cmd: bits & 8 != 0,
+        alt_graph: bits & 16 != 0,
+    }
+}
+
+/// [`nsh_key_typed`]'s answer from `keymap`: the binding of typed
+/// characters `text` fires, -1 for none, -2 for a held key's repeat.
+fn typed_match(
+    keymap: &Keymap,
+    text: &str,
+    modifiers: u32,
+    focus: u32,
+    repeat: bool,
+    apple: bool,
+) -> f64 {
+    let mut key_focus = nsh_core::keymap::KeyFocus::default();
+    key_focus.editing = focus & 1 != 0;
+    key_focus.control = focus & 2 != 0;
+    let found = keymap.find_typed(
+        nsh_core::ROOT_ID,
+        text,
+        key_modifiers(modifiers),
+        key_focus,
+        repeat,
+        apple,
+    );
+    match found {
+        KeyMatch::Fire(id) => id as f64,
+        KeyMatch::Held => -2.0,
+        KeyMatch::None | KeyMatch::Notify(_) => -1.0,
+    }
+}
+
+/// Whether the app's shortcuts take typed characters (a list's typeahead,
+/// [`Keymap::takes_typed`]): 1 when they do, so JS asks [`nsh_key_typed`]
+/// about a printable key no binding took.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsh_key_takes_typed() -> u32 {
+    KEYMAP.with(|k| k.borrow().as_ref().is_some_and(|k| k.takes_typed())) as u32
+}
+
+/// Matches the text a key no binding took types (`KeyboardEvent.key` of a
+/// printable key, in its case and layout; never while an input method
+/// composes) against the app's bindings of typed characters
+/// ([`Keymap::find_typed`]): `modifiers` bits 1 Ctrl, 2 Alt, 4 Shift, 8
+/// Meta, 16 AltGraph, `focus` as [`nsh_key`]'s, `apple` for an Apple
+/// keyboard (Option types characters). Returns the binding that fires, -1
+/// for none (the key goes on) or -2 for a held key's repeat (consumed).
+/// JS reports a firing one with [`nsh_key_typed_command`].
+///
+/// # Safety
+///
+/// `text..text + text_len` is memory from [`nsh_alloc`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsh_key_typed(
+    text: *const u8,
+    text_len: usize,
+    modifiers: u32,
+    focus: u32,
+    repeat: u32,
+    apple: u32,
+) -> f64 {
+    // SAFETY: guaranteed by the caller.
+    let text = unsafe { string(text, text_len) };
+    KEYMAP.with(|k| {
+        k.borrow().as_ref().map_or(-1.0, |k| {
+            typed_match(k, &text, modifiers, focus, repeat != 0, apple != 0)
+        })
+    })
+}
+
+/// Binding `id` of typed characters took `text` ([`nsh_key_typed`]): the
+/// root's `onKeyCommand`, with the id and the text
+/// ([`nsh_core::keymap::typed_payload`]).
+///
+/// # Safety
+///
+/// `text..text + text_len` is memory from [`nsh_alloc`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsh_key_typed_command(id: u32, text: *const u8, text_len: usize) -> f64 {
+    // SAFETY: guaranteed by the caller.
+    let text = unsafe { string(text, text_len) };
+    send(|app| {
+        app.control.dispatch_event(
+            ROOT_ID,
+            EventKind::KeyCommand,
+            nsh_core::keymap::typed_payload(id, &text),
         )
     })
 }
@@ -1964,6 +2137,16 @@ pub extern "C" fn nsh_pull(id: u32, distance: f32) -> f64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn nsh_scroll_ended(id: u32) -> f64 {
     send(|app| app.animation.scroll_ended(id))
+}
+
+/// Registered native component `id` sized itself (`ctx.setSize` in
+/// `nsh.js`): the size its style leaves open.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsh_component_size(id: u32, width: f32, height: f32) -> f64 {
+    send(|app| {
+        app.control
+            .set_component_size(id, Size::new(Points(width), Points(height)))
+    })
 }
 
 /// The user zoomed zoomable scroll view `id` to `scale` (reported before
@@ -2215,3 +2398,29 @@ pub extern "C" fn nsh_set_dark(dark: u32) -> f64 {
 // The TSX runtime exports its own `nsh_part_*` gates (`base_parts!`).
 #[cfg(all(feature = "rust-parts", feature = "base-full"))]
 compile_error!("`rust-parts` is for a Rust app's runtime, without `base-full`");
+
+#[cfg(test)]
+mod typed_key_tests {
+    use nsh_core::keymap::{KeyBinding, Keymap, Keystroke, When};
+
+    use super::typed_match;
+
+    #[test]
+    fn a_printable_key_goes_to_the_bindings_of_typed_characters() {
+        let any = Keystroke::parse_with("a", false).unwrap();
+        let table =
+            Keymap::new(vec![]).with_typed(vec![KeyBinding::new(9, any, When::NotEditing, false)]);
+        // Shift's capital and another layout's letters, in their case.
+        assert_eq!(typed_match(&table, "A", 4, 0, false, false), 9.0);
+        assert_eq!(typed_match(&table, "é", 0, 0, false, false), 9.0);
+        assert_eq!(typed_match(&table, "ж", 0, 0, false, false), 9.0);
+        // AltGr's Ctrl+Alt types; Ctrl+Alt alone does not.
+        assert_eq!(typed_match(&table, "@", 1 | 2 | 16, 0, false, false), 9.0);
+        assert_eq!(typed_match(&table, "@", 1 | 2, 0, false, false), -1.0);
+        // Option types on an Apple keyboard.
+        assert_eq!(typed_match(&table, "ø", 2, 0, false, true), 9.0);
+        // Not while a field edits, nor a held key's repeat.
+        assert_eq!(typed_match(&table, "a", 0, 1, false, false), -1.0);
+        assert_eq!(typed_match(&table, "a", 0, 0, true, false), -2.0);
+    }
+}

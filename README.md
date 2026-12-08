@@ -13,8 +13,11 @@
 
 See [MDRV.md](MDRV.md) for the full log. Highlights:
 
-- Wayland layer-shell overlay windows (compositor-anchored toasts/popups/
-  HUD), verified on Hyprland.
+- Windows on Wayland's layer shell: anchored to any set of the screen's
+  edges (`screenAnchor`), reserving room (`exclusiveZone`), named for the
+  compositor's layer rules (`layerNamespace`), on the top, bottom,
+  background or overlay layer, so a bar, a panel, an on-screen keyboard or a
+  wallpaper can be an app. Verified on Hyprland.
 - `onPanMove` — the continuous drag stream between `onPanStart` and
   `onPanEnd`, targetting the pan's view wherever the pointer goes (a
   Blender-style orbit keeps updating past the viewport's edge).

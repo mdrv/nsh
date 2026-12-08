@@ -16,6 +16,7 @@ import WindowRef from "./window-ref";
 import LinkHover from "./link-hover";
 import HomeDirAccess from "./home-dir-access";
 import LaunchAtLogin from "./launch-at-login";
+import LayerWindow from "./layer-window";
 import ScrollbarHover from "./scrollbar-hover";
 
 const cases: Record<string, () => JSX.Element> = {
@@ -26,6 +27,7 @@ const cases: Record<string, () => JSX.Element> = {
   "window-ref": WindowRef,
   "window-access": WindowAccess,
   "window-props": WindowProps,
+  "layer-window": LayerWindow,
   "tray-click": TrayClick,
   "home-dir-access": HomeDirAccess,
   "launch-at-login": LaunchAtLogin,

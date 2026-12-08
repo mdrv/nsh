@@ -31,6 +31,7 @@ mod file_drop;
 mod file_requests;
 mod fps;
 mod global_shortcut;
+mod gpu;
 #[cfg(test)]
 mod gtk_test;
 mod image;
@@ -46,6 +47,9 @@ mod mount;
 mod native;
 mod navigation;
 mod notifications;
+mod popup;
+mod presenting;
+mod quit_request;
 mod scroll;
 mod selectable_view;
 mod session;
@@ -85,4 +89,5 @@ pub use crate::{
     image::AssetBase,
     links::set_exec_args,
     native::{ComponentContext, ComponentFactory, Components, NativeComponent},
+    presenting::{native_view, presenting_window},
 };

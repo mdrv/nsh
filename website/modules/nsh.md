@@ -6,7 +6,7 @@ order: 2
 
 # nsh
 
-`nsh` is the core module: the reactive API (signals, computed values, effects, context), `mount`, `token`, `setTheme`, the host elements `View`, `Text`, `Scroll` and `Overlay`, [selectable views](#selectable-views), [the safe area and the keyboard](#safe-area-and-keyboard), [animation](#animation), [the device and its environment](#device), [`PanResponder`](#panresponder), the [clipboard](#clipboard), the [photo picker](#picker), the [share sheet](#share), [sound](#sound), [storage](#storage), the [host channel](#host), [keyboard shortcuts](#keymap), [native components and modules](#nativecomponent-and-nativemodule), [accessibility](#accessibility), and the TypeScript types of elements, styles and events. The reactive graph itself runs natively in Rust; reading a signal is a call into the runtime that costs a few nanoseconds, and only your own closures run in the JavaScript interpreter.
+`nsh` is the core module: the reactive API (signals, computed values, effects, context), `mount`, `token`, `setTheme`, the host elements `View`, `Text`, `Scroll` and `Overlay`, [selectable views](#selectable-views), [the safe area and the keyboard](#safe-area-and-keyboard), [animation](#animation), [the device and its environment](#device), [`PanResponder`](#panresponder), the [clipboard](#clipboard), the [photo picker](#picker), [sound](#sound), [storage](#storage), the [host channel](#host), [keyboard shortcuts](#keymap), [native components and modules](#nativecomponent-and-nativemodule), [GPU views](#gpuview), [accessibility](#accessibility), and the TypeScript types of elements, styles and events. The reactive graph itself runs natively in Rust; reading a signal is a call into the runtime that costs a few nanoseconds, and only your own closures run in the JavaScript interpreter.
 
 ```ts
 import { batch, cleanup, computed, context, effect, ErrorBoundary, mount, Overlay, Scroll, signal, split, Text, token, untracked, View } from "nsh";
@@ -327,6 +327,14 @@ brand("#e11d48");
 setTheme(null); // the app's theme again
 ```
 
+## setSnapToWindowMargin
+
+```ts
+function setSnapToWindowMargin(points: number): void;
+```
+
+Sets how far overlays stay from the window's edges: menus and their submenus, popovers, tooltips, hover cards and popups are placed, flipped and shrunk inside the window's safe area minus this margin, so none touches the edge. The default is 8 points; `0` lets them reach the edges. An overlay's own `margin` prop wins. Rust: `set_snap_to_window_margin(px(points))`.
+
 ## appInfo
 
 ```ts
@@ -343,7 +351,9 @@ interface AppInfo {
 
 The app as it was built: its id, name, version and build number, and whether it is a development build. A package
 reports what `nsh package` and `nsh publish` name and version it as, their `--id`, `--name`, `--version` and `--build`
-included, with version `1.0.0` and build `1` where nothing gives them; other builds report `nsh.json`'s `"id"`,
+included, with version `1.0.0` and build `1` where nothing gives them. A signed package reports the id, name, version
+and build of its header, the release the device verified, even when its bundle was built with others (a host app that
+signs an earlier bundle again under a new build number to roll back); other builds report `nsh.json`'s `"id"`,
 `"name"`, `"version"` and `"build"`, `null` where it leaves them out. `nsh run`, `nsh dev`, `nsh test` and `nsh build`
 without `--release` make development builds; `nsh package`, `nsh publish` and `nsh build --release` make release
 builds. It reads the same on every platform and in any module, at its top level too: the build hands the information
@@ -1231,6 +1241,31 @@ What the monitor measured over the last second, read once a second while it meas
 </If>
 ```
 
+### inputModality
+
+```ts
+const inputModality: Accessor<"keyboard" | "pointer" | null>;
+```
+
+What the user last gave the app input with: `"keyboard"` after a key press (a modifier alone does not count), `"pointer"` after a mouse button, a pen or a finger went down, and `null` before any input. It is the input [`focus-visible:`](../docs/tailwind.md) follows. Each input is reported before it acts, so an event handler reads the input that caused its event: a press reads `"pointer"`, the Return or Space that pressed a focused control reads `"keyboard"`. Reactive; it changes when the user switches between the two. Rust: `input_modality() -> Option<InputModality>`.
+
+On phones and tablets a finger is `"pointer"` and a hardware keyboard's keys are `"keyboard"`. Whether an on-screen keyboard's keys count is the platform's (the web counts every `keydown`), so let the choices that depend on it come from presses and keys rather than typing there.
+
+A menu that closes on a choice can give the focus back the way the user came: to the button that opened it when the keyboard chose (the WAI-ARIA menu button pattern), to the field the user works in when a pointer did.
+
+```tsx
+import { inputModality, type InputRef, type ViewRef } from "nsh";
+
+let trigger: ViewRef | undefined;
+let field: InputRef | undefined;
+
+const choose = (item: string) => {
+  apply(item);
+  if (inputModality() === "keyboard") trigger?.focus();
+  else field?.focus();
+};
+```
+
 ### shadersAvailable
 
 ```ts
@@ -1602,14 +1637,14 @@ For a pan the platform recognizes, `TouchClaim::on_pan(PanActivation::horizontal
 
 ## Clipboard
 
-The clipboard API reads and writes the system clipboard: text everywhere (`UIPasteboard` on iOS, `ClipboardManager` on Android, `NSPasteboard`, GDK and the Win32 clipboard on desktops, `navigator.clipboard` on the web), images on iOS, the desktops and the web, and the files copied in a file manager on the desktops and Mac Catalyst. Rust code calls the functions of `nsh_core::prelude` (`set_clipboard`, `clipboard_string`, ...); TSX imports `Clipboard` from `nsh`.
+The clipboard API reads and writes the system clipboard: text everywhere (`UIPasteboard` on iOS, `ClipboardManager` on Android, `NSPasteboard`, GDK and the Win32 clipboard on desktops, `navigator.clipboard` on the web), images on iOS, the desktops and the web, and the files copied in a file manager on the desktops and Mac Catalyst. Rust code calls the functions of `nsh_core::prelude` (`set_clipboard_text`, `clipboard_text`, ...); TSX imports `Clipboard` from `nsh`.
 
 ```tsx tabs
 import { Clipboard } from "nsh";
 ```
 
 ```rust tabs
-use nsh_core::prelude::*; // set_clipboard, clipboard_string, clipboard_image, ...
+use nsh_core::prelude::*; // set_clipboard_text, clipboard_text, clipboard_image, ...
 use nsh_core::element::ClipboardImage;
 ```
 
@@ -1640,10 +1675,10 @@ interface ClipboardImage {
 
 | TS | Rust (`nsh_core::prelude`) |
 |---|---|
-| `await Clipboard.writeText(text)` | `set_clipboard(text).await -> ClipboardWrite` |
+| `await Clipboard.writeText(text)` | `set_clipboard_text(text).await -> ClipboardWrite` |
 | `await Clipboard.write({ text, html })` | `set_clipboard_item(item).await -> ClipboardWrite` (a `ClipboardItem`) |
-| `await Clipboard.readText()` | `clipboard_string().await -> String` |
-| `await Clipboard.hasText()` | `clipboard_has_string().await -> bool` |
+| `await Clipboard.readText()` | `clipboard_text().await -> String` |
+| `await Clipboard.hasText()` | `clipboard_has_text().await -> bool` |
 | `await Clipboard.writeImage(src)` | `set_clipboard_image(src)` |
 | `await Clipboard.readImage()` | `clipboard_image().await -> Option<ClipboardImage>` |
 | `await Clipboard.hasImage()` | `clipboard_has_image().await -> bool` |
@@ -1663,7 +1698,7 @@ The user can also copy from a [selectable text](../elements/text.md) themselves;
 writeText(text: string): Promise<ClipboardWrite>;
 ```
 
-Puts `text` on the clipboard, replacing what was there. Rust: `set_clipboard(text)`.
+Puts `text` on the clipboard, replacing what was there. Rust: `set_clipboard_text(text)`.
 
 It resolves to what became of the write: `"written"` when the system clipboard took it (Windows, macOS, the web),
 `"failed"` when it refused it (another app holds the clipboard, the browser declined), and `"requested"` where the
@@ -1695,7 +1730,7 @@ fn copy_button(code: Signal<String>) -> impl IntoElement {
     view()
         .role(AccessibilityRole::Button)
         .on_press(move || {
-            set_clipboard(code.get());
+            set_clipboard_text(code.get());
             copied.set(true);
         })
         .child(text(move || if copied.get() { "Copied" } else { "Copy" }))
@@ -1744,7 +1779,7 @@ set_clipboard_item(item);
 readText(): Promise<string>;
 ```
 
-Resolves with the clipboard's text, or `""` when it holds none. Rust: `clipboard_string()`. On iOS, reading the clipboard can show the system's paste notice ("App pasted from …"), and on Android 10 and later only the app in the foreground can read it. Read it when the user asks to paste, not on every screen.
+Resolves with the clipboard's text, or `""` when it holds none. Rust: `clipboard_text()`. On iOS, reading the clipboard can show the system's paste notice ("App pasted from …"), and on Android 10 and later only the app in the foreground can read it. Read it when the user asks to paste, not on every screen.
 
 ```tsx tabs
 const pasted = await Clipboard.readText();
@@ -1753,7 +1788,7 @@ if (pasted) code.set(pasted.trim());
 
 ```rust tabs
 spawn(async move {
-    let pasted = clipboard_string().await;
+    let pasted = clipboard_text().await;
     if !pasted.is_empty() {
         code.set(pasted.trim().to_string());
     }
@@ -1766,7 +1801,7 @@ spawn(async move {
 hasText(): Promise<boolean>;
 ```
 
-Resolves with whether the clipboard holds text, without reading it: no paste notice on iOS. Rust: `clipboard_has_string()`. Use it to decide whether to show a Paste button. On the web, browsers only tell by reading, so it may ask the user for permission.
+Resolves with whether the clipboard holds text, without reading it: no paste notice on iOS. Rust: `clipboard_has_text()`. Use it to decide whether to show a Paste button. On the web, browsers only tell by reading, so it may ask the user for permission.
 
 ```tsx tabs
 const canPaste = signal(false);
@@ -1775,7 +1810,7 @@ Clipboard.hasText().then((has) => canPaste.set(has));
 
 ```rust tabs
 let can_paste = signal(false);
-spawn(async move { can_paste.set(clipboard_has_string().await) });
+spawn(async move { can_paste.set(clipboard_has_text().await) });
 ```
 
 ### Clipboard.readImage
@@ -1870,7 +1905,7 @@ on_key_with("mod+v", KeyOptions { when: When::Always, ..KeyOptions::default() },
         if clipboard_has_image().await {
             paste().await;
         } else {
-            insert_text(&clipboard_string().await);
+            insert_text(&clipboard_text().await);
         }
     });
 });
@@ -2172,175 +2207,6 @@ and without a handler a pick is cancelled. See [Testing](../docs/testing-and-tra
 > `"picker"` and `resource` `""`. In Rust, `pick_images` and `pick_files` answer no files and the refusal is logged. See
 > [Sandbox and capabilities](../docs/sandbox-and-capabilities.md).
 
-## Share
-
-The share API hands text, a link or local files to the system's share sheet, where the user sends them on: to another
-app, a message, a mail, AirDrop or a saved file. On iOS it is `UIActivityViewController`, on Android the chooser of
-`Intent.ACTION_SEND`, on macOS the share menu (`NSSharingServicePicker`) and in a browser `navigator.share`. Rust code
-calls `share` of `nsh_core::prelude`; TSX imports `Share` from `nsh`.
-
-```tsx tabs
-import { Share, type ShareResult } from "nsh";
-```
-
-```rust tabs
-use nsh_core::share::{ShareAction, ShareRequest};
-use nsh_core::prelude::*; // share, share_available
-```
-
-```ts
-const Share: {
-  available(): Promise<boolean>;
-  show(content: ShareContent): Promise<ShareResult>;
-};
-
-interface ShareContent {
-  title?: string; // the subject (a mail's subject line) and the sheet's title where it has one
-  text?: string;
-  url?: string; // a link: http(s), mailto, an app's own scheme
-  files?: string[]; // local files by absolute path (up to 100)
-  anchor?: ViewRef; // the view the sheet points at where it is a popover (iPad, macOS)
-}
-
-interface ShareResult {
-  action: "shared" | "dismissed";
-  target: string | null; // what the user shared with, as the platform names it
-}
-```
-
-| TS | Rust |
-|---|---|
-| `await Share.available()` | `share_available().await -> bool` |
-| `await Share.show(content)` | `share(request).await -> Result<ShareOutcome, ShareError>` |
-| `title`, `text`, `url`, `files` | `ShareRequest::new().title(..).text(..).url(..).file(..)` |
-| `anchor` | `.anchor(&element_ref)` |
-| `result.action`, `.target` | `outcome.action` (`ShareAction`), `outcome.target` |
-| `error.code` | `error.code` |
-
-### Share.show
-
-```ts
-show(content: ShareContent): Promise<ShareResult>;
-```
-
-Shows the share sheet and resolves with what the user did: `"shared"` with the `target` the user shared with (an
-activity type on iOS, an app's package on Android, a service's title on macOS, `null` where the platform does not say),
-or `"dismissed"` when the user closed the sheet. A dismissal is the user's answer, not a failure. Rust: `share(request)`,
-an answer to await in a task (`spawn`, or an `async` module function).
-
-`"shared"` says as much as the platform knows:
-
-| Platform | `"shared"` means |
-|---|---|
-| iOS | The target finished sharing (a cancelled mail or message is `"dismissed"`) |
-| macOS | The service reported that it finished, or it reported nothing and the user came back to the window the menu opened from (after copying or adding to a list, and also with a mail draft still open); a service that reports a cancel is `"dismissed"`, and so is one that reports nothing while the user stays away for ten minutes |
-| Android | The user chose an app; Android tells nothing of what the app does next |
-| Web | `navigator.share` resolved |
-
-`show` never throws; every failure rejects the promise:
-
-- content with none of `text`, `url` and `files` (empty text counts as none), or a URL that does not parse or that runs
-  code (`javascript:`) or names a local file (`file:`; share it as `files`): a `TypeError`;
-- more than 100 files, text or a title past 1 MiB, or a URL past 16 KiB: a `RangeError`;
-- a file the app's `capabilities.fs.read` does not grant: `ERR_ACCESS_DENIED`, and a file that does not exist: `ENOENT`;
-- a share where the platform has no share sheet, or of content it does not share (a file outside an Android app's own
-  storage, files in a browser, a browser that does not allow sharing here or still shows an earlier share's sheet): an
-  `Error` whose `code` is `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`. `Share.available()` tells beforehand where the platform has no sheet.
-
-A `show` while a sheet is open resolves the earlier promise `"dismissed"` at once. On iOS and macOS the new sheet takes
-the earlier one's place; on Android and the web the earlier sheet stays until the user closes it, and a browser
-refuses the new share while it is open. On an iPad and on macOS the sheet is a popover: give `anchor` the view that opened it (the share button,
-in a page, a header, a dialog or another window), and without one it shows at the middle of the window.
-
-On iOS the sheet offers saving an image to Photos when the app says why it adds to the photo library:
-`NSPhotoLibraryAddUsageDescription` in `ios.infoPlist` ([Info.plist keys](../docs/packaging.md#infoplist-keys-and-entitlements)).
-
-A trip planner shares a trip from its share button:
-
-```tsx tabs
-import { Share, Text, View, type ViewRef } from "nsh";
-
-function ShareButton(props: { trip: string }) {
-  let button: ViewRef | undefined;
-  const share = async () => {
-    try {
-      const { action } = await Share.show({
-        title: "Weekend in Kyoto",
-        url: `https://example.com/trips/${props.trip}`,
-        anchor: button,
-      });
-      if (action === "shared") console.log("shared");
-    } catch (e) {
-      console.warn("cannot share", e);
-    }
-  };
-  return (
-    <View ref={button} role="button" accessibilityLabel="Share" onPress={share}>
-      <Text>Share</Text>
-    </View>
-  );
-}
-```
-
-```rust tabs
-use nsh_core::prelude::*;
-use nsh_core::share::{ShareAction, ShareRequest};
-
-fn share_button(trip: &'static str) -> impl IntoElement {
-    let button = element_ref();
-    view()
-        .element_ref(&button)
-        .role(AccessibilityRole::Button)
-        .accessibility_label("Share")
-        .on_press(move || {
-            let request = ShareRequest::new()
-                .title("Weekend in Kyoto")
-                .url(format!("https://example.com/trips/{trip}"))
-                .anchor(&button);
-            let shared = share(request);
-            spawn(async move {
-                match shared.await {
-                    Ok(outcome) if outcome.action == ShareAction::Shared => log::info!("shared"),
-                    Ok(_) => {}
-                    Err(error) => log::warn!("cannot share: {error}"),
-                }
-            });
-        })
-        .child(text("Share"))
-}
-```
-
-| Platform | Share sheet | Files |
-|---|---|---|
-| iOS | `UIActivityViewController`; a popover on an iPad | Any file the app reads |
-| Android | The chooser of `ACTION_SEND` (`ACTION_SEND_MULTIPLE` for several files) | Files in the app's own storage (`process.dataDir`, the cache), as `content:` URIs |
-| macOS | The share menu, `NSSharingServicePicker` | Any file the app reads |
-| Web | `navigator.share`, where the browser has it and the page allows `web-share` | Text and links |
-
-On Windows, Linux and in GPUI windows, `Share.available()` resolves `false` and `show` rejects with
-`ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`, so the app can offer another way (copying the link, say).
-
-### Share.available
-
-```ts
-available(): Promise<boolean>;
-```
-
-Whether `show` can show a share sheet here: the platform has one and the app's capabilities grant it. An app shows its
-share button by it. Rust: `share_available()`.
-
-### Tests
-
-`nsh test` answers shares in headless runs: `app.onShare({ action, target })` sets the answer (`"dismissed"` until one
-is set) and makes `Share.available()` true, and `app.shares()` returns what the app shared (`{ title, text, url, files }`).
-See [Testing](../docs/testing-and-trace.md).
-
-> [!NOTE]
-> When your app declares `capabilities` in `nsh.json`, the share sheet must be granted with `"share": true`, and each
-> shared file must also be readable by `fs.read`. Without the grant `Share.available()` resolves `false` and `show`
-> rejects with an `Error` whose `code` is `"ERR_ACCESS_DENIED"`, `permission` `"share"` and `resource` `""`. See
-> [Sandbox and capabilities](../docs/sandbox-and-capabilities.md).
-
 ## Notifications
 
 `Notifications` shows system notifications and sets the app's icon badge, the Dock's on macOS. Ask for the permission
@@ -2428,6 +2294,9 @@ notifications and those other native code scheduled go to the handler Rust code 
 `press`. On Linux a press reaches
 only the running app: one left on screen after the app exits does nothing.
 
+On Windows, pressing a notification brings a focusable app window to the foreground, preferring an unminimized window and restoring a minimized one if none is open on screen.
+Hidden windows stay hidden, and the app still receives `press` when there is no window to activate.
+
 ### Notifications.permission
 
 `permission()` answers without asking, `requestPermission()` shows the system's prompt the first time. Both resolve with
@@ -2457,7 +2326,30 @@ UrlScheme.on("open", ({ url }) => {
 `open` reports every link the system hands the app, at launch and while it runs. A link that comes while nothing
 listens, the one that launched the app included, waits for the next listener (up to 16, the oldest dropped), so listen
 when the app starts or once the screen that handles links is ready. Rust code awaits `next_url_scheme_open()` of
-`nsh_core::prelude`; a Rust app's generated code passes its schemes to its root (`Root::url_schemes`).
+`nsh_core::prelude`; every call waiting when a link comes gets it. A task that called it listens for as long as it
+lives: its next call first gets the links that came since its last one (the last 16 at most), so a loop hears every
+link, even those that came while it handled the one before. Await it in a loop, or in a task that ends once it stops
+listening; a task that calls it again much later gets every link that came meanwhile. A listener that starts later does
+not get the links that came before it, except those that came while nothing listened. A Rust app's generated code
+passes its schemes to its root (`Root::url_schemes`).
+
+A native module that waits for one link, such as a sign-in session waiting for the provider to redirect back to
+`myapp://signed-in`, awaits `next_url_scheme_open_for("myapp")` instead. While it waits, the next link of that scheme
+goes to it alone: `open` listeners and `next_url_scheme_open()` do not hear it, and `url()` does not change. Links of
+other schemes, and the scheme's links before and after the wait, reach the app as usual. Call it before opening the
+page that will send the link back, since the wait starts with the call; dropping its answer ends the wait. The wait
+takes every link of the scheme, so give callbacks a scheme of the app's own: waiting for `https` would take all of the
+app's web links meanwhile.
+
+```rust
+use nsh_core::prelude::*;
+
+spawn(async {
+    let callback = next_url_scheme_open_for("myapp");
+    open_url("https://accounts.example.com/authorize?...").await;
+    let url = callback.await; // myapp://signed-in?code=...
+});
+```
 
 A link is input from outside the app: any page or app can open `myapp://` with any path and query. Check what a
 link asks for before acting on it (an id that exists, an action the user confirms), as for any other input. NSH only
@@ -3211,6 +3103,9 @@ const keymap: {
   bind(keystroke: string, handler: (e: { keystroke: string }) => void, options?: KeyBindingOptions): () => void;
   bind(bindings: Record<string, (e: { keystroke: string }) => void>, options?: KeyBindingOptions): () => void;
   label(keystroke: string): string;
+  bind(keystroke: string, action: string | null, options?: { context?: string }): void;
+  load(table: string | KeymapSection[]): void;
+  onAction(name: string, handler: (e: ActionEvent) => void): () => void;
 };
 
 interface KeyBindingOptions {
@@ -3233,6 +3128,39 @@ interface KeyBindingOptions {
 A binding made inside a `<Window>` is window-scoped: it fires only while that window has the focus. A binding made in the app root is app-wide; `scope: "app"` makes that explicit, and `scope: "window"` in the app root is an error (there is no window to scope to). A Rust binding lives as long as the component (the owner) that made it; the handler gets the keystroke as written.
 
 Shortcuts work on macOS, Windows, Linux and in browsers (the browser's own keys, such as Ctrl+T or Cmd+W, never reach the page), and on iOS and Android with a hardware keyboard: an iPad's, a Mac's running an iPad app, a tablet's or a Chromebook's, the simulator's and the emulator's. The same code runs everywhere; without a keyboard, no key fires the bindings.
+
+### Actions and the JSON keymap
+
+An **action** is a named command, `namespace::Name` (`editor::Rename`, `menu::SelectNext`). The keymap maps keystrokes to actions, and the code that does the work handles the action, not the key. Users and apps can then change a key without touching that code.
+
+```tsx
+import { keymap } from "nsh";
+
+keymap.load([
+  { bindings: { "mod+k": "workspace::Search" } },
+  { context: "Editor", bindings: { "mod+shift+r": "editor::Rename", "mod+]": ["editor::Indent", { levels: 1 }] } },
+]);
+keymap.onAction("workspace::Search", () => openSearch());
+keymap.onAction("editor::Indent", (e) => indent(e.args.levels));
+
+keymap.bind("mod+p", "workspace::Search");  // rebind
+keymap.bind("mod+shift+r", null, { context: "Editor" }); // unbind
+```
+
+| TS | Rust (`nsh_core::actions`) |
+|---|---|
+| `keymap.load(table)` | `ActionKeymap::load_json(json)` |
+| `keymap.bind(keystroke, action \| null, { context })` | `ActionKeymap::bind(keystroke, Some(Action::new(name)?) / None, context)` |
+| `keymap.onAction(name, handler)` | — (handlers on components come with the component migration) |
+
+- **Defaults per platform.** The keymap starts with the platform's table (macOS, Windows, Linux; iOS follows macOS, Android follows Linux, a browser follows the OS it runs on). Redo, for example, is `cmd+shift+z` on macOS, `ctrl+y` on Windows (which also accepts `ctrl+shift+z`) and `ctrl+shift+z` on Linux. `ActionKeymap::defaults(os, apple_keyboard)` gives it in Rust. [`defaults.matrix`](https://github.com/longbridge/nsh/blob/main/crates/nsh-core/src/actions/defaults.matrix) lists every default action with its keys on the three platforms side by side.
+- **Built-in contexts.** The default tables cover every built-in component: `Editor` (and `Editor && completing`), `TextField`, `RichEditor`, `Slider`, `NumberInput`, `TimeField`, `Tabs`, `Select`, `Combobox`, `Listbox`, `Tree`, `DataTable`, `Calendar`, `EmojiPicker`, `Menu`, `MenuBar`, `CommandPalette`, and `Dialog`, `Popover`, `Sheet`, `Tooltip` (Escape is `overlay::Dismiss`, so it can be unbound per context). Each platform keeps its own conventions: macOS uses Command and arrow combinations (`cmd+left` for line start, `ctrl+cmd+e` for rename) and no function keys; Windows and Linux use `home`, `ctrl+home`, `f2` and `f12`.
+- **Overrides.** Tables load in order. The same keystroke in the same context, loaded later, rebinds it; `null` unbinds it.
+- **Contexts.** A section's `context` is a predicate tested against the key contexts of the focused element and its ancestors, innermost first: a name (`Editor`), `!`, `&&`, `||`, `key == value`, `key != value` and parentheses. The innermost context with a binding of the keystroke decides, even when it unbinds it; bindings without a context belong to the root and come last.
+- **Arguments.** An action is its name or `[name, args]`; the handler gets `{ action, args, keystroke }`.
+
+> [!NOTE]
+> Elements do not carry key contexts yet, so only root bindings (no `context`) fire at runtime for now. Context bindings already load, override and resolve (`ActionKeymap::resolve`), and the built-in components move to them next.
 
 ### keymap.bind
 
@@ -3648,6 +3576,83 @@ nsh_platform_gpui::set_ui_sets(vec![nsh_base::registry(), trading]);
 
 > [!NOTE]
 > Props, events and command arguments cross to the native side as JSON. Registered components and functions are the host app's own code: NSH's [sandbox limits and capabilities](../docs/sandbox-and-capabilities.md) do not apply to what they do.
+
+## gpuView
+
+`gpuView` gives you a component whose box your own Rust code draws with [wgpu](https://wgpu.rs), on every frame it needs one: a drawing of hundreds of thousands of lines, a 3D model, a simulation, at the display's rate. The renderer runs on a render thread, never in JS and never on the main thread, and its frames are shown under the view's children like a background, clipped to its rounded corners, scrolled and overlapped like any view.
+
+```ts
+function gpuView<P extends object = {}, E extends object = {}>(
+  name: string,
+  spec: NativeComponentSpec<P, E>,
+): (props: GpuViewProps<P, E>) => JSX.Element;
+
+type GpuViewProps<P, E> = ViewProps & P & NativeEventHandlers<E>;
+```
+
+`name` is a renderer your app's Rust crate registers; `spec` lists its props and events as [`nativeComponent`](#nativecomponent)'s does. Each prop is sent to the renderer when it changes, and a prop bound to an animated value moves it on every frame without JS. Children are drawn over the renderer's frame.
+
+The renderer implements `GpuRenderer` from the `nsh-gpu` crate, which re-exports `wgpu`. It builds its pipelines once in `prepare`, takes its props in `set_prop`, and encodes a frame into `frame.target()` in `render`. A frame is rendered when a prop, the view's size or its scale changed, and on every display frame while `animating()` returns `true`. `frame.emit(name, data)` sends an event: `pick` reaches `onPick`.
+
+```tsx tabs
+import { gpuView } from "nsh";
+
+const Spinner = gpuView<{ speed: number }, { pick: { x: number; y: number } }>("app/spinner", {
+  props: ["speed"],
+  events: ["pick"],
+});
+
+<Spinner speed={2} onPick={(e) => console.log(e.x, e.y)} style={{ height: 240, borderRadius: 12 }} />;
+```
+
+```rust tabs
+use nsh_core::{JsonValue, prelude::*};
+use nsh_gpu::{GpuFrame, GpuRegistry, GpuRenderer, wgpu};
+
+#[derive(Default)]
+struct Spinner {
+    speed: f64,
+}
+
+impl GpuRenderer for Spinner {
+    fn set_prop(&mut self, name: &str, value: Option<&JsonValue>) {
+        if name == "speed" {
+            self.speed = value.and_then(JsonValue::as_f64).unwrap_or(1.0);
+        }
+    }
+
+    fn animating(&self) -> bool {
+        true
+    }
+
+    fn render(&mut self, frame: &mut GpuFrame<'_>) {
+        let t = frame.time().as_secs_f64() * self.speed;
+        let target = frame.target().clone();
+        frame.encoder().begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color { r: t.sin() * 0.5 + 0.5, g: 0.3, b: 0.6, a: 1.0 }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+    }
+}
+
+#[native_module("app/scenes")]
+fn scenes(registry: &mut Registry) {
+    registry.gpu_renderer("app/spinner", Spinner::default);
+}
+```
+
+Rust UI places one with `gpu_view().renderer(Spinner::default)` (or `.renderer_named("app/spinner")`), sets props with `.prop(name, value)`, binds them with `.bind_animated_prop(name, &value)` and hears events with `.on_native_event(…)`.
+
+The frame is `frame.width()` × `frame.height()` pixels of `frame.format()`, 8-bit RGBA or BGRA: clear it first, and write sRGB-encoded colors with premultiplied alpha, as CSS colors. The device is shared by the views of a window: a high-performance GPU, with all of its features and limits. Where no GPU is available, or nothing is registered under `name`, the view draws only its own style and children. GPU views draw on Linux, macOS and iOS today; the other platforms show their style and children while their support lands.
 
 ## Accessibility
 

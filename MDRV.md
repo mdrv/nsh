@@ -24,6 +24,91 @@ patch set stabilizes, in the mdrv-gpui style `mdrv-nsh-<version>`).
 
 ## Sync history
 
+**2026-12-04: merged upstream/main (the v0.8.1 line, 256 commits).**
+Merged on a topic branch (`sync-v0.8.1`, in a worktree under `target/`,
+with no target directory of its own), then fast-forwarded into
+`linux+android` once the checks below had passed. The target is
+upstream's main of that day (cf8b2f4c9, v0.8.0-305), not the `v0.8.1`
+tag: the tag is on `release/0.8`, a branch of cherry-picks, and main
+holds every change of it (103 of the release branch's commits are
+patch-identical on main, five of the other six are there under their
+own titles, and the last is the version bump) and 195 later ones. One
+conflict, in `nsh-engine/src/lib.rs`: the fork's `Message::WindowOrigin`
+arm and upstream's four new overlay arms (`RootOverlayArea`,
+`RootOverlayRoom`, `OverlayPlaced`) were added at one spot; both are
+kept, upstream's first.
+
+Every patch survived. Checked line by line: of what the fork had added
+since the previous base, 1,425 non-blank lines in 37 files, none is
+missing from the merged tree. PanMove still closes `EventKind`
+(`PAN_MOVE = 96` in `Native.java`; the order test is green), the
+`layer::sync` call is at `window.rs:1127`, and the fork differs from
+upstream in 37 files: 20 under core, engine, base and the Linux
+platform; a `WindowLevel::Desktop` arm in the macOS, Windows and GPUI
+crates (in a `match` that still covers the enum's five variants) and
+`PAN_MOVE` in Android's `Native.java`; the rest are the docs, five
+compat cases, `README.md`, `Cargo.toml`, `Cargo.lock` and this file.
+
+What the merge moved under the patches: upstream's "overlay: Show
+every anchored overlay past its window on the desktops" (#3985) draws
+an anchored overlay that does not fit its window in a popup of its own
+(`nsh-platform-linux/src/popup.rs`; an `xdg_popup` on Wayland). It
+places after the fork's cross-window translation in `overlay_origin`,
+so the anchor a popup is placed by is the translated one, and the core
+test of that still holds. In the bar it shows: the strip's tooltips,
+which flipped below the strip, now paint above it over the window
+beneath, and hide when the pointer leaves; and the headless title test
+of the bar read the screen before the fake compositor's answer landed
+(it waits for it now, mdrv-nsh-shell `462617e`). It does not retire the
+cross-window patch: there the overlay still belongs to the window its
+anchor is in. Upstream also moved the motion controller's `leave` into
+`pointer_left` (`input.rs`), which clears what `79e238bcc`'s arm
+clears: see that patch and _Considered, not patched_.
+
+Verified: `cargo build -p nsh-cli`, `cargo check --workspace` and
+`cargo clippy --workspace --all-targets` (one warning, upstream's own,
+in `nsh-core`'s tests); the tests of `nsh-core` (2,199), `nsh-base`
+(`--features emoji-picker --test base`: 1,381), `nsh-engine` (83, and
+506 with `--features websocket`), `nsh-cli` (561), `nsh-dev` (44) and
+`nsh-platform-linux` (298, without a display, as upstream's CI runs
+them), the fork's own three among them; `nsh test
+examples/counter/App.tsx --trace` at 56 ops, 50 mount items and 15
+nodes, the counts of `docs/dev/performance.md`; clippy for
+`wasm32-unknown-unknown` (`nsh-platform-web`) and the gpui workspace;
+and the bar on Hyprland: the strip at `y = 1044` under the open
+keyboard, a key washed by a pointer that enters and cleared when it
+leaves, a strip tooltip shown and hidden, the control card and the
+picker. Built in release, the bar idles as the 0.1.1 package does
+(0.95–1.00% of a core against 0.85–1.00%, 20 s each, pointer off the
+bar; a debug build of the same tree idles at 2.55%).
+
+Not run: the other desktops and Android (no device here; the fork's
+change in each is the one arm or constant above), `cargo xtask compat`
+(the checker's checkout is three commits behind, with its uncommitted
+pan patch as told below), `examples/bench/jank/jank.py`, and a hover
+that moves within one surface: on this Hyprland session a warped
+pointer's motion reaches a client only when it changes surface (a
+plain GTK4 program behaves the same), so that one takes the hand. The
+tests want a `TMPDIR` outside every Cargo workspace (inside one, cargo
+finds the workspace above a test's own project), and no `xvfb-run`
+exists on this machine.
+
+**2026-12-02: merged upstream/main (the v0.8.0 line, 444 commits).**
+Six conflicts, all small. `README.md` again (kept the fork banner). The
+desktop and capabilities docs, English and zh-CN (four files): upstream
+grew `pointerEvents: "box-none"` on the same rows the fork documents the
+layer shell on — both kept, upstream's row wording first. New:
+`Native.java` — upstream removed the `Share` and `AuthSession` event
+kinds and renumbered the Java opcodes to 90–95; the fork's `PAN_MOVE`
+follows them as **96**, matching the merged `EventKind::ALL`, where
+PanMove sits at index 96 (the events macro in `nsh-core/src/ops.rs`
+defines the order; `kind_from` reads Java's number as an index). The
+three patches survived: the pan-move patch is PanMove-last again, the
+layer patch's `layer::sync` call moved to `window.rs:1100`, and the docs
+note kept its Screen row. Verified: `cargo check --workspace` and the
+Linux platform crates (`nsh-platform-linux`, `nsh-linux-host`,
+`nsh-linux-app`, all targets) clean.
+
 **2026-11-16: merged upstream/main (v0.5.0 nightly line, 752 commits).**
 The merge retired three of the five patches — upstream built the same
 features, in most places better:
@@ -80,16 +165,213 @@ checkout as-is.
 
 ## Patches
 
-### linux: overlay windows on Wayland's layer shell (674350bf, pushed)
+### core + engine + linux: an overlay anchored to an element of another window (2026-12-03)
 
-Overlays (toasts, popups, HUD) anchor through the compositor's layer shell
-instead of stacking ordinary windows. Verified on Hyprland 0.57: glass HUD
-on overlay (layer 3), bar on level 2, anchor math exact. Hyprland 0.57
-configures binds in Lua (`hl.bind` in `hyprland.lua`); `hyprctl keyword
-bind` is "unknown request" and `wtype`'s virtual keyboard does not fire
-compositor binds. Survived the merge untouched except the
-`gtk4-layer-shell` dep line (upstream made gstreamer optional in the same
-section; both kept).
+_Why._ An overlay can follow an element beside itself, but a strip's
+popups live in their own layer windows: an element of the strip was out
+of reach, so every card sat at a hand-picked offset that broke whenever
+the strip changed shape.
+
+_What._ The platform reports each layer window's origin on the screen
+(`resize` and after a layer re-sync, through the new
+`EngineControl::set_window_origin` → `Core::set_window_origin`), and an
+overlay whose anchor belongs to another window translates the anchor's
+box by the two origins (`Core::overlay_origin`'s `across_windows`). The
+place and flip rules are the same as within a window.
+
+Verification: a core test drives two windows and asserts the overlay's
+frame across six origin changes (`an_overlay_follows_its_anchor_into_
+another_window`); `layer::axis` has a unit test per layer-shell rule
+(strip, keyboard, panel, top strip); the bar's date and calendar cards
+were screenshotted above, below, beside-left and beside-right of the
+clock, the card's edge at the clock's edge with a 6 px gap.
+
+_Since 2026-12-05._ A card placed before its own window's origin was
+reported stood where the window happened to start — the bar's date
+card flashed at the screen's top-left until the report caught up.
+`across_windows` now holds (returns `None`) while the overlay's own
+window has no origin report: `overlay_origin` parks the overlay far
+off its window's screen for that frame, and the report's
+`needs_layout` lays the overlay out again the moment the report
+lands, so the first frame a card paints is a correct one. The test
+asserts the parked frame and the restored one.
+
+_Since 2026-12-05, later._ A window is also told an overlay room for
+popups of _another_ window's overlays (#3985), and the room's
+platform-placed path was answering the card's placement with reports
+that were never its own — the card wandered between three origins in
+one hover. An overlay anchored across windows keeps the placement
+computed here (`anchor_lies_across` tells it from one the platform
+placed); with that, the card holds one origin and the bar needed no
+gate of its own.
+
+### linux: clear the hover on the pointer's leaving (79e238bcc, 2026-12-03)
+
+_Why._ The Wayland leave event never reached the hover bookkeeping, so
+the views recorded as hovered stayed hovered: moving the pointer back
+over the same view heard nothing, since the enter diff found nothing
+new — a hover that works once and then never again.
+
+_What._ `T::LeaveNotify` now has an arm in the event match: it clears
+the hovered views (and the cursor's link) from the inside out, as the
+DOM's `pointerleave` does, so a re-enter enters again.
+
+_Since the 2026-12-04 sync._ Upstream's #3985 moved the motion
+controller's `leave` into `pointer_left` (`input.rs`), which clears the
+same two things from where the mouse was last, and calls it when a
+popup of the window goes too. That `leave` handler is upstream's, from
+the GTK backend's first commit: it is what a real pointer's leaving
+runs. The arm above sits in the legacy match, which the file's own
+comment says a crossing never reaches. It is kept for now: see
+_Considered, not patched_.
+
+### linux: hover the view a pointer enters (b29796f45, 2026-12-03)
+
+_Why._ Hover ran from a motion only, and a pointer can arrive without
+one: warped onto a view, or a tablet pen's first contact. It crosses
+into the window, which is an enter, and legacy controllers never see
+a crossing: nothing named the window's root for the pick, so the
+view's `hover:` styles and `onMouseEnter` never started until the
+pointer moved. The bar's keyboard keys and the strip's tooltips stood
+still under a pointer that was already there.
+
+_What._ `install_on` (`nsh-platform-linux/src/input.rs`) answers the
+`enter` of the motion controller, which upstream had for its `leave`,
+as it answers a motion: it names the root window (`input.window_root`,
+through a `WeakRef` captured before the legacy closure takes its own),
+sets `input.last`, then `hover`, `link_cursor` and `mouse_moved`. A
+surface under test is skipped, as the legacy handler skips the real
+pointer: there the agent's pointer is the only one.
+
+No test of its own: the file's tests are pure functions (upstream's CI
+has no display) and a `testing()` surface skips the hook. Covering it
+wants a native driver under xvfb (`nsh test <app> --target linux`).
+
+- _upstream?_ yes: a pointer that enters without a motion is every GTK
+  app's case, not a layer shell's.
+
+### base: the picker still picks after a pick (2026-12-03)
+
+_Why._ The bar's emoji picker updates its `recent` prop from inside the
+`on_select` handler, which re-renders the list on every pick. A click
+after a pick lands on freshly mounted cells, so the picker must keep
+emitting `Select` across that rebuild — this was suspected once and had
+no test.
+
+_What._ `tests/base/emoji_picker.rs` gains `Tabbed`, a harness shaped
+like the bar's picker (one group, no search, `recent` a reactive prop
+the handler itself updates) and `a_pick_after_a_pick_still_picks`, which
+picks three times across the two rebuilds and hears a `Select` after
+each. Run it with the feature the module is gated behind, and the
+target is the shared `base` binary:
+
+    cargo test -p nsh-base --features emoji-picker --test base a_pick
+
+### linux: transparency (2026-12-02)
+
+_Why._ A layer-shell window marked `transparent` launched opaque: GTK
+painted a solid white base under its whole surface, so the compositor
+blended against white instead of the desktop. Two platform faults stacked.
+`install()` marked its one-shot guard done before a `GdkDisplay` existed,
+so the style sheet never installed at all; and once it did, the menus
+style sheet — attached later at the same `APPLICATION` priority — painted
+its light-scheme root background (`white`) onto every widget carrying the
+scheme's root class, including a transparent window's root view. GTK
+paints each widget's own CSS background before its snapshot, so that
+white sat under everything, folded into the render pass as an opaque
+clear, and never blended.
+
+_What._ `install()` now only flips the guard once a display exists, and a
+second provider carries the transparency rules one priority above the
+menus style sheet (`nsh-platform-linux/src/system.rs`):
+
+    window.nsh-transparent, window.nsh-transparent .nsh-light,
+    window.nsh-transparent .nsh-dark { background-color: transparent;
+                                        background-image: none; }
+
+The rules stay scoped to `nsh-transparent` windows so every other
+window keeps its theme background, and `background: none` shorthand is
+not used — GTK resolves it, but the explicit longhands are what actually
+clear the painted base in this cascade. Verified on Hyprland: the bar's
+strip pixels at launch equal the exact `0.72 × slate + 0.28 × wallpaper`
+blend, with no hide/show cycle needed.
+
+### core + linux: `WindowExclusiveZone::Ignore` (2026-12-02)
+
+_Why._ A layer window with `exclusive_zone: none` maps to layer shell's
+`set_exclusive_zone(0)`: it claims no room of its own, but it still
+**moves for other windows' zones** — with the keyboard open (`Auto`),
+Hyprland pushed a bar strip up off its edge and left the strip's reserved
+margin as an empty band of wallpaper.
+
+_What._ `WindowExclusiveZone::Ignore` in `nsh-core/src/desktop/window.rs`,
+mapped to layer shell's `exclusive_zone` of `-1` in
+`nsh-platform-linux/src/layer.rs`: the window claims no room and no other
+window's zone moves it either. A strip anchored to an edge stays there
+whatever takes room beside it. Bar strips, its reveal strip and menu
+scrim use `Ignore`; the keyboard keeps `Auto` so windows beside it still
+make way. Verified on Hyprland: with the keyboard open (238 px tall,
+`Auto`), the bottom strip stays at `y = 1044` flush with the edge and the
+keyboard sits exactly above it, with no wallpaper band.
+
+### linux + core: windows on Wayland's layer shell (674350bf, extended 2026-11-30)
+
+_Why._ A bar, a panel, an on-screen keyboard or a wallpaper is not a window
+the window manager places. It is a layer surface: the compositor anchors it
+to the screen's edges, stacks it above or below every window, and keeps the
+other windows clear of it. GTK cannot open one; `gtk4-layer-shell` can, and
+only for a window it initializes before that window is realized. Upstream
+has no layer-shell code (no `layer_shell`, `zwlr_layer` or `layer-shell`
+anywhere).
+
+_What._ A window with a `screenAnchor`, or at `aboveDock`, becomes a layer
+surface when it opens:
+
+- `screenAnchor` is a set of edges, all sixteen named (`top`, `bottomLeft`,
+  `fullBottom`, `leftRight`, `all`...). Before: ten fixed anchors and no
+  edge strip, so a full-width bar could not be expressed.
+- `exclusiveZone`: `none` (the default, as before) or `auto`, the window's
+  size plus its margin.
+- `layerNamespace`: the compositor's layer rules select by it; the window's
+  id by default (before: every surface was `nsh`).
+- `layerKeyboard`: `auto` (none when `focusable` is false, else on demand),
+  `none`, `onDemand` or `exclusive` (which needs `windows.overlay`).
+- `level`: `aboveDock` is the overlay layer, `desktopIcon` the bottom one,
+  `desktop` (new) the background one, the rest the top one. Before: top and
+  overlay only.
+- `display` selects the output.
+- Sizing. On Linux, an anchored window that the app gave neither a size nor
+  `sizeToContent` fits its content along the edges it is not stretched on,
+  and the platform gives no default size on a stretched or fitted axis.
+  Before, GTK measured an nsh root at nothing, so such a surface came out
+  200 px, or took the launch size of a plain window.
+
+_Verified_ on Hyprland 0.57.2 (the spike in `/g/nsh-layer-test`): a bar
+1920x36 at the bottom, a 48 px strip on the left, a popup along the top, a
+pill in a corner and a surface on the background level, each where its
+anchors say; the bar and the strip reserved 36 and 48 px; fourteen
+open/close cycles without an error. Through `nsh run`, an `overlay` window
+280x94 at the bottom right above the other windows, and the bar with
+`layerKeyboard: "exclusive"` receiving what `wtype` typed in a focused
+view. Two surfaces that both reserve room and meet in a corner leave it to
+whichever mapped last, and a surface that reserves nothing is placed in
+the room the others left. The other platforms compile `desktop` as their
+desktop-icon level and were not built here.
+
+_Not yet._ An output leaving while a window is on it. The compositor then
+closes the layer surface, and `gtk4-layer-shell` 1.3 forwards that as a
+close request only when asked (`set_respect_close`, behind the crate's
+`v1_3` feature, which needs the 1.3 library to build). Unasked, no close
+request reaches the window and the app hears nothing. The check needs a
+second output: a session configured in Lua cannot enable a headless one at
+runtime.
+
+- _upstream?_ yes: one `WindowLevel` variant, three window attributes and
+  anchors as edge sets. The sizing rule is Linux-only in the core.
+- _ci?_ upstream's runners have no `libgtk4-layer-shell`, so its own
+  scheduled workflows (they run on this fork's default branch every
+  three hours) cannot build the dependency. They are disabled on the
+  fork; running them again needs a CI patch that installs the library.
 
 ### linux: stale picture behind a reloading image (87f1ab4)
 
@@ -112,6 +394,14 @@ on the view the pan was claimed on, wherever the pointer is.
 Upstream's `onMouseMove` (0.6.x) carries buttons and coordinates, but only
 to the views under the pointer as it moves: a drag that leaves the
 viewport stops updating. Pan targetting is what the orbit needs.
+
+`PanMove` closes `EventKind` and `Native.java` numbers it last. The
+kinds' order is a protocol: Android sends a kind as its index, so a kind
+placed among them turns every kind after it into its predecessor there
+(a focus heard as a submit, a refresh as a pan move). e50943b placed it
+fourth, and Android read every later kind wrong until it moved; the
+core test `androids_event_codes_follow_the_kinds` guards the order.
+Android does not fire `onPanMove` yet: only the Linux platform does.
 
 - _upstream?_ yes — it is the missing middle of the existing pan events.
 
@@ -139,12 +429,32 @@ No upstream-diff guard yet (mdrv-gpui has `script/check-upstream`).
 Adopt one when the diverged-file count stops fitting in this file's
 Patches sections.
 
+A sync checks its patches by line: what the fork added since the
+merge-base is the diff from it to the fork's tip, and every non-blank
+line of that must still be in the merged tree (2026-12-04: 1,425 lines
+in 37 files, none missing; the script is in the vault,
+`/x/m/v270/nsh/71-syncing-the-fork.md`). A grep for a patch's symbol is
+not that check: a wrong path, or a symbol upstream uses too, reads as
+a lost patch.
+
 ## Branch policy
 
-`layer-shell` carries the patches and is the fork's working line; push to
+`linux+android` is the fork's working line and the repo's default branch:
+it carries the patches and every Linux/Android fix, synced to upstream
+main. `windows` sits on the same base with the Windows-only picks
+(rebuilt on `linux+android`, force-pushed when refreshed). Push to
 `origin` only when work has soaked. Sync with upstream:
 
     git fetch upstream && git merge upstream/main
+
+Retired with the 2026-11-30 branch cleanup: the old `main` (a stale
+upstream snapshot), the pre-cleanup `linux` (its only real fix, the
+colored SVG tray icon, was cherry-picked as d741112f2), and
+`mdrv-oq/tray-api` — all four of its commits (core `host_call`, the
+android standalone host, the `nsh/host` answers, the dispatch log) were
+absorbed by upstream's v0.7 line (`host_call`/`host_call_with`/
+`on_host_event` prelude exports, the android `nsh/host` channel and
+`Limits::standalone()`), so no pick was needed.
 
 Keep patches minimal, independent and re-submit upstream when feasible;
 drop them from this file when they land. Eval notes and benchmarks live
@@ -174,3 +484,14 @@ fresh clone.
 - **Trimming nsh-engine / nsh-platform-web's `nsh-base` features**:
   impossible from the app side; upstream's `rust_sets()` delivers the win
   for Rust apps automatically.
+
+- **Retiring `79e238bcc`'s `T::LeaveNotify` arm.** Since #3985
+  (2026-12-04) upstream's `pointer_left` clears the hovered views and
+  the cursor's link when the pointer leaves, which is all the arm does;
+  the parent of `79e238bcc` already did so in the motion controller's
+  `leave`. If a legacy controller never sees a crossing, as the file's
+  comment says, no real pointer reaches the arm. To be shown before it
+  goes: that nothing else sends a leave through `handle` (the test
+  agent under `nsh test --target linux`, a GTK grab). Remove it, run the
+  Linux tests and the bar's device checks (a key washed on enter,
+  cleared on leave), then retire it here.

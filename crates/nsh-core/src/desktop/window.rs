@@ -46,32 +46,128 @@ pub enum WindowKind {
 
 /// Which screen edges a window is anchored to (TS `WindowAnchor`): on
 /// Wayland the window becomes a layer surface the compositor pins to the
-/// screen's edges, over every workspace. An edge pair of opposite sides
-/// stretches it, perpendicular sides pin it to a corner. Elsewhere, and
-/// without the compositor's layer shell, it is a hint the platform ignores.
+/// screen's edges, over every workspace. Opposite anchored edges stretch
+/// it between them, perpendicular ones pin it to a corner, and anchors
+/// combine with `|` (`WindowAnchor::Bottom | WindowAnchor::Left` is
+/// `WindowAnchor::BottomLeft`). Elsewhere, and without the compositor's
+/// layer shell, it is a hint the platform ignores.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, PropEnum)]
+#[repr(u8)]
 pub enum WindowAnchor {
     /// The compositor places it (the default).
     #[default]
-    None,
+    None = 0,
     /// A bar or widget docked at the top edge.
-    Top,
+    Top = 1,
     /// Docked at the bottom edge.
-    Bottom,
+    Bottom = 2,
     /// Docked at the left edge.
-    Left,
+    Left = 4,
     /// Docked at the right edge.
-    Right,
+    Right = 8,
     /// Pinned to the top left corner.
-    TopLeft,
+    TopLeft = 5,
     /// Pinned to the top right corner.
-    TopRight,
+    TopRight = 9,
     /// Pinned to the bottom left corner.
-    BottomLeft,
+    BottomLeft = 6,
     /// Pinned to the bottom right corner.
-    BottomRight,
+    BottomRight = 10,
+    /// Stretched from the top edge to the bottom one, of its own width.
+    TopBottom = 3,
+    /// Stretched from the left edge to the right one, of its own height.
+    LeftRight = 12,
+    /// Along the whole top edge.
+    FullTop = 13,
+    /// Along the whole bottom edge.
+    FullBottom = 14,
+    /// Along the whole left edge.
+    FullLeft = 7,
+    /// Along the whole right edge.
+    FullRight = 11,
     /// Stretched across the screen, anchored to all four edges.
-    All,
+    All = 15,
+}
+
+impl WindowAnchor {
+    /// The edges it is anchored to, one bit each: top 1, bottom 2, left 4,
+    /// right 8.
+    pub(crate) fn bits(self) -> u8 {
+        self as u8
+    }
+
+    /// The anchor of exactly these edges ([`Self::bits`]).
+    pub(crate) fn from_bits(bits: u8) -> Option<Self> {
+        const BY_BITS: [WindowAnchor; 16] = [
+            WindowAnchor::None,
+            WindowAnchor::Top,
+            WindowAnchor::Bottom,
+            WindowAnchor::TopBottom,
+            WindowAnchor::Left,
+            WindowAnchor::TopLeft,
+            WindowAnchor::BottomLeft,
+            WindowAnchor::FullLeft,
+            WindowAnchor::Right,
+            WindowAnchor::TopRight,
+            WindowAnchor::BottomRight,
+            WindowAnchor::FullRight,
+            WindowAnchor::LeftRight,
+            WindowAnchor::FullTop,
+            WindowAnchor::FullBottom,
+            WindowAnchor::All,
+        ];
+        BY_BITS.get(bits as usize).copied()
+    }
+
+    /// Whether it is anchored to the edge `edge`, one of `Top`, `Bottom`,
+    /// `Left` and `Right`.
+    pub fn has(self, edge: WindowAnchor) -> bool {
+        self.bits() & edge.bits() != 0
+    }
+}
+
+/// The edges of both anchors: `WindowAnchor::Bottom |
+/// WindowAnchor::Left` is `WindowAnchor::BottomLeft`.
+impl std::ops::BitOr for WindowAnchor {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self {
+        Self::from_bits(self.bits() | rhs.bits()).expect("the edges of two anchors are an anchor")
+    }
+}
+
+/// How much room the other windows leave for a window anchored to the
+/// screen's edges (TS `WindowExclusiveZone`; Wayland's layer shell).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, PropEnum)]
+pub enum WindowExclusiveZone {
+    /// None: windows may cover it (the default).
+    #[default]
+    None,
+    /// Its extent along the anchored edges, with their gaps: the other
+    /// windows are placed beside it.
+    Auto,
+    /// None, and the other windows' zones do not move it either: it stays
+    /// on the edge it is anchored to, as a strip must while a keyboard
+    /// above it takes its room (layer shell's `exclusive_zone` of `-1`).
+    Ignore,
+}
+
+/// How a window anchored to the screen's edges takes the keyboard (TS
+/// `WindowLayerKeyboard`; Wayland's layer shell).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, PropEnum)]
+pub enum WindowLayerKeyboard {
+    /// As its `focusable` says: never when it is not focusable, else on
+    /// demand (the default).
+    #[default]
+    Auto,
+    /// Never.
+    None,
+    /// On demand: the compositor gives it the keyboard once the user
+    /// interacts with it, until another surface takes the focus back.
+    OnDemand,
+    /// Always: every key is its own, whatever else was pressed, until it
+    /// closes.
+    Exclusive,
 }
 
 /// A window's mode (TS `WindowMode`). Minimized is apart from it: a
@@ -136,7 +232,8 @@ pub enum Workspaces {
     All,
 }
 
-/// Whether a window takes the pointer (CSS's `pointer-events` names).
+/// Whether a window takes the pointer (the names of a view's
+/// `pointerEvents`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, PropEnum)]
 pub enum WindowPointerEvents {
     /// It takes the pointer.
@@ -145,6 +242,18 @@ pub enum WindowPointerEvents {
     /// Presses and the pointer go through it to what is below. Needs the
     /// `windows` capability's `overlay`.
     None,
+    /// Its root view is `box-none`: the window takes the pointer where it
+    /// is over a view in the root that takes it under the views' own
+    /// rules (`hidden`, `pointerEvents`, `hitSlop`, `overflow`), and lets
+    /// it through to what is below everywhere else, as if the window were
+    /// not there. Like a view's `box-none`, a view that fills the root
+    /// still takes the pointer unless it is `box-none` (or `none`) itself;
+    /// a background does not decide it. Needs the `windows` capability's
+    /// `overlay`. Every desktop lets the pointer through this way; on
+    /// Linux a rotated or skewed view and a rounded `clipPath` count by the
+    /// box around them.
+    #[prop(rename = "box-none")]
+    BoxNone,
 }
 
 /// The system material behind a window's content, named for what it is
@@ -202,7 +311,10 @@ pub struct TitleBarOptions {
     /// centered in it; the platform's own without it.
     pub height: Option<Points>,
     /// Where the system's window controls go in a hidden title bar, from the
-    /// window's top left corner (macOS's traffic lights).
+    /// window's top left corner. macOS only (the traffic lights): Windows
+    /// keeps its caption buttons at the top right and GTK places its window
+    /// buttons by the desktop's decoration layout, so elsewhere it has no
+    /// effect.
     pub controls_offset: Option<Point<Points>>,
 }
 
@@ -487,6 +599,9 @@ attributes! {
     min_size: Option<Size<Points>> = "minSize", nullable;
     /// The largest size the user may give it (content size, points).
     max_size: Option<Size<Points>> = "maxSize", nullable;
+    /// The ratio of width to height the user's resizes keep its content
+    /// at (`16 / 9`); the app's own `setBounds` is not limited.
+    aspect_ratio: Option<f32> = "aspectRatio", nullable;
     /// The window follows its content's laid-out size.
     size_to_content: SizeToContent = "sizeToContent", plain;
     /// The user may resize it.
@@ -513,14 +628,25 @@ attributes! {
     /// How high it floats.
     level: WindowLevel = "level", plain;
     /// The screen edges it is anchored to (Wayland's layer shell; elsewhere
-    /// a hint): a window of the `overlay` kind becomes a surface the
-    /// compositor pins over every workspace, opposite anchored edges
-    /// stretch it, perpendicular ones pin it to a corner.
+    /// a hint): the window becomes a surface the compositor pins there
+    /// over every workspace; opposite anchored edges stretch it,
+    /// perpendicular ones pin it to a corner. It becomes one when it opens
+    /// anchored.
     screen_anchor: Option<WindowAnchor> = "screenAnchor", nullable;
     /// The gap (points) between it and the anchored edges: the width for
     /// the horizontal ones, the height for the vertical ones. Needs
     /// `screenAnchor`.
     screen_margin: Option<Size<Points>> = "screenMargin", nullable;
+    /// The room the other windows leave along its anchored edges (Wayland's
+    /// layer shell): `none`, or `auto`, its extent there with the gaps.
+    /// Needs `screenAnchor`.
+    exclusive_zone: WindowExclusiveZone = "exclusiveZone", plain;
+    /// The name compositor rules know its layer surface by (Wayland's layer
+    /// shell); unset, the window's id.
+    layer_namespace: Option<String> = "layerNamespace", nullable;
+    /// How it takes the keyboard (Wayland's layer shell): `auto`, as
+    /// `focusable` says, or `none`, `onDemand` or `exclusive`.
+    layer_keyboard: WindowLayerKeyboard = "layerKeyboard", plain;
     /// It shows in the taskbar.
     taskbar: bool = "taskbar", plain;
     /// The workspaces it shows on.
@@ -550,6 +676,7 @@ impl WindowAttributes {
             frame: Some(super::WindowFrameStyle::Default),
             min_size: Some(None),
             max_size: Some(None),
+            aspect_ratio: Some(None),
             size_to_content: Some(SizeToContent::Off),
             resizable: Some(true),
             movable: Some(true),
@@ -566,6 +693,9 @@ impl WindowAttributes {
             workspaces: Some(Workspaces::Current),
             screen_anchor: Some(None),
             screen_margin: Some(None),
+            exclusive_zone: Some(WindowExclusiveZone::None),
+            layer_namespace: Some(None),
+            layer_keyboard: Some(WindowLayerKeyboard::Auto),
             pointer_events: Some(WindowPointerEvents::Auto),
             transparent: Some(false),
             backdrop: Some(Backdrop::None),
@@ -630,14 +760,17 @@ impl WindowAttributes {
     }
 
     /// Whether these make the window an overlay's: click-through
-    /// (`pointerEvents: "none"`), which the `windows` capability's
-    /// `overlay` grants.
+    /// (`pointerEvents: "none"`, or `"box-none"` where nothing in it takes
+    /// the pointer), which the `windows` capability's `overlay` grants.
     pub fn passes_pointer(&self) -> bool {
-        self.pointer_events == Some(WindowPointerEvents::None)
+        matches!(
+            self.pointer_events,
+            Some(WindowPointerEvents::None | WindowPointerEvents::BoxNone)
+        )
     }
 
-    /// Keeps the values in their ranges: a size not finite and positive and
-    /// a progress out of 0 to 1 are left out (with `false`), the title bar's height capped as
+    /// Keeps the values in their ranges: a size or an aspect ratio not
+    /// finite and positive and a progress out of 0 to 1 are left out (with `false`), the title bar's height capped as
     /// [`super::title_bar_height`] does.
     pub fn sanitize(&mut self) -> bool {
         let mut fine = true;
@@ -651,6 +784,12 @@ impl WindowAttributes {
                 *size = None;
                 fine = false;
             }
+        }
+        if let Some(Some(r)) = self.aspect_ratio
+            && !(r.is_finite() && r > 0.0)
+        {
+            self.aspect_ratio = None;
+            fine = false;
         }
         if let Some(Some(p)) = &mut self.progress
             && let Some(v) = p.value
@@ -702,6 +841,10 @@ pub struct WindowOptions {
     pub restore_bounds: bool,
     /// Its attributes (over its kind's defaults).
     pub attributes: WindowAttributes,
+    /// One of NSH's own windows (the update prompt of `nsh/updater`), not
+    /// the app's: `capabilities.windows` neither grants nor counts it. Set
+    /// only by [`crate::element::desktop::open_builtin_window`].
+    pub(crate) builtin: bool,
 }
 
 impl WindowOptions {
@@ -721,8 +864,8 @@ impl WindowOptions {
 /// attribute, `defaultSize`, `defaultPosition`, `display`, `defaultMode`
 /// and `restoreBounds`. The app declares the window with `<Window>` or
 /// [`crate::element::desktop::window()`] and inherits these; its own options
-/// override them. `defaultVisible` is parsed but has no effect in window
-/// model v2: the app host never shows. An unmodified window made before the
+/// override them. The retired `defaultVisible` is ignored with a warning
+/// (window model v2: the app host never shows). An unmodified window made before the
 /// app was known (a development host's) follows the attributes the engine
 /// sends with the first frame ([`crate::Core::set_main_window`]).
 ///
@@ -739,10 +882,6 @@ pub struct MainWindowOptions {
     pub display: Option<DisplayId>,
     /// The mode it opens in.
     pub default_mode: Option<WindowMode>,
-    /// Parsed for compatibility and has no effect in window model v2: the
-    /// host never shows, and the app declares its windows with `<Window>`
-    /// (hide one with `hide()`). Read at launch only.
-    pub default_visible: Option<bool>,
     /// Opens where the user left it (the runner keeps its placement).
     pub restore_bounds: bool,
     /// The attributes the app sets (the platform's main window keeps its
@@ -776,8 +915,8 @@ impl MainWindowOptions {
     }
 
     /// Whether the host shows when the app starts: never in the window model
-    /// v2, where it is the invisible app host. `defaultVisible` is parsed but
-    /// has no effect; the app declares its windows with `<Window>`.
+    /// v2, where it is the invisible app host; the app declares its windows
+    /// with `<Window>`.
     #[doc(hidden)]
     pub fn visible_at_launch(&self) -> bool {
         false
@@ -789,17 +928,25 @@ impl MainWindowOptions {
         "defaultPosition",
         "display",
         "defaultMode",
-        "defaultVisible",
         "restoreBounds",
     ];
 
+    /// Keys `"window"` no longer takes: ignored with a warning, whatever
+    /// their value, so an older nsh.json still builds.
+    const RETIRED: &'static [&'static str] = &["defaultVisible"];
+
     /// Reads nsh.json's (or `app.json`'s) `"window"`: an unknown key or a
-    /// wrong value is an error, as in the rest of nsh.json.
+    /// wrong value is an error, as in the rest of nsh.json. A retired key
+    /// (`defaultVisible`) is ignored with a warning.
     pub fn from_json(json: &crate::JsonValue) -> Result<MainWindowOptions, String> {
         let object = json
             .as_object()
             .ok_or_else(|| "\"window\" is an object".to_owned())?;
         for key in object.keys() {
+            if Self::RETIRED.contains(&key.as_str()) {
+                log::warn!("nsh.json \"window.{key}\" is retired and has no effect: remove it");
+                continue;
+            }
             if !WindowAttributes::NAMES.contains(&key.as_str())
                 && !Self::KEYS.contains(&key.as_str())
             {
@@ -814,15 +961,19 @@ impl MainWindowOptions {
             })
             .transpose()
         }
-        let mut own = crate::element::from_json::<WindowAttributes>(json)
-            .map_err(|e| format!("\"window\": {e}"))?;
+        let mut attributes = object.clone();
+        for key in Self::RETIRED {
+            attributes.remove(*key);
+        }
+        let mut own =
+            crate::element::from_json::<WindowAttributes>(&crate::JsonValue::Object(attributes))
+                .map_err(|e| format!("\"window\": {e}"))?;
         own.sanitize();
         let options = MainWindowOptions {
             default_size: typed("defaultSize", read("defaultSize"))?,
             default_position: typed("defaultPosition", read("defaultPosition"))?,
             display: typed("display", read("display"))?,
             default_mode: typed("defaultMode", read("defaultMode"))?,
-            default_visible: typed("defaultVisible", read("defaultVisible"))?,
             restore_bounds: typed("restoreBounds", read("restoreBounds"))?.unwrap_or(false),
             attributes: own,
         };
@@ -1133,6 +1284,9 @@ pub(crate) struct WindowRecord {
     /// Whether this window is the implicit first window created by `mount`
     /// for a plain root that declared no `<Window>` scenes.
     pub(crate) implicit: bool,
+    /// Whether this is one of NSH's own windows
+    /// ([`WindowOptions::builtin`]).
+    pub(crate) builtin: bool,
 }
 
 impl WindowRecord {
@@ -1141,6 +1295,7 @@ impl WindowRecord {
         attributes: WindowAttributes,
         size: Option<Size<Points>>,
         implicit: bool,
+        builtin: bool,
     ) -> WindowRecord {
         WindowRecord {
             sent: attributes,
@@ -1148,6 +1303,7 @@ impl WindowRecord {
             fitted: None,
             size,
             implicit,
+            builtin,
         }
     }
 
@@ -1213,6 +1369,19 @@ mod tests {
     }
 
     #[test]
+    fn a_box_none_window_passes_the_pointer() {
+        let json = serde_json::json!({ "pointerEvents": "box-none" });
+        let a = crate::element::from_json::<WindowAttributes>(&json).unwrap();
+        assert_eq!(a.pointer_events, Some(WindowPointerEvents::BoxNone));
+        // It lets the pointer through where nothing takes it: the
+        // `overlay` grant, as `none`.
+        assert!(a.passes_pointer());
+        // The view's spelling only.
+        let json = serde_json::json!({ "pointerEvents": "boxNone" });
+        assert!(crate::element::from_json::<WindowAttributes>(&json).is_err());
+    }
+
+    #[test]
     fn the_apps_attributes_override_the_kinds() {
         let own = WindowAttributes {
             taskbar: Some(true),
@@ -1272,11 +1441,10 @@ mod tests {
         let read = |json: &str| {
             MainWindowOptions::from_json(&serde_json::from_str::<crate::JsonValue>(json).unwrap())
         };
-        // The host never shows: `defaultVisible` is kept for the first app
-        // window (the app declares it), not applied to the host.
+        // The host never shows. The retired `defaultVisible` is ignored
+        // with a warning, whatever its value, so an older nsh.json builds.
         assert!(!MainWindowOptions::default().visible_at_launch());
         let shown = read(r#"{"title":"Mail"}"#).unwrap();
-        assert_eq!(shown.default_visible, None);
         assert!(!shown.visible_at_launch());
         assert!(
             !read(r#"{"defaultVisible":true}"#)
@@ -1284,11 +1452,14 @@ mod tests {
                 .visible_at_launch()
         );
         let hidden = read(r#"{"defaultVisible":false,"title":"Mail"}"#).unwrap();
-        assert_eq!(hidden.default_visible, Some(false));
         assert!(!hidden.visible_at_launch());
         assert_eq!(hidden.attributes.title.as_deref(), Some("Mail"));
-        // A value of another form is an error, as every key's.
-        assert!(read(r#"{"defaultVisible":"no"}"#).is_err());
+        assert_eq!(
+            read(r#"{"defaultVisible":"no","title":"Mail"}"#).unwrap(),
+            hidden
+        );
+        // Other unknown keys are still errors.
+        assert!(read(r#"{"defaultHidden":true}"#).is_err());
     }
 
     #[test]
@@ -1296,6 +1467,7 @@ mod tests {
         let mut record = WindowRecord::opened(
             WindowAttributes::resolve(WindowKind::Normal, &Default::default()),
             None,
+            false,
             false,
         );
         // Setting what it has sends nothing.
@@ -1335,6 +1507,7 @@ mod tests {
     fn values_out_of_range_are_left_out() {
         let mut a = WindowAttributes {
             min_size: Some(Some(size(px(-1.0), px(10.0)))),
+            aspect_ratio: Some(Some(0.0)),
             progress: Some(Some(WindowProgress {
                 value: Some(Percentage(2.0)),
                 state: ProgressState::Normal,
@@ -1343,6 +1516,24 @@ mod tests {
         };
         assert!(!a.sanitize());
         assert_eq!(a.min_size, None);
+        assert_eq!(a.aspect_ratio, None);
         assert_eq!(a.progress.unwrap().unwrap().value, Some(Percentage(1.0)));
+        for bad in [f32::NAN, f32::INFINITY, -1.5] {
+            let mut a = WindowAttributes {
+                aspect_ratio: Some(Some(bad)),
+                ..Default::default()
+            };
+            assert!(!a.sanitize());
+            assert_eq!(a.aspect_ratio, None);
+        }
+        // A ratio given and `null` (cleared) are both kept.
+        for fine in [Some(16.0 / 9.0), None] {
+            let mut a = WindowAttributes {
+                aspect_ratio: Some(fine),
+                ..Default::default()
+            };
+            assert!(a.sanitize());
+            assert_eq!(a.aspect_ratio, Some(fine));
+        }
     }
 }

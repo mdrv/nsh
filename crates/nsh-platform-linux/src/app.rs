@@ -2,7 +2,7 @@
 //! standalone app ([`run_app`]: one `AppView` filling a window).
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     path::PathBuf,
     rc::Rc,
     sync::{Arc, RwLock},
@@ -264,9 +264,6 @@ pub struct AppView {
     /// ([`crate::chrome`]).
     outer: gtk::Box,
     options: RefCell<AppOptions>,
-    /// The view is [`run_app`]'s: the standalone app's, not one embedded in
-    /// another app.
-    standalone: Cell<bool>,
     #[cfg(feature = "dev")]
     pub(crate) dev: RefCell<Option<crate::dev::DevSession>>,
 }
@@ -294,7 +291,6 @@ impl AppView {
             overlay,
             outer,
             options: RefCell::new(options),
-            standalone: Cell::new(false),
             #[cfg(feature = "dev")]
             dev: RefCell::new(None),
         });
@@ -376,7 +372,7 @@ impl AppView {
             cache: options.cache.clone(),
             storage: options.storage.clone(),
             clock: Default::default(),
-            context: Default::default(),
+            context: self.root_context(),
             pinned: Default::default(),
             clipboard: None,
             host: options.host.clone(),
@@ -393,6 +389,19 @@ login_item: self.login_item(&options),
         self.surface.start(config);
     }
 
+    /// An embedded view (not [`run_app`]'s) mounts a plain JS root in itself,
+    /// as it does a Rust app and as on macOS, rather than in an implicit
+    /// `main` window of its own (#4143). The app's `<Window>`s still open
+    /// windows.
+    fn root_context(&self) -> nsh_core::element::EngineContext {
+        let context = nsh_core::element::EngineContext::default();
+        #[cfg(feature = "js")]
+        if !self.surface.standalone.get() {
+            return nsh_engine::with_inline_root(context);
+        }
+        context
+    }
+
     /// The login item of the app this view runs: the standalone app's alone
     /// ([`run_app`]'s view, not one embedded in another app, also while the
     /// standalone app runs on this thread), when its runner says.
@@ -400,7 +409,7 @@ login_item: self.login_item(&options),
         &self,
         options: &AppOptions,
     ) -> Option<Arc<dyn nsh_core::desktop::LoginItemBackend>> {
-        (options.login_item && self.standalone.get()).then(|| {
+        (options.login_item && self.surface.standalone.get()).then(|| {
             Arc::new(crate::login_item::LoginItem::new(
                 &options.app_id,
                 &options.title,
@@ -491,6 +500,7 @@ fn initial_environment() -> Environment {
         // WebKitGTK, in builds with it.
         web_views: cfg!(feature = "webview"),
         webview_requests: cfg!(feature = "webview"),
+        web_evaluate: cfg!(feature = "webview"),
         // wgpu, in builds with it, until it finds no GPU.
         shaders: nsh_engine::shader::LINKED,
         ..Environment::default()
@@ -518,14 +528,18 @@ pub(crate) fn restart() {
     }
 }
 
+/// The standalone app's application ([`run_app`]), if one runs.
+pub(crate) fn standalone() -> Option<gtk::Application> {
+    STANDALONE.with(|s| s.borrow().as_ref().and_then(|app| app.upgrade()))
+}
+
 /// Quits the standalone app ([`run_app`]), as its `quit` role and Ctrl+Q:
 /// its windows close as the user closing them would, then its run ends,
 /// also while something else holds the application (a tray icon). A view
 /// embedded in another app leaves the app's lifecycle to that app: false
 /// there, with nothing done.
 pub(crate) fn quit() -> bool {
-    let app = STANDALONE.with(|s| s.borrow().as_ref().and_then(|app| app.upgrade()));
-    let Some(app) = app else {
+    let Some(app) = standalone() else {
         return false;
     };
     // Not while a surface applies its batch: closing its window stops it.
@@ -592,7 +606,17 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
     // the session manager asks, and stops when it ends the run; systemd
     // sends SIGTERM to what remains of the session, which quits the app
     // (`crate::session`).
-    app.connect_query_end(|_| crate::session::leave());
+    // An app that asked to hear the session's end holds it and decides
+    // (`crate::quit_request`); the others leave.
+    app.connect_query_end(|_| {
+        let mut held = false;
+        for surface in crate::system::surfaces() {
+            held |= crate::quit_request::ask(&surface, true);
+        }
+        if !held {
+            crate::session::leave();
+        }
+    });
     app.connect_startup(|app| {
         let app = app.downgrade();
         crate::session::on_terminate(move || {
@@ -746,7 +770,8 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
             .build();
         window.add_css_class("nsh-window");
         let view = AppView::new(options.clone());
-        view.standalone.set(true);
+        // Before the launch attributes apply: the main window is the app's.
+        view.surface.standalone.set(true);
         window.set_child(Some(&view.widget()));
         crate::window::launch_main(
             &view.surface,
@@ -974,6 +999,46 @@ mod tests {
         );
     }
 
+    /// A plain JS root (`mount`, no `<Window>`) loaded into an embedded
+    /// view renders in that view and opens no window of its own, as on
+    /// macOS (#4143).
+    #[cfg(feature = "js")]
+    #[test]
+    fn an_embedded_view_mounts_a_plain_js_root_inline() {
+        const BUNDLE: &str = r##"
+import { element, prop } from "nsh:rt";
+import { mount } from "nsh";
+mount(() => {
+    const root = element("view");
+    prop(root, "style", { flex: 1, backgroundColor: "#ff0000" });
+    return root;
+});
+"##;
+        crate::gtk_test::run(|| {
+            let toplevels = || gtk::Window::list_toplevels().len();
+            let host = gtk::Window::new();
+            let view = AppView::new(AppOptions::default());
+            host.set_child(Some(&view.widget()));
+            host.present();
+            let before = toplevels();
+            view.load(Bundle::source(BUNDLE.to_owned()).into());
+            let surface = view.surface.clone();
+            assert!(
+                crate::gtk_test::wait_until(|| surface.root.first_child().is_some()),
+                "the root mounts in the embedded view"
+            );
+            // Let a detached window, were one opened, show up.
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(300);
+            crate::gtk_test::wait_until(|| std::time::Instant::now() >= until);
+            assert!(
+                surface.windows.borrow().is_empty(),
+                "no window of the app's"
+            );
+            assert_eq!(toplevels(), before, "no new toplevel window");
+            host.destroy();
+        });
+    }
+
     #[test]
     fn only_the_standalone_apps_view_has_a_login_item() {
         crate::gtk_test::run(|| {
@@ -992,7 +1057,7 @@ mod tests {
             assert!(embedded.login_item(&options).is_none());
             // `run_app`'s own view, when its runner turns it on.
             let standalone = AppView::new(options.clone());
-            standalone.standalone.set(true);
+            standalone.surface.standalone.set(true);
             assert!(standalone.login_item(&options).is_some());
             assert!(standalone.login_item(&AppOptions::default()).is_none());
             STANDALONE.with(|s| s.borrow_mut().take());

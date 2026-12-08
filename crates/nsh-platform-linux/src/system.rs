@@ -80,8 +80,8 @@ use std::{
 
 use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
 use nsh_core::{
-    Bounds, Command, Dialog, DialogButtonStyle, EventKind, EventPayload, NodeId, PayloadValue,
-    Points, ROOT_ID,
+    AlertDialogRequest, Bounds, Command, DialogButtonStyle, EventKind, EventPayload, NodeId,
+    PayloadValue, Points, ROOT_ID,
     geometry::{Point, Size, px},
     platform::clipboard,
 };
@@ -99,10 +99,24 @@ const INTERFACE_SCHEME: &str = "gtk-interface-color-scheme";
 const FADE_IN: f64 = 150.0;
 const FADE_OUT: f64 = 120.0;
 
+/// Strips every background the theme or the menus style sheet would paint
+/// under a [`crate::window`] marked transparent; see [`install`].
+const TRANSPARENT_CSS: &str = "
+window.nsh-transparent,
+window.nsh-transparent .nsh-light, window.nsh-transparent .nsh-dark {
+  background-color: transparent;
+  background-image: none;
+}
+";
+
 const CSS: &str = "
-window.nsh-transparent, window.nsh-transparent .nsh-light, window.nsh-transparent .nsh-dark { background: none; }
+window.nsh-transparent, window.nsh-transparent .nsh-light, window.nsh-transparent .nsh-dark {
+  background-color: transparent; background-image: none;
+}
 window.nsh-no-shadow, window.nsh-no-shadow.csd { box-shadow: none; }
-.nsh-dialog-backdrop { background-color: rgba(0, 0, 0, 0.4); }
+/* An alert sits over the window undimmed, as a macOS sheet does: its card's
+   shadow sets it apart. An action sheet dims what is behind it. */
+.nsh-dialog-backdrop.sheet { background-color: rgba(0, 0, 0, 0.4); }
 .nsh-dialog-card {
   border-radius: 12px; padding: 20px;
   background-color: #ffffff; color: #0a0a0a; border: 1px solid #e5e5e5;
@@ -298,18 +312,35 @@ pub(crate) fn watch_environment(surface: &Rc<Surface>) {
 /// Installs what every surface shares (once per thread): the style sheet
 /// and the watchers of the system's settings.
 fn install() {
-    if SYSTEM.with(|s| std::mem::replace(&mut s.borrow_mut().installed, true)) {
+    if SYSTEM.with(|s| s.borrow().installed) {
         return;
     }
     let Some(display) = gdk::Display::default() else {
+        // Marking installed before the display exists would skip the style
+        // sheet for the rest of the process, so wait for a display instead.
+        log::debug!("the system's style sheet waits for a display");
         return;
     };
+    SYSTEM.with(|s| s.borrow_mut().installed = true);
     let provider = gtk::CssProvider::new();
     provider.load_from_string(CSS);
     gtk::style_context_add_provider_for_display(
         &display,
         &provider,
         gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
+    log::debug!("the system's style sheet is installed");
+    // The menus style sheet paints its root's background (`white` in the
+    // light scheme) onto every widget carrying the scheme's root class, and
+    // it is attached after this one at the same priority, so it wins the
+    // cascade: a transparent window would sit on an opaque white base. Those
+    // rules therefore ride one priority higher.
+    let transparent = gtk::CssProvider::new();
+    transparent.load_from_string(TRANSPARENT_CSS);
+    gtk::style_context_add_provider_for_display(
+        &display,
+        &transparent,
+        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
     );
     let menus = gtk::CssProvider::new();
     menus.load_from_string(&crate::menu_style::css(&Default::default()));
@@ -402,11 +433,30 @@ fn woke() {
 /// whether the app is the active one depends on all of its windows.
 pub(crate) fn lifecycle_changed() {
     crate::session::focus_changed(app_focused());
+    let mut background = true;
     for surface in surfaces() {
         let mut env: Environment = surface.environment.get();
         env.lifecycle = lifecycle(&surface);
+        background &= env.lifecycle == Lifecycle::Background;
         surface.set_environment(env);
     }
+    trim(background);
+}
+
+thread_local! {
+    /// Whether the caches were let go since the app last showed.
+    static TRIMMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Lets go of what is only kept to draw faster (baked shadows, decoded
+/// images no view holds) once the app is in the background, once per
+/// stay there.
+fn trim(background: bool) {
+    if TRIMMED.with(|t| t.replace(background)) || !background {
+        return;
+    }
+    crate::decor::clear_caches();
+    nsh_core::image::budget().clear();
 }
 
 /// The app's state as `surface` sees it: shown while its root shows or,
@@ -505,6 +555,11 @@ pub(crate) fn environment_applied(surface: &Surface) {
     root.add_css_class(add);
     // The app's windows of its own follow it.
     crate::window::schemes_applied(surface);
+    if let Some((start, end)) = crate::chrome::window_controls(surface) {
+        let dark = crate::window::main_dark(surface);
+        crate::window::controls_scheme(&start, dark);
+        crate::window::controls_scheme(&end, dark);
+    }
     // The menu bar's menus are outside the root.
     if let Some(slot) = crate::chrome::menu_bar_slot(surface) {
         slot.remove_css_class(remove);
@@ -531,6 +586,10 @@ pub(crate) fn environment_applied(surface: &Surface) {
 /// Attaches [`UNCOMPOSITED_CSS`] only while `display` lacks a compositor, and
 /// removes it if compositing starts later.
 fn sync_composited(display: &gdk::Display) {
+    // Overlays show beyond their windows only with a compositor.
+    for surface in Surface::all() {
+        crate::popup::sync(&surface);
+    }
     let want = !display.is_composited();
     let toggle = SYSTEM.with(|s| {
         let mut s = s.borrow_mut();
@@ -845,6 +904,7 @@ fn portal_scheme(value: &glib::Variant) {
     });
     if changed {
         system_changed();
+        crate::tray::scheme_changed();
     }
 }
 
@@ -1237,15 +1297,19 @@ pub(crate) fn blocks_activation(view: &NshView) -> bool {
     })
 }
 
-/// Shows `dialog` over the surface: a card in the middle (an alert) or at
-/// the bottom (an action sheet) over a dimmed backdrop. Answers the
+/// Shows `dialog` over the surface: a card in the middle (an alert, the
+/// window behind it not dimmed) or at the bottom (an action sheet, over a
+/// dimmed backdrop). Answers the
 /// button's index; -1 when dismissed (a click outside or Escape, when
 /// cancelable); Escape presses the cancel button when there is one.
-fn show_dialog(surface: &Rc<Surface>, dialog: &Dialog) {
+fn show_dialog(surface: &Rc<Surface>, dialog: &AlertDialogRequest) {
     let backdrop = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .css_classes(["nsh-dialog-backdrop"])
         .build();
+    if dialog.sheet {
+        backdrop.add_css_class("sheet");
+    }
     let previous_focus = glib::WeakRef::new();
     // Shown in the window the user is in.
     let host = crate::window::key_root(surface);

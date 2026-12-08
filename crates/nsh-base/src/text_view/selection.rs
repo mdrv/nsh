@@ -212,7 +212,7 @@ fn mask_atoms(doc: &Document, f: &mut dyn FnMut(Atom, &mut String)) -> Document 
     fn blocks(list: &mut [Block], f: &mut dyn FnMut(Atom, &mut String)) {
         for block in list {
             match block {
-                Block::Paragraph { content } | Block::Heading { content, .. } => {
+                Block::Paragraph { content, .. } | Block::Heading { content, .. } => {
                     inlines(content, f)
                 }
                 Block::Blockquote { children, .. } => blocks(children, f),
@@ -450,20 +450,25 @@ impl Cut {
 
     fn block(&mut self, block: &Block) -> Option<Block> {
         match block {
-            Block::Paragraph { content } => {
+            Block::Paragraph { content, align } => {
                 let content = self.inlines(content);
-                (!content.is_empty()).then_some(Block::Paragraph { content })
+                (!content.is_empty()).then_some(Block::Paragraph {
+                    content,
+                    align: *align,
+                })
             }
             Block::Heading {
                 level,
                 content,
                 anchor,
+                align,
             } => {
                 let content = self.inlines(content);
                 (!content.is_empty()).then(|| Block::Heading {
                     level: *level,
                     content,
                     anchor: anchor.clone(),
+                    align: *align,
                 })
             }
             Block::Blockquote { children, alert } => {
@@ -511,8 +516,8 @@ impl Cut {
                 })
             }
             Block::Table(table) => {
-                let rows: Vec<&Vec<TableCell>> =
-                    std::iter::once(&table.head).chain(&table.rows).collect();
+                let has_head = !table.head.is_empty();
+                let rows: Vec<&Vec<TableCell>> = table.all_rows().collect();
                 let mut kept = Vec::new();
                 for (i, row) in rows.iter().enumerate() {
                     if i > 0 {
@@ -541,7 +546,7 @@ impl Cut {
                 // The header stays a header; rows without it keep the
                 // table's own header.
                 let mut kept = kept.into_iter();
-                let head = if kept.as_slice()[0].0 == 0 {
+                let head = if has_head && kept.as_slice()[0].0 == 0 {
                     kept.next().map(|(_, c)| c).unwrap_or_default()
                 } else {
                     table.head.clone()
@@ -568,9 +573,7 @@ impl Cut {
                     return None;
                 }
                 if children.is_empty() {
-                    return Some(Block::Paragraph {
-                        content: summary_part,
-                    });
+                    return Some(Block::paragraph(summary_part));
                 }
                 Some(Block::Details {
                     open: *open,
@@ -667,7 +670,7 @@ fn md_blocks(blocks: &[Block], indent: &str, out: &mut String) {
 
 fn md_block(block: &Block, indent: &str, out: &mut String) {
     match block {
-        Block::Paragraph { content } => {
+        Block::Paragraph { content, .. } => {
             let from = out.len();
             md_inlines(content, out);
             escape_block_start(out, from);
@@ -760,7 +763,16 @@ fn md_block(block: &Block, indent: &str, out: &mut String) {
                     out.push_str(" |");
                 }
             };
-            row(&table.head, out);
+            // Markdown has no table without a header: a table with none
+            // takes its first row as one.
+            let (head, body) = match table.head.is_empty() {
+                true => table
+                    .rows
+                    .split_first()
+                    .map_or((&[][..], &[][..]), |(h, b)| (h.as_slice(), b)),
+                false => (table.head.as_slice(), table.rows.as_slice()),
+            };
+            row(head, out);
             out.push('\n');
             out.push_str(indent);
             out.push('|');
@@ -772,7 +784,7 @@ fn md_block(block: &Block, indent: &str, out: &mut String) {
                     ColumnAlign::Right => " --: |",
                 });
             }
-            for r in &table.rows {
+            for r in body {
                 out.push('\n');
                 out.push_str(indent);
                 row(r, out);
@@ -967,7 +979,7 @@ fn html_blocks(blocks: &[Block], out: &mut String) {
 
 fn html_block(block: &Block, out: &mut String) {
     match block {
-        Block::Paragraph { content } => {
+        Block::Paragraph { content, .. } => {
             out.push_str("<p>");
             html_inlines(content, out);
             out.push_str("</p>");
@@ -1007,7 +1019,7 @@ fn html_block(block: &Block, out: &mut String) {
                 }
                 // A tight item's paragraph is its text.
                 match item.children.as_slice() {
-                    [Block::Paragraph { content }] => html_inlines(content, out),
+                    [Block::Paragraph { content, .. }] => html_inlines(content, out),
                     children => html_blocks(children, out),
                 }
                 out.push_str("</li>");
@@ -1052,9 +1064,12 @@ fn html_block(block: &Block, out: &mut String) {
                 }
                 out.push_str("</tr>");
             };
-            out.push_str("<table><thead>");
-            row(&table.head, "th", out);
-            out.push_str("</thead>");
+            out.push_str("<table>");
+            if !table.head.is_empty() {
+                out.push_str("<thead>");
+                row(&table.head, "th", out);
+                out.push_str("</thead>");
+            }
             if !table.rows.is_empty() {
                 out.push_str("<tbody>");
                 for r in &table.rows {
@@ -1471,11 +1486,52 @@ mod tests {
         );
     }
 
+    /// A table without a header copies without one: no empty header row
+    /// in its HTML, its first row as Markdown's (which needs one), and
+    /// its plain text has no blank line first.
+    #[test]
+    fn headless_table_copies() {
+        let html = "<table><tr><td>a</td><td>b</td></tr><tr><td>1</td><td>2</td></tr></table>";
+        let doc = Parser::new().html(html);
+        assert_eq!(doc.plain_text(), "a\tb\n1\t2");
+        assert_eq!(
+            to_html(&doc),
+            "<table><tbody><tr><td>a</td><td>b</td></tr><tr><td>1</td><td>2</td></tr></tbody></table>"
+        );
+        assert_eq!(to_markdown(&doc), "| a | b |\n| --- | --- |\n| 1 | 2 |");
+        let reported = Reported {
+            text: "1\t2".to_owned(),
+            start: None,
+        };
+        assert_eq!(
+            selected(
+                &doc,
+                &Source::Html(html.to_owned()),
+                &reported,
+                TextSelectionFormat::Markdown
+            ),
+            "| 1 | 2 |\n| --- | --- |"
+        );
+    }
+
     #[test]
     fn unknown_text_falls_back() {
         assert_eq!(
             sel("abc", "<x>", TextSelectionFormat::Html),
             "<p>&lt;x&gt;</p>"
         );
+    }
+
+    #[test]
+    fn preserved_line_breaks_copy_across_formats() {
+        let doc = Parser::new()
+            .options(crate::text_view::MarkdownOptions {
+                preserve_line_breaks: true,
+                ..Default::default()
+            })
+            .markdown("one\ntwo");
+        assert_eq!(doc.plain_text(), "one\ntwo");
+        assert_eq!(to_html(&doc), "<p>one<br>two</p>");
+        assert_eq!(to_markdown(&doc), "one\\\ntwo");
     }
 }

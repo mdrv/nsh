@@ -28,7 +28,7 @@ use std::{
 };
 
 use crossbeam_channel::{Receiver, Sender};
-use gtk4::{self as gtk, glib, prelude::*};
+use gtk4::{self as gtk, gdk, glib, prelude::*};
 use nsh_core::{EventKind, EventPayload, MountBatch, MountItem, NodeId, Points, ROOT_ID, Size};
 use nsh_engine::{Engine, EngineConfig, EngineControl, Environment, MainThreadTask, MountSink};
 use rustc_hash::FxHashMap;
@@ -54,6 +54,9 @@ enum Message {
     /// A function the app runs on the main thread
     /// ([`MountSink::run_on_main_thread`]), after the batches before it.
     Run(MainThreadTask),
+    /// The engine laid root `id` out at a size ([`MountSink::root_resized`]),
+    /// after the batch that came of it.
+    RootResized(NodeId, Size<Points>),
 }
 
 thread_local! {
@@ -68,6 +71,25 @@ static NEXT_KEY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 /// ([`Surface::keep_deadline`], seconds): more than a frame, so while the
 /// window shows the frame clock's frame always comes first.
 const LATE: f64 = 0.05;
+
+/// A frame clock [`Surface::answer_before_paint`] runs on, and whether
+/// input came since its last frame.
+type AnsweredClock = (glib::WeakRef<gdk::FrameClock>, Rc<Cell<bool>>);
+
+/// How long a frame of `clock` waits for the engine's answer to input
+/// ([`Surface::answer_before_paint`]): 3 ms, at most 40% of the display's
+/// refresh, so a frame that waits still makes its refresh.
+fn answer_budget(clock: &gdk::FrameClock) -> Duration {
+    let budget = Duration::from_millis(3);
+    let refresh = clock
+        .current_timings()
+        .map_or(0, |t| t.refresh_interval())
+        .max(0) as u64;
+    if refresh == 0 {
+        return budget;
+    }
+    budget.min(Duration::from_micros(refresh * 2 / 5))
+}
 
 /// Forwards batches from the engine thread to the main thread.
 struct Sink {
@@ -112,6 +134,10 @@ impl MountSink for Sink {
     fn run_on_main_thread(&self, task: MainThreadTask) {
         self.send(Message::Run(task));
     }
+
+    fn root_resized(&self, id: NodeId, size: Size<Points>) {
+        self.send(Message::RootResized(id, size));
+    }
 }
 
 /// Called when the app reports a fatal error (development hosts show it).
@@ -134,6 +160,12 @@ pub(crate) struct Surface {
     /// What the main window keeps: its attributes, its state's
     /// bookkeeping ([`crate::window`]).
     pub(crate) main_window: RefCell<crate::window::MainWindow>,
+    /// The surface is [`crate::run_app`]'s: the standalone app's, filling a
+    /// window of its own, not one embedded in another app's.
+    pub(crate) standalone: Cell<bool>,
+    /// The overlays shown beyond their windows, in popups of their own
+    /// ([`crate::popup`]).
+    pub(crate) popups: crate::popup::Popups,
     /// The view the screen reader's focus is on while the keyboard focus
     /// is elsewhere ([`crate::access::focus`]).
     pub(crate) reader_focus: RefCell<glib::WeakRef<NshView>>,
@@ -164,6 +196,12 @@ pub(crate) struct Surface {
     /// The view whose frame clock runs the tick callback
     /// ([`crate::window::tick_root`]), while it runs.
     ticking: RefCell<Option<NshView>>,
+    /// The frame clocks of the windows the user gave input to, each with
+    /// whether input came since its last frame ([`Surface::input_given`]).
+    answered_clocks: RefCell<Vec<AnsweredClock>>,
+    /// The engine did not answer input within a frame's budget and has not
+    /// yet: frames do not wait for it ([`Surface::answer_before_paint`]).
+    answer_late: Arc<AtomicBool>,
     /// Frame callbacks of the platform's own animations (transitions,
     /// screen transitions, scroll glides), called on every frame until
     /// they are done, each with its deadline ([`Next::At`]; a new one's is
@@ -181,9 +219,14 @@ pub(crate) struct Surface {
     keeper: Cell<Option<f64>>,
     on_error: RefCell<Option<ErrorHandler>>,
     on_hot_update_failed: RefCell<Option<Box<dyn Fn()>>>,
-    /// The model of a test session's app (`nsh test --target linux`).
+    /// The model of the app the agent's steps see: a test session's (`nsh
+    /// test --target linux`), or a development session's (`nsh test --attach`).
     #[cfg(feature = "dev")]
     test_model: RefCell<Option<Arc<nsh_testing::agent::Model>>>,
+    /// Whether a test drives the app (`nsh test --target linux`), not only an
+    /// attached session's steps ([`Surface::testing`]).
+    #[cfg(feature = "dev")]
+    testing: Cell<bool>,
     /// The GPU device shader views render with, opened when the first
     /// shader is mounted (`None` inside: there is none).
     shader_renderer: std::cell::OnceCell<Option<Rc<nsh_engine::shader::Renderer>>>,
@@ -212,6 +255,8 @@ pub(crate) struct Surface {
     /// The performance monitor, while it measures ([`crate::fps`]).
     fps: RefCell<Option<Rc<crate::fps::Fps>>>,
     pub(crate) fps_overlay: RefCell<glib::WeakRef<gtk::Overlay>>,
+    /// The GPU views and their render thread ([`crate::gpu`]).
+    pub(crate) gpu: RefCell<crate::gpu::SurfaceGpu>,
 }
 
 /// A per-frame callback ([`Surface::add_frame_callback`]): gets the frame
@@ -271,6 +316,8 @@ impl Surface {
             nav: RefCell::default(),
             windows: RefCell::default(),
             main_window: RefCell::default(),
+            standalone: Cell::new(false),
+            popups: Default::default(),
             reader_focus: RefCell::default(),
             input: Default::default(),
             file_drop: Default::default(),
@@ -285,6 +332,8 @@ impl Surface {
             host_tokens: RefCell::new(None),
             js_frame: Cell::new(false),
             ticking: RefCell::new(None),
+            answered_clocks: RefCell::default(),
+            answer_late: Arc::default(),
             frame_callbacks: RefCell::default(),
             last_frame: Cell::new(0.0),
             frames: Cell::new(0),
@@ -293,6 +342,8 @@ impl Surface {
             on_hot_update_failed: RefCell::new(None),
             #[cfg(feature = "dev")]
             test_model: RefCell::default(),
+            #[cfg(feature = "dev")]
+            testing: Cell::new(false),
             shader_renderer: std::cell::OnceCell::new(),
             audio: Default::default(),
             asset_base: RefCell::new(None),
@@ -306,6 +357,7 @@ impl Surface {
             selection: Default::default(),
             fps: RefCell::new(None),
             fps_overlay: RefCell::default(),
+            gpu: RefCell::default(),
         });
         SURFACES.with(|s| s.borrow_mut().insert(key, Rc::downgrade(&surface)));
         let weak = Rc::downgrade(&surface);
@@ -315,8 +367,16 @@ impl Surface {
             }
         });
         reveal_on_frames(root.upcast_ref());
-        root.connect_realize(|root| {
+        // GPU views that came into sight are drawn in the frame that shows them.
+        let weak = Rc::downgrade(&surface);
+        root.connect_realize(move |root| {
             if let Some(clock) = root.frame_clock() {
+                let weak = weak.clone();
+                clock.connect_layout(move |_| {
+                    if let Some(surface) = weak.upgrade() {
+                        crate::gpu::reveal(&surface);
+                    }
+                });
                 crate::fps::log_first_frame(&clock);
             }
         });
@@ -369,13 +429,16 @@ impl Surface {
     }
 
     /// Its key ([`Surface::by_key`]).
-    #[cfg(feature = "dev")]
     pub(crate) fn key(&self) -> u64 {
         self.key
     }
 
+    /// Every surface of this thread.
+    pub(crate) fn all() -> Vec<Rc<Surface>> {
+        SURFACES.with(|s| s.borrow().values().filter_map(Weak::upgrade).collect())
+    }
+
     /// The surface `key` names, while it exists.
-    #[cfg(feature = "dev")]
     pub(crate) fn by_key(key: u64) -> Option<Rc<Surface>> {
         SURFACES.with(|s| s.borrow().get(&key).and_then(Weak::upgrade))
     }
@@ -391,11 +454,18 @@ impl Surface {
                 .map_or(true, |nav| nav.transitioning())
     }
 
-    /// Keeps the model `nsh test --target` steps see of the app
+    /// Keeps the model the agent's steps see of the app
     /// ([`nsh_testing::agent::Model`]): every batch applied and every error
-    /// go to it from now on.
+    /// go to it from now on. `testing`: a test drives the app (`nsh test
+    /// --target`, [`Surface::testing`]); otherwise `nsh test --attach` may
+    /// drive it as it runs.
     #[cfg(feature = "dev")]
-    pub(crate) fn set_test_model(&self, model: Option<Arc<nsh_testing::agent::Model>>) {
+    pub(crate) fn set_test_model(
+        &self,
+        model: Option<Arc<nsh_testing::agent::Model>>,
+        testing: bool,
+    ) {
+        self.testing.set(testing && model.is_some());
         *self.test_model.borrow_mut() = model;
     }
 
@@ -403,7 +473,7 @@ impl Surface {
     /// the agent's pointer is its only one (`input::install_on`).
     pub(crate) fn testing(&self) -> bool {
         #[cfg(feature = "dev")]
-        return self.test_model.borrow().is_some();
+        return self.testing.get();
         #[cfg(not(feature = "dev"))]
         false
     }
@@ -477,6 +547,7 @@ impl Surface {
     pub(crate) fn stop(&self) {
         crate::global_shortcut::clear(self);
         crate::tray::clear(self);
+        crate::quit_request::stopped(self);
         // Dropping the engine joins its thread.
         self.control.borrow_mut().take();
         self.engine.borrow_mut().take();
@@ -499,6 +570,74 @@ impl Surface {
         if let Some(control) = &*self.control.borrow() {
             f(control);
         }
+    }
+
+    /// The user gave input on the window whose frames `clock` runs (a
+    /// pointer, key or scroll event reached it): that window's next frame
+    /// waits for what the engine makes of it
+    /// ([`Surface::answer_before_paint`]). Only input: what animations and
+    /// resizes send every frame is not waited for, which would cost an
+    /// engine round trip a frame.
+    pub(crate) fn input_given(self: &Rc<Self>, clock: &gdk::FrameClock) {
+        if self.testing() {
+            return;
+        }
+        let mut clocks = self.answered_clocks.borrow_mut();
+        clocks.retain(|(c, _)| c.upgrade().is_some());
+        if let Some((_, sent)) = clocks
+            .iter()
+            .find(|(c, _)| c.upgrade().as_ref() == Some(clock))
+        {
+            sent.set(true);
+            return;
+        }
+        // GDK runs a frame as soon as it has delivered an input event, so
+        // the engine's batch for a hover, press or key, a fraction of a
+        // millisecond later, missed that frame and waited a whole refresh
+        // for the next.
+        let sent = Rc::new(Cell::new(true));
+        clocks.push((clock.downgrade(), sent.clone()));
+        let weak = Rc::downgrade(self);
+        clock.connect_before_paint(move |clock| {
+            if sent.take()
+                && let Some(surface) = weak.upgrade()
+            {
+                surface.answer_before_paint(clock);
+            }
+        });
+    }
+
+    /// Before a frame of a window the user gave input to paints: waits up
+    /// to [`answer_budget`] for the engine to run what came of the input
+    /// and applies the batches it made, so the frame shows the answer
+    /// instead of the next one. An engine that takes longer (a slow
+    /// handler) is not waited for, nor again until it has answered: its
+    /// batch comes in a later frame, as before, and the frames meanwhile
+    /// keep their time for the platform's own animations.
+    fn answer_before_paint(self: &Rc<Self>, clock: &gdk::FrameClock) {
+        if self.answer_late.load(Ordering::Acquire) {
+            return;
+        }
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let late = self.answer_late.clone();
+        match &*self.control.borrow() {
+            Some(control) => control.flush(move |_| {
+                late.store(false, Ordering::Release);
+                let _ = tx.send(());
+            }),
+            None => return,
+        }
+        if rx.recv_timeout(answer_budget(clock)).is_err() {
+            // The callback clears it once the engine gets there.
+            self.answer_late.store(true, Ordering::Release);
+            if rx.try_recv().is_err() {
+                return;
+            }
+            self.answer_late.store(false, Ordering::Release);
+        }
+        // Batches applied here are laid out and painted by this frame; what
+        // they ask of the window itself (a size, a task) comes next frame.
+        self.drain();
     }
 
     /// Sends an event to JS.
@@ -554,6 +693,7 @@ impl Surface {
             s.frame.size.width.0 = width;
             s.frame.size.height.0 = height;
         }
+        crate::shader::resized(&self.root);
         self.control(|c| c.resize(Size::new(Points(width), Points(height))));
         crate::system::window_environment(self);
         crate::navigation::surface_resized(self, width, height);
@@ -603,7 +743,12 @@ impl Surface {
                         f();
                     }
                 }
-                Message::Run(task) => task.run(),
+                // A module's main-thread function: this surface is current
+                // while it runs (`crate::native_view`, `crate::presenting_window`).
+                Message::Run(task) => {
+                    crate::presenting::run_for(Rc::downgrade(self), || task.run())
+                }
+                Message::RootResized(id, size) => crate::window::laid_out(self, id, size),
             }
         }
         if applied {
@@ -633,6 +778,8 @@ impl Surface {
             }
         }
         self.mounter.borrow_mut().end_batch(self);
+        // Overlays shown beyond their windows get their popups.
+        crate::popup::sync(self);
         // Windows whose first frame this was show.
         crate::window::batch_applied(self);
         #[cfg(feature = "dev")]
@@ -649,11 +796,13 @@ impl Surface {
             anim.write(&self.mounter.borrow());
             let mut moved = Vec::new();
             anim.write_components(
-                |id| crate::native::has_component(self, id),
+                |id| crate::native::has_component(self, id) || crate::gpu::has(self, id),
                 |id, name, value| moved.push((id, std::sync::Arc::<str>::from(name), value)),
             );
             (std::mem::take(&mut anim.finished), moved)
         };
+        let mut moved = moved;
+        crate::gpu::animated(self, &mut moved);
         // No surface state borrowed while the app's components run.
         crate::native::component_animated(self, moved);
         crate::scroll::pin_animated_sticky(self);
@@ -890,6 +1039,26 @@ mod tests {
 
     use super::*;
     use crate::gtk_test;
+
+    /// A development session `nsh test --attach` drives keeps the model its
+    /// steps see, but the app runs as it does for its user: only a test
+    /// session (`nsh test --target linux`) takes the pointer over.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn an_attached_model_is_not_a_test() {
+        gtk_test::run(|| {
+            let surface = gtk_test::surface();
+            assert!(!surface.testing());
+            let model = Arc::new(nsh_testing::agent::Model::default());
+            surface.set_test_model(Some(model.clone()), false);
+            assert!(surface.test_model.borrow().is_some());
+            assert!(!surface.testing());
+            surface.set_test_model(Some(model), true);
+            assert!(surface.testing());
+            surface.set_test_model(None, true);
+            assert!(!surface.testing());
+        });
+    }
 
     /// Without frames (the root is in no window, as in a hidden one), a
     /// frame callback still runs by its deadline, and one that only draws
