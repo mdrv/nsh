@@ -2806,7 +2806,7 @@ fn pan_move(surface: &Rc<Surface>, view: &NshView, p: &Pointer, tx: f32, ty: f32
     surface.write_animations();
     surface.ensure_ticking();
     if events.contains(EventKind::PanMove) {
-        let payload = pan_payload(surface, id, p, (tx, ty));
+        let payload = pan_payload(surface, id, p, (tx, ty), false);
         surface.event(id, EventKind::PanMove, payload);
     }
 }
