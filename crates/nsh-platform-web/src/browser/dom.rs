@@ -12,23 +12,35 @@ use nsh_core::{
 use super::{
     bindings::Bindings,
     compat, protocol,
-    values::{Value, invoke},
+    values::{Args, Value, invoke},
 };
 
 struct Node {
     text: Option<String>,
     tag: Option<Tag>,
     parent: Option<NodeId>,
-    children: Vec<Value>,
+    /// Child JS value retained while this node is mounted under `parent`.
+    mounted: Option<Value>,
+    first_child: Option<NodeId>,
+    last_child: Option<NodeId>,
+    prev_sibling: Option<NodeId>,
+    next_sibling: Option<NodeId>,
     /// A scroll view's content container, once `contentStyle` /
     /// `contentClass` made it: its children are inserted into it.
     content: Option<NodeId>,
+    /// The reactive owner that created this node has been disposed.
+    disposed: bool,
+    /// This node was explicitly removed from a parent via `remove_child`.
+    removed: bool,
 }
 pub(super) struct Dom {
     bindings: Rc<Bindings>,
     /// Live nodes by `id >> 1` (root `1` at slot `0`, even host IDs `2, 4, …`
     /// at `1, 2, …`), matching `nsh-js`'s `Dom`.
     nodes: RefCell<IdTable<Node>>,
+    /// Detached, disposed nodes queued to emit `Op::Release` once the active
+    /// browser call unwinds (after sibling cleanups and removals finish).
+    pending_releases: RefCell<Vec<NodeId>>,
     next: Cell<u32>,
     warnings: RefCell<protocol::Warnings>,
 }
@@ -51,13 +63,20 @@ impl Dom {
                 text: None,
                 tag: Some(Tag::View),
                 parent: None,
-                children: Vec::new(),
+                mounted: None,
+                first_child: None,
+                last_child: None,
+                prev_sibling: None,
+                next_sibling: None,
                 content: None,
+                disposed: false,
+                removed: false,
             },
         );
         Self {
             bindings,
             nodes: RefCell::new(nodes),
+            pending_releases: RefCell::default(),
             next: Cell::new(2),
             warnings: RefCell::default(),
         }
@@ -80,8 +99,14 @@ impl Dom {
                     text: text.clone(),
                     tag,
                     parent: None,
-                    children: Vec::new(),
+                    mounted: None,
+                    first_child: None,
+                    last_child: None,
+                    prev_sibling: None,
+                    next_sibling: None,
                     content: None,
+                    disposed: false,
+                    removed: false,
                 },
             );
         }
@@ -109,29 +134,130 @@ impl Dom {
             _ => parent,
         }
     }
+    /// Unlinks `id` from its current parent's child list in O(1) and returns
+    /// the retained child value for dropping outside the `nodes` borrow.
+    fn unlink_child(nodes: &mut IdTable<Node>, parent: NodeId, id_slot: usize) -> Option<Value> {
+        let (prev, next, old) = {
+            let child = nodes.get_mut(id_slot)?;
+            if child.parent != Some(parent) {
+                return None;
+            }
+            child.parent = None;
+            (
+                child.prev_sibling.take(),
+                child.next_sibling.take(),
+                child.mounted.take(),
+            )
+        };
+        let parent_slot = Self::slot(parent);
+        if let Some(prev_id) = prev {
+            if let Some(prev_slot) = Self::slot(prev_id)
+                && let Some(prev_node) = nodes.get_mut(prev_slot)
+            {
+                prev_node.next_sibling = next;
+            }
+        } else if let Some(slot) = parent_slot
+            && let Some(parent_node) = nodes.get_mut(slot)
+        {
+            parent_node.first_child = next;
+        }
+        if let Some(next_id) = next {
+            if let Some(next_slot) = Self::slot(next_id)
+                && let Some(next_node) = nodes.get_mut(next_slot)
+            {
+                next_node.prev_sibling = prev;
+            }
+        } else if let Some(slot) = parent_slot
+            && let Some(parent_node) = nodes.get_mut(slot)
+        {
+            parent_node.last_child = prev;
+        }
+        old
+    }
+    /// Links detached `id` into `parent`'s child list immediately before
+    /// `before` (or at the tail when `before` is `None`) in O(1).
+    fn link_child_before(
+        nodes: &mut IdTable<Node>,
+        parent: NodeId,
+        parent_slot: usize,
+        id: NodeId,
+        id_slot: usize,
+        child: Value,
+        before: Option<NodeId>,
+    ) {
+        let prev = if let Some(before_id) = before {
+            let before_slot = Self::slot(before_id).unwrap();
+            nodes.get_mut(before_slot).unwrap().prev_sibling.replace(id)
+        } else {
+            nodes.get_mut(parent_slot).unwrap().last_child.replace(id)
+        };
+        if let Some(prev_id) = prev {
+            let prev_slot = Self::slot(prev_id).unwrap();
+            nodes.get_mut(prev_slot).unwrap().next_sibling = Some(id);
+        } else {
+            nodes.get_mut(parent_slot).unwrap().first_child = Some(id);
+        }
+        let child_node = nodes.get_mut(id_slot).unwrap();
+        child_node.parent = Some(parent);
+        child_node.prev_sibling = prev;
+        child_node.next_sibling = before;
+        child_node.mounted = Some(child);
+        child_node.removed = false;
+    }
     /// The content container of scroll view `id`, made on first use: a view
     /// its children move into, which `contentStyle` / `contentClass` style.
     fn scroll_content(&self, id: NodeId) -> Result<NodeId, PropError> {
         let slot = Self::slot(id).ok_or_else(|| PropError("released node".into()))?;
-        let (existing, children) = {
+        let (first_child, child_ids) = {
             let nodes = self.nodes.borrow();
             let node = nodes
                 .get(slot)
                 .ok_or_else(|| PropError("released node".into()))?;
-            (node.content, node.children.clone())
+            if let Some(content) = node.content {
+                return Ok(content);
+            }
+            let mut ids = Vec::new();
+            let mut cur = node.first_child;
+            while let Some(cid) = cur {
+                ids.push(cid);
+                cur = Self::slot(cid)
+                    .and_then(|s| nodes.get(s))
+                    .and_then(|n| n.next_sibling);
+            }
+            (node.first_child, ids)
         };
-        if let Some(content) = existing {
-            return Ok(content);
-        }
         let value = self.new_node(Some(Tag::View), None)?;
         let content = Self::id(&value)?;
-        self.insert_at(id, value, content, children.first().and_then(Value::node))?;
-        if let Some(node) = self.nodes.borrow_mut().get_mut(slot) {
-            node.content = Some(content);
+        self.insert_at(id, value, content, first_child)?;
+        let content_slot = Self::slot(content).unwrap();
+        {
+            let mut nodes = self.nodes.borrow_mut();
+            if let Some(node) = nodes.get_mut(slot) {
+                node.content = Some(content);
+            }
+            for child_id in &child_ids {
+                if let Some(child_slot) = Self::slot(*child_id)
+                    && let Some(mounted) = Self::unlink_child(&mut nodes, id, child_slot)
+                {
+                    Self::link_child_before(
+                        &mut nodes,
+                        content,
+                        content_slot,
+                        *child_id,
+                        child_slot,
+                        mounted,
+                        None,
+                    );
+                }
+            }
         }
-        for child in children {
-            let child_id = Self::id(&child)?;
-            self.insert_at(content, child, child_id, None)?;
+        let mut ops = self.bindings.ops.borrow_mut();
+        for child_id in child_ids {
+            ops.push(Op::Insert {
+                parent: content,
+                child: child_id,
+                before: None,
+            });
         }
         Ok(content)
     }
@@ -186,29 +312,15 @@ impl Dom {
                     return Err(PropError("insertion anchor has another parent".into()));
                 }
             }
-            let previous = nodes
+            let child_node = nodes
                 .get(id_slot)
-                .ok_or_else(|| PropError("released child node".into()))?
-                .parent;
-            if previous == Some(parent) {
-                let children = &nodes.get(parent_slot).unwrap().children;
-                if let Some(index) = children.iter().position(|v| v.node() == Some(id))
-                    && children.get(index + 1).and_then(Value::node) == before
-                {
-                    return Ok(());
-                }
+                .ok_or_else(|| PropError("released child node".into()))?;
+            let previous = child_node.parent;
+            if previous == Some(parent) && child_node.next_sibling == before {
+                return Ok(());
             }
-            let old = previous.and_then(|p| {
-                let children = &mut nodes.get_mut(Self::slot(p)?)?.children;
-                let index = children.iter().position(|v| v.node() == Some(id))?;
-                Some(children.remove(index))
-            });
-            let children = &mut nodes.get_mut(parent_slot).unwrap().children;
-            let index = before
-                .and_then(|b| children.iter().position(|v| v.node() == Some(b)))
-                .unwrap_or(children.len());
-            children.insert(index, child);
-            nodes.get_mut(id_slot).unwrap().parent = Some(parent);
+            let old = previous.and_then(|p| Self::unlink_child(&mut nodes, p, id_slot));
+            Self::link_child_before(&mut nodes, parent, parent_slot, id, id_slot, child, before);
             old
         };
         drop(old);
@@ -263,7 +375,7 @@ impl Dom {
                 }
             }
             6 => {
-                let value = value.call(&Value(0), &Value::array([])?)?;
+                let value = value.call0()?;
                 self.flatten(value, previous, out, depth + 1)?;
             }
             _ => {
@@ -290,21 +402,196 @@ impl Dom {
         }
         Ok(())
     }
-    pub(super) fn trace_edges(&self, edges: &mut Vec<(u32, u32, u32, u32)>) {
-        for (slot, node) in self.nodes.borrow().iter() {
-            if slot == 0 {
-                continue;
+    fn remove_child(&self, parent: NodeId, child: NodeId) -> Result<(), PropError> {
+        let parent = self.content_of(parent, child);
+        let (old, queue_release) = {
+            let child_slot = Self::slot(child).ok_or_else(|| PropError("released node".into()))?;
+            let mut nodes = self.nodes.borrow_mut();
+            let node = nodes
+                .get(child_slot)
+                .ok_or_else(|| PropError("released node".into()))?;
+            if node.parent != Some(parent) {
+                return Ok(());
             }
-            let id = (slot as u32) << 1;
-            for child in &node.children {
-                edges.push((2, id, 0, child.0));
+            let old = Self::unlink_child(&mut nodes, parent, child_slot);
+            let queue_release = if let Some(node) = nodes.get_mut(child_slot) {
+                node.removed = true;
+                node.disposed
+            } else {
+                false
+            };
+            (old, queue_release)
+        };
+        if queue_release {
+            self.pending_releases.borrow_mut().push(child);
+        }
+        self.bindings
+            .ops
+            .borrow_mut()
+            .push(Op::Remove { parent, child });
+        drop(old);
+        Ok(())
+    }
+    /// Marks nodes created under a disposed reactive owner and queues any that
+    /// were already detached via `remove_child` for synchronous release.
+    fn mark_disposed(&self, ids: &Value) -> Result<(), PropError> {
+        let length = ids.length()?.unwrap_or(0);
+        let mut raw_ids = Vec::with_capacity(length);
+        for index in 0..length {
+            if let Some(id) = ids.index(index)?.as_number() {
+                raw_ids.push(id as u32);
+            }
+        }
+        let mut nodes = self.nodes.borrow_mut();
+        let mut pending = self.pending_releases.borrow_mut();
+        for id in raw_ids {
+            let Some(slot) = Self::slot(id).filter(|&s| s > 0) else {
+                continue;
+            };
+            let Some(node) = nodes.get_mut(slot) else {
+                continue;
+            };
+            node.disposed = true;
+            if node.removed && node.parent.is_none() {
+                pending.push(id);
+            }
+        }
+        Ok(())
+    }
+    /// Removes `stack` roots and any disposed descendants (plus internal scroll
+    /// content containers) from `nodes`, returning released node IDs and
+    /// unlinked `mounted` values for dropping outside the borrow.
+    fn release_subtree(
+        nodes: &mut IdTable<Node>,
+        mut stack: Vec<NodeId>,
+    ) -> (Vec<NodeId>, Vec<Value>) {
+        let mut released = Vec::new();
+        let mut detached = Vec::new();
+        while let Some(id) = stack.pop() {
+            let Some(slot) = Self::slot(id).filter(|&s| s > 0) else {
+                continue;
+            };
+            let Some(node) = nodes.remove(slot) else {
+                continue;
+            };
+            if let Some(parent_id) = node.parent {
+                let prev = node.prev_sibling;
+                let next = node.next_sibling;
+                let parent_slot = Self::slot(parent_id);
+                if let Some(prev_id) = prev {
+                    if let Some(prev_slot) = Self::slot(prev_id)
+                        && let Some(prev_node) = nodes.get_mut(prev_slot)
+                    {
+                        prev_node.next_sibling = next;
+                    }
+                } else if let Some(pslot) = parent_slot
+                    && let Some(parent_node) = nodes.get_mut(pslot)
+                {
+                    parent_node.first_child = next;
+                }
+                if let Some(next_id) = next {
+                    if let Some(next_slot) = Self::slot(next_id)
+                        && let Some(next_node) = nodes.get_mut(next_slot)
+                    {
+                        next_node.prev_sibling = prev;
+                    }
+                } else if let Some(pslot) = parent_slot
+                    && let Some(parent_node) = nodes.get_mut(pslot)
+                {
+                    parent_node.last_child = prev;
+                }
+            }
+            if let Some(val) = node.mounted {
+                detached.push(val);
+            }
+            released.push(id);
+            let content = node.content;
+            let mut cur = node.first_child;
+            while let Some(child_id) = cur {
+                let Some(child_slot) = Self::slot(child_id) else {
+                    break;
+                };
+                let Some(child) = nodes.get_mut(child_slot) else {
+                    break;
+                };
+                cur = child.next_sibling.take();
+                child.prev_sibling = None;
+                child.parent = None;
+                if let Some(val) = child.mounted.take() {
+                    detached.push(val);
+                }
+                if child.disposed || content == Some(child_id) {
+                    stack.push(child_id);
+                }
+            }
+        }
+        (released, detached)
+    }
+    /// Emits `Op::Release` for detached, disposed subtrees queued during the
+    /// outermost browser call and notifies JS to drop their weak table entries.
+    /// Once flushed, a detached node whose creating owner/computation disposed
+    /// cannot be re-inserted in a later batch (same-batch re-insertion and
+    /// externally owned nodes remain valid).
+    pub(super) fn flush_releases(&self) {
+        let candidates = std::mem::take(&mut *self.pending_releases.borrow_mut());
+        if candidates.is_empty() {
+            return;
+        }
+        let (released, detached) = {
+            let mut nodes = self.nodes.borrow_mut();
+            let mut roots = Vec::new();
+            for id in candidates {
+                let Some(slot) = Self::slot(id).filter(|&s| s > 0) else {
+                    continue;
+                };
+                let Some(node) = nodes.get(slot) else {
+                    continue;
+                };
+                if node.disposed && node.removed && node.parent.is_none() {
+                    roots.push(id);
+                }
+            }
+            Self::release_subtree(&mut nodes, roots)
+        };
+        if !released.is_empty() {
+            {
+                let mut ops = self.bindings.ops.borrow_mut();
+                for &id in &released {
+                    ops.push(Op::Release { id });
+                }
+            }
+            for id in released {
+                invoke(55, id, 0, 0, 0.0);
+            }
+        }
+        drop(detached);
+    }
+    fn is_in_place(&self, parent: NodeId, id: NodeId, before: Option<NodeId>) -> bool {
+        let Some(slot) = Self::slot(id) else {
+            return false;
+        };
+        self.nodes
+            .borrow()
+            .get(slot)
+            .is_some_and(|n| n.parent == Some(parent) && n.next_sibling == before)
+    }
+    /// Reports child JS handles solely held by non-root parent nodes.
+    /// Invariant: Rust must clone (`retain`) a traced `Value` before moving it
+    /// into untraced storage outside its owner node so `Values::retain`
+    /// promotes its slot.
+    pub(super) fn trace_edges(&self, edges: &mut Vec<(u32, u32, u32, u32)>) {
+        for (_, node) in self.nodes.borrow().iter() {
+            if let (Some(parent), Some(value)) = (node.parent, &node.mounted)
+                && parent != 1
+            {
+                edges.push((2, parent, 0, value.0));
             }
         }
     }
-    pub(super) fn call(&self, op: u32, args: &Value) -> Result<Value, PropError> {
+    pub(super) fn call(&self, op: u32, args: &Args) -> Result<Value, PropError> {
         match op {
             315 => {
-                let id = Self::id(&args.index(0)?)?;
+                let id = Self::id(args.index(0)?)?;
                 let call = args.index(2)?.as_number().unwrap_or(0.0) as u32;
                 // `ref.measureScrollPosition()` names what it measures.
                 let command = match args.index(1)?.index(0)?.as_string().as_deref() {
@@ -315,6 +602,18 @@ impl Dom {
                     .ops
                     .borrow_mut()
                     .push(Op::Command { id, command });
+                Ok(Value(0))
+            }
+            317 => {
+                self.mark_disposed(args.index(0)?)?;
+                Ok(Value(0))
+            }
+            316 => {
+                let host = Self::id(args.index(0)?)?;
+                self.bindings.ops.borrow_mut().push(Op::SetListened {
+                    host,
+                    listened: args.index(1)?.truthy(),
+                });
                 Ok(Value(0))
             }
             313 => {
@@ -345,7 +644,7 @@ impl Dom {
                     .as_string()
                     .ok_or_else(|| PropError("invalid command".into()))?;
                 if let Some(command) =
-                    protocol::decode_command(&name, compat::Value::new(args.index(2)?))?
+                    protocol::decode_command(&name, compat::Value::new(args.index(2)?.clone()))?
                 {
                     self.bindings
                         .ops
@@ -370,14 +669,14 @@ impl Dom {
                 self.new_node(None, Some(text))
             }
             302 => {
-                let parent = Self::id(&args.index(0)?)?;
+                let parent = Self::id(args.index(0)?)?;
                 let child = args.index(1)?;
                 let before = args.index(2)?.node();
-                self.insert(parent, child, before)?;
+                self.insert(parent, child.clone(), before)?;
                 Ok(Value(0))
             }
             303 => {
-                let id = Self::id(&args.index(0)?)?;
+                let id = Self::id(args.index(0)?)?;
                 let name = args
                     .index(1)?
                     .as_string()
@@ -404,8 +703,13 @@ impl Dom {
                     other => (id, tag, other),
                 };
                 let mut warnings = protocol::Warnings::deferred();
-                let decoded =
-                    protocol::decode_prop(id, tag, name, compat::Value::new(value), &mut warnings)?;
+                let decoded = protocol::decode_prop(
+                    id,
+                    tag,
+                    name,
+                    compat::Value::new(value.clone()),
+                    &mut warnings,
+                )?;
                 self.warnings.borrow_mut().merge(warnings);
                 if let Some(op) = decoded {
                     self.bindings.ops.borrow_mut().push(op);
@@ -413,7 +717,7 @@ impl Dom {
                 Ok(Value(0))
             }
             304 => {
-                let id = Self::id(&args.index(0)?)?;
+                let id = Self::id(args.index(0)?)?;
                 let text = args
                     .index(1)?
                     .as_string()
@@ -422,7 +726,7 @@ impl Dom {
                 Ok(Value(0))
             }
             305 | 309 => {
-                let id = Self::id(&args.index(0)?)?;
+                let id = Self::id(args.index(0)?)?;
                 let name = args
                     .index(1)?
                     .as_string()
@@ -431,8 +735,16 @@ impl Dom {
                     EventKind::from_prop(&name)
                 } else {
                     EventKind::from_handler(&name)
-                }
-                .ok_or_else(|| PropError(format!("unknown event name {name}")))?;
+                };
+                // An `on*` name NSH does not know (a typo, `onDoubleClick`
+                // carried over from the DOM) is reported and skipped, as
+                // QuickJS' renderer does, instead of failing the mount.
+                let Some(event) = event else {
+                    self.warnings
+                        .borrow_mut()
+                        .warn(format!("unsupported prop `{name}`"));
+                    return Ok(Value(0));
+                };
                 self.bindings.ops.borrow_mut().push(Op::Listen {
                     id,
                     event,
@@ -441,7 +753,7 @@ impl Dom {
                 Ok(Value(0))
             }
             308 => {
-                let parent = Self::id(&args.index(0)?)?;
+                let parent = Self::id(args.index(0)?)?;
                 let value = args.index(1)?;
                 let old = args.index(2)?;
                 let before = args.index(3)?.node();
@@ -449,73 +761,98 @@ impl Dom {
                     .map(|index| old.index(index))
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut next = Vec::new();
-                self.flatten(value, &previous, &mut next, 0)?;
-                let next_ids = next
+                self.flatten(value.clone(), &previous, &mut next, 0)?;
+                let next_ids = next.iter().map(Self::id).collect::<Result<Vec<_>, _>>()?;
+                let prev_ids = previous
                     .iter()
                     .map(Self::id)
-                    .collect::<Result<std::collections::HashSet<_>, _>>()?;
-                for child in &previous {
-                    if !next_ids.contains(&Self::id(child)?) {
-                        self.call(306, &Value::array([args.index(0)?, child.clone()])?)?;
+                    .collect::<Result<Vec<_>, _>>()?;
+                if prev_ids == next_ids {
+                    // Common case on keyed list refreshes: verify all nodes are
+                    // already mounted under `parent` in order before `before`.
+                    let all_in_place = {
+                        let nodes = self.nodes.borrow();
+                        let content = Self::slot(parent)
+                            .and_then(|s| nodes.get(s))
+                            .and_then(|n| n.content);
+                        let mut anchor = before;
+                        let mut ok = true;
+                        for &id in next_ids.iter().rev() {
+                            let target = match content {
+                                Some(c) if c != id => c,
+                                _ => parent,
+                            };
+                            let Some(slot) = Self::slot(id) else {
+                                ok = false;
+                                break;
+                            };
+                            if !nodes.get(slot).is_some_and(|n| {
+                                n.parent == Some(target) && n.next_sibling == anchor
+                            }) {
+                                ok = false;
+                                break;
+                            }
+                            anchor = Some(id);
+                        }
+                        ok
+                    };
+                    if all_in_place {
+                        return Value::array(next);
+                    }
+                }
+                if !prev_ids.is_empty() {
+                    if next_ids.len() <= 8 {
+                        for prev_id in prev_ids {
+                            if !next_ids.contains(&prev_id) {
+                                self.remove_child(parent, prev_id)?;
+                            }
+                        }
+                    } else {
+                        let next_set: std::collections::HashSet<_> =
+                            next_ids.iter().copied().collect();
+                        for prev_id in prev_ids {
+                            if !next_set.contains(&prev_id) {
+                                self.remove_child(parent, prev_id)?;
+                            }
+                        }
                     }
                 }
                 let mut anchor = before;
-                for child in next.iter().rev() {
-                    let id = Self::id(child)?;
-                    self.insert(parent, child.clone(), anchor)?;
+                for (child, &id) in next.iter().zip(next_ids.iter()).rev() {
+                    let target = self.content_of(parent, id);
+                    if !self.is_in_place(target, id, anchor) {
+                        self.insert_at(target, child.clone(), id, anchor)?;
+                    }
                     anchor = Some(id);
                 }
                 Value::array(next)
             }
             306 => {
-                let child = Self::id(&args.index(1)?)?;
-                let parent = self.content_of(Self::id(&args.index(0)?)?, child);
-                let old = {
-                    let child_slot =
-                        Self::slot(child).ok_or_else(|| PropError("released node".into()))?;
-                    let mut nodes = self.nodes.borrow_mut();
-                    let node = nodes
-                        .get(child_slot)
-                        .ok_or_else(|| PropError("released node".into()))?;
-                    if node.parent != Some(parent) {
-                        return Ok(Value(0));
-                    }
-                    let parent_slot = Self::slot(parent).unwrap();
-                    let children = &mut nodes.get_mut(parent_slot).unwrap().children;
-                    let index = children
-                        .iter()
-                        .position(|v| v.node() == Some(child))
-                        .unwrap();
-                    let old = children.remove(index);
-                    nodes.get_mut(child_slot).unwrap().parent = None;
-                    old
-                };
-                self.bindings
-                    .ops
-                    .borrow_mut()
-                    .push(Op::Remove { parent, child });
-                drop(old);
+                let parent = Self::id(args.index(0)?)?;
+                let child = Self::id(args.index(1)?)?;
+                self.remove_child(parent, child)?;
                 Ok(Value(0))
             }
             307 => {
                 let id = args.index(0)?.as_number().unwrap_or(0.0) as u32;
-                let Some(slot) = Self::slot(id).filter(|&s| s > 0) else {
-                    return Ok(Value(0));
-                };
-                let node = self.nodes.borrow_mut().remove(slot);
-                if let Some(node) = node {
+                let (released, detached) = {
                     let mut nodes = self.nodes.borrow_mut();
-                    for child in &node.children {
-                        if let Some(child_slot) = child.node().and_then(Self::slot)
-                            && let Some(child) = nodes.get_mut(child_slot)
-                        {
-                            child.parent = None;
+                    Self::release_subtree(&mut nodes, vec![id])
+                };
+                if !released.is_empty() {
+                    {
+                        let mut ops = self.bindings.ops.borrow_mut();
+                        for &rid in &released {
+                            ops.push(Op::Release { id: rid });
                         }
                     }
-                    drop(nodes);
-                    self.bindings.ops.borrow_mut().push(Op::Release { id });
-                    drop(node);
+                    for &rid in &released {
+                        if rid != id {
+                            invoke(55, rid, 0, 0, 0.0);
+                        }
+                    }
                 }
+                drop(detached);
                 Ok(Value(0))
             }
             _ => Err(PropError("unknown DOM operation".into())),

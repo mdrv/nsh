@@ -46,6 +46,8 @@ mount(() => (
 
 `onCompositionChange({ composing })` 在此视图开始输入法组合输入时报告 `true`，结束时报告 `false`，取消也会报告结束。组合中的文本更新保持当前状态。回调执行时，会话的 `composing` 值和已提交文本已经更新，应用可以在组合输入期间保留编辑器视图，在结束时释放它。开始或取消组合输入可以保持文档及其修订号不变；`onChange` 报告文档修改。
 
+输入法正在某个视图中组合输入时，应用修改了组合输入所在的文本（例如聊天输入框的发送按钮调用 `clearContent()` 或 `setContent()`，或 `dispatch` 替换了光标前后的文本），这次组合输入就此结束，与平台文本视图在文本被设置时的行为一致：`onCompositionChange` 报告 `false`，正在组合的文本被丢弃，不会在之后输入到新内容里。输入法已经提交的文本照常在文档中；修改文档其他位置不会打断组合输入。
+
 `onReadonlyInput()` 在用户往不可编辑的编辑器（`editable={false}`、编辑器的 `editable: false` / `setEditable(false)`，或插件的 `editable`）里输入文字时触发，这些文字不会进入文档：硬件键盘输入的字符、软键盘的输入和输入法提交的文字，每次变化触发一次。应用可以用它提示进入编辑，例如阅读视图在用户开始打字时切换到编辑。应用自己插入的文字、删除和粘贴不会报告。键盘替换已输入的词时（自动更正、选候选词）会再触发一次，所以它只表示用户在打字，不能当作字数。
 
 ```tsx
@@ -72,13 +74,27 @@ mount(() => (
 
 ### 尺寸
 
-编辑器的尺寸如同 `height: auto` 的块：不设高度时，它的高度是文档按其宽度排版后的高度加上内边距，并随每次编辑增高或变矮。`maxHeight`（`max-h-*`）让它停在该高度，此后文档在其中滚动，并保持光标可见，与多行 `Input` 一样；`minHeight`（`min-h-*`）让它至少有该高度。设置高度或弹性尺寸（`h-*`、`flex-1`）时，它是一个固定的盒子，文档在其中滚动。聊天输入框就是设置了 `maxHeight`、不设高度的编辑器：
+编辑器的尺寸如同 `height: auto` 的块：不设高度时，它的高度是文档按其宽度排版后的高度加上内边距，并随每次编辑增高或变矮。`maxHeight`（`max-h-*`）让它停在该高度，此后文档在其中滚动，并保持光标可见，与多行 `Input` 一样；`minHeight`（`min-h-*`）让它至少有该高度。编辑器周围的滚动视图同样会保持光标可见，所以放在 `Scroll` 中、不设高度的编辑器会随输入位置增高并保持该行可见。设置高度或弹性尺寸（`h-*`、`flex-1`）时，它是一个固定的盒子，文档在其中滚动。聊天输入框就是设置了 `maxHeight`、不设高度的编辑器：
 
 ```tsx
 <RichEditor editor={editor} class="max-h-40 px-3 py-2" />
 ```
 
 `onContentSizeChange={({ contentSize }) => …}` 与 `Input` 的同名事件一样，在已排版文档的尺寸变化时报告，每帧最多一次。`contentSize` 是完整内容流的尺寸，单位为点，包含视口外的块，不含 `content` 部件的内边距，且独立于固定的视口高度。滚动不会触发该事件，滚动偏移请用 `onScroll`。
+
+### 滚动
+
+使用 `onScroll={({ offset, contentSize, size }) => …}` 跟踪阅读位置。首次排版完成后会触发一次，此后滚动偏移、可滚动内容尺寸或视口尺寸变化也会触发。三者的单位都是点。`offset.x` 为零。`contentSize` 包含 `content` 部件的内边距，至少与视口一样大。
+
+| Ref 方法 | 用途 |
+| --- | --- |
+| `scrollOffset()` | 异步返回当前偏移。保存这个值，之后就能恢复阅读位置。 |
+| `setScrollOffset(offset)` | 立即滚动到偏移的 `y` 坐标，超出时取可滚动范围内的最近值。 |
+| `scrollToPosition(pos, options?)` | 滚动到 ProseMirror 文档位置，同时保留选区。`block` 控制块或文本行的对齐方式，可取 `"start"`、`"center"`、`"end"` 或 `"nearest"`（默认）。 |
+
+`scrollToPosition` 默认带动画。在选项中设置 `animated: false` 即可立即滚动。长文档中的块即使尚未排版，也可以滚动到其中的位置。
+
+编辑器框变矮时（软件键盘顶起页面、窗口被缩小等），如果光标之前就在可视区域内，编辑器会滚动以保持光标可见，像多行 `Input` 一样；光标本来就在视野之外（用户滚去了别处）时，尺寸变化不会把视图拉回光标。
 
 ### 触摸选区
 
@@ -136,7 +152,7 @@ const inLink = () => (revision(), editor.isActive("link"));
 
 链接菜单用 `chain([extendMarkRange("link"), command("setLink", { href })])` 编辑光标所在的链接，用同样的 `extendMarkRange` 之后的 `command("unsetLink")` 移除它。
 
-`contentLayer` 是应用自己铺在文档上的一层，位于滚动的内容框之内：它里面的内容与文字在同一帧一起移动。它的子元素按内容框的点来摆放，`editor.nodeRect(pos)`（从 `pos` 开始的块的框）和 `editor.coordsAtPos(pos)` 用的就是这套坐标：块边距里的手柄、节点旁的标记。这一层本身不接收按压，它的子元素接收。
+`contentLayer` 是应用自己铺在文档上的一层，位于滚动的内容框之内：它里面的内容与文字在同一帧一起移动。它的子元素按内容框的点来摆放，`editor.nodeRect(pos)`（从 `pos` 开始的块的框）和 `editor.coordsAtPos(pos)` 用的就是这套坐标：块边距里的手柄、节点旁的标记。这一层本身不接收按压，它的子元素接收。位置正好落在软换行处时，`editor.coordsAtPos(pos, -1)` 给出上一行的行尾，`editor.coordsAtPos(pos)` 给出下一行的行首，与 ProseMirror 的 `side` 参数相同。
 
 ```tsx
 const box = editor.nodeRect(blockStart);
@@ -152,11 +168,13 @@ const box = editor.nodeRect(blockStart);
 复制或剪切时，选区以两种形式放到剪贴板上，和 ProseMirror 一样：纯文本（启用 `markdown` 扩展的 `copyAsMarkdown` 时为
 Markdown），以及按 schema 的 `renderHTML` 写出的 HTML，邮件、文档和其他编辑器粘贴时会保留格式。HTML 上标记了复制的切片
 （`data-pm-slice`），所以粘贴回 `RichEditor` 时得到同样的节点：提及等行内节点保留，列表项的一部分仍是列表项的一部分，空格
-也保留。其他来源的 HTML 按 schema 的解析规则读取。Rust 插件可以用 `transform_copied` 修改复制的内容。
+也保留。其他来源的 HTML 按 schema 的解析规则读取。剪贴板里只有纯文字时，粘贴的文字和打字一样，带上没选中文字时打开或关掉的格式
+（比如粘贴前刚点了工具栏的粗体），没有这样的格式时用插入处的格式；带格式的内容保留自己的格式。Rust 插件可以用
+`transform_copied` 修改复制的内容。
 
 ### 粘贴和拖入的文件
 
-文件交给应用，由应用决定它们变成什么（图片节点、附件、指向上传副本的链接）；编辑器不为它们插入任何内容，选区保持不变，应用在选区处插入自己生成的内容。粘贴图片或在文件管理器中复制的文件时调用 `onPasteFiles`，参数为 `{ paste: { files, tooLarge, uris, text, html } }`：`files` 是带字节的图片（`{ name, mime, data }`），`uris` 是被复制文件的 `file:` URL，`text` 和 `html` 是随文件一起复制的文字（从 Office 复制时会同时带上选区截图和文字），应用可改为插入文字。`pasteMaxSize` 指定读取每个文件的字节上限。超过上限的文件以 `{ name, mime, size }` 列在 `tooLarge` 中，即使所有文件都超过了上限。在桌面平台上，从其他应用拖到编辑器上的文件或网页链接调用它的 `onFileDrop`，参数为 `{ uris, mimeTypes, links }`，与[视图的文件拖放](./view.md#桌面文件拖放)相同；`onFileDragEnter` / `onFileDragLeave` 跟随拖动，可用于显示「松开以添加附件」之类的提示。没有 `onFileDrop` 时，拖入的文件和链接交给外层监听的视图。
+文件交给应用，由应用决定它们变成什么（图片节点、附件、指向上传副本的链接）；编辑器不为它们插入任何内容，选区保持不变，应用在选区处插入自己生成的内容。粘贴图片或在文件管理器中复制的文件时调用 `onPasteFiles`，参数为 `{ paste: { files, tooLarge, uris, text, html } }`：`files` 是带字节的图片（`{ name, mime, data }`），`uris` 是被复制文件的 `file:` URL，`text` 和 `html` 是随文件一起复制的文字（从 Office 复制时会同时带上选区截图和文字），应用可改为插入文字。在原生平台上，收到事件的应用可以读取这些 URL 对应的文件，范围与粘贴到 `Input` 时相同。`pasteMaxSize` 指定读取每个文件的字节上限。超过上限的文件以 `{ name, mime, size }` 列在 `tooLarge` 中，即使所有文件都超过了上限。在桌面平台上，从其他应用拖到编辑器上的文件或网页链接调用它的 `onFileDrop`，参数为 `{ uris, mimeTypes, links }`，与[视图的文件拖放](./view.md#桌面文件拖放)相同；`onFileDragEnter` / `onFileDragLeave` 跟随拖动，可用于显示「松开以添加附件」之类的提示。没有 `onFileDrop` 时，拖入的文件和链接交给外层监听的视图。
 
 从其他应用或其他视图拖到编辑器上的文字插在松手的位置：光标移到那里，文字像粘贴一样插入（拖动带 HTML 时一并使用，经过 `transformPasted` 和 `handlePaste`），算一步撤销。目前 iOS 会派发文字拖放；桌面平台和 Android 上文字拖动仍由平台处理。
 
@@ -192,6 +210,35 @@ const editor = createRichEditor({ schema, doc: schema.parse("Hello") });
 
 `RichSchema` 读写文档：`parse(content, format?)`（默认纯文本，也可以是 `"markdown"`、`"html"` 或 JSON）、`parseMarkdown(markdown)`、`serialize(doc, format?)`（默认 Markdown，也可以是 `"text"`、`"html"`、`"json"`）以及 `check(doc)`，它返回填好属性默认值的文档。`nodes`、`marks` 和 `topNode` 列出它的类型。Markdown 对应起步 schema 的名称（`paragraph`、`heading`、`blockquote`、`codeBlock`、`bulletList`、`orderedList`、`listItem`、`bold`、`italic`、`code`、`link`、`strike`）。
 
+粗体和斜体可以从同一处开始，在不同位置结束。例如，`**_重要_：请保存**` 导出为 Markdown 再导入后，整句仍为粗体，只有“重要”两个字同时为斜体。
+
+导入 `[https://example.org](/guide "Guide")` 时，链接显示 `https://example.org`，跳转地址是 `/guide`，标题是 `Guide`。
+链接文字或图片替代文字中的网址（例如 `https://example.org/file_name`）在导出 Markdown 再导入后保持原样。
+引用式链接和图片可以使用文档中任意位置的定义。导出 Markdown 时，目标地址和可选标题会写在链接或图片旁边。
+RichEditor 会将链接文字、图片替代文字、地址和标题中的回车和换行分别导出为 `&#13;` 和 `&#10;`。这样即使文字中有空行，重新导入时也能保留完整的链接和图片。
+地址中含有空格、制表符或其他 ASCII 控制字符时，RichEditor 会用尖括号括住地址。
+如果链接或图片的地址或标题里含有 `&copy;` 这六个字符，RichEditor 会将它们导出为 `\&copy;`，再次导入时保留原文。
+
+取消链接后，将文档导出为 Markdown 再导入，原来的网址或邮箱仍是普通文本。
+例如，RichEditor 会将纯文本 `https://example.org` 写成 `https\://example.org`，也会转义 `www.example.org` 中的第一个点和邮箱地址中的 `@`。
+
+导出 Markdown 再导入时，段落会保留行首和行尾的空格与制表符。例如，`# 计划` 前面有一个空格时，RichEditor 会将这行文字写成 `&#32;# 计划`，再次导入后仍是普通段落。
+软换行前有多个空格时，RichEditor 会将最后一个空格写成 `&#32;`，避免软换行变成硬换行。
+
+导出 Markdown 再导入时，标题会保留首尾的空格和制表符。例如，`## &#32;# 计划&#9;` 会保留 `# 计划` 前的空格和末尾的制表符。
+
+多行标题导出为 Markdown 后再导入，各行仍属于同一个标题。RichEditor 可以在一级、二级标题下方分别加上 `===` 和 `---`，保留行间的硬换行。
+如果直接换行会拆开标题或丢失空格，RichEditor 会用 `&#13;` 或 `&#10;` 保留换行。标题末尾的硬换行，以及三至六级标题中的硬换行，导入后会变成文本中的换行符。
+
+列表项可以用标题、引用、代码块或子列表开头。导出为 Markdown 再导入后，这些内容仍在原来的列表项中。
+
+相邻的列表导出为 Markdown 后再导入，仍各自独立。有序列表会保留各自的起始编号。
+例如，RichEditor 可以用 `1.` 开始第一组列表，用 `5)` 开始第二组。
+
+导出 Markdown 时，RichEditor 会把代码块语言标识里的反引号和 ASCII 空白字符写成字符引用。
+例如，`Objective C` 会写成 `Objective&#32;C`，反引号会写成 `&#96;`。
+再次导入时，语言标识保持完整，代码正文也保持原样。
+
 ## 命令
 
 命令是一个值：`toggleMark("bold")` 创建一个对象，应用可以保存它、绑定到按键、传给编辑器。`editor.run(command)` 运行它并返回是否生效；`editor.can(command)` 只询问而不做任何修改，工具栏用它决定按钮是否可用。`editor.isActive(name, attrs?)` 判断某个标记或节点在选区处是否生效（`isActive("heading", { level: 2 })`）。
@@ -219,6 +266,8 @@ const canIndent = editor.can(sinkListItem("listItem"));
 
 ## 会话
 
+`createRichEditor(options)` 返回一个 `RichEditorSession`，即 `RichEditor` 显示的对象（`editor={…}`）：
+
 | 成员 | 含义 |
 | --- | --- |
 | `state`、`doc`、`selection` | 以 JSON 表示的状态、文档和选区，读取时生成 |
@@ -232,7 +281,7 @@ const canIndent = editor.can(sinkListItem("listItem"));
 | `on(event, listener)` | 每次发生 `event` 后，在 JS 的下一轮以它的数据调用 `listener`：`revision`（`{ revision }`，每次修改之后，无论来自何处）、`update`、`selectionUpdate`、`transaction`、`focus`、`blur`、`delete`。返回一个停止监听的函数；在组件渲染期间添加的监听器随组件一起停止 |
 | `focus()`、`blur()` | 把键盘焦点移到显示编辑器的视图，或从中移开 |
 
-`insertContent` 收到文本、Markdown 或 JSON 时，内容会在边缘打开并适配插入位置：光标位于文本中时，一个段落会拼接进光标前后的文本；列表、表格等无法内联放入的结构仍作为块插入。HTML 字符串遵循 Tiptap 的 `insertContent`：裸文本或内联标记拼进文本，显式的块元素作为块插入。
+`insertContent` 收到文本、Markdown 或 JSON 时，内容会在边缘打开并适配插入位置：光标位于文本中时，一个段落会拼接进光标前后的文本；列表、表格等无法内联放入的结构仍作为块插入。HTML 字符串遵循 Tiptap 的 `insertContent`：裸文本或内联标记拼进文本，显式的块元素作为块插入。块落在只放得下内联内容的地方、而外面那层节点一劈开就得给它两半补上缺的内容时（`details` 就是这样：标题行只放得下字），块会放到那个节点后面：折叠还是一个折叠，块排在它旁边。
 
 位置的计算与 ProseMirror 相同：文本按 UTF-16 码元计数，叶子节点计为一，有内容的节点计其两个边界。需要在编辑后仍然有效的东西，在节点属性或标记中保存一个 id。位置查询（`resolve(pos)`、`nodeAt(pos)`、`coordsAtPos(pos)`、`findParentNode(name, pos)` 等）在位置超出文档（`0` 到 `doc.content.size`）时抛出 `RangeError`，与 ProseMirror 的 `resolve` 相同；那里没有东西时回答 `null`（`nodeAt` 在节点末尾，`coordsAtPos` 在没有视图显示编辑器时）。`run` 和 `can` 遇到编辑器不认识的命令、节点或标记类型时抛出 `TypeError`。
 
@@ -378,7 +427,7 @@ suggestions.capturing = true;
 editor.setDecorations("suggestions", [{ from: 5, to: 9, kind: "inline", attrs: { class: "bg-accent" } }]);
 ```
 
-- `captureKeys(keys, handler)`：`capturing` 为 true 时，编辑器消费这些按键，并随即告诉 `handler` 按下的是哪一个；键盘响应与没有插件时一样快。
+- `captureKeys(keys, handler)`：`capturing` 为 true 时，编辑器消费这些按键，并随即告诉 `handler` 按下的是哪一个；键盘响应与没有插件时一样快。handler 返回 `false` 时把按键交回（对应 ProseMirror 的 `handleKeyDown` 返回 `false`）：编辑器随后像没有捕获这个键一样移动光标或删除。返回值在下一个 JS 轮次才到，期间文档或选区变了（先输入了别的键），这次交回就会丢弃。
 - `editor.setDecorations(key, decorations)`：视图绘制在文档之上、不改变文档的行内属性、节点属性和小部件。它们随每次修改移动，直到再次设置。
 - `filterTransaction(hook)` 和 `appendTransaction(hook)` 在应用自己的调用（`run`、`dispatch`、`setContent`……）中看到这些调用产生的事务：`filterTransaction` 可以丢弃一个事务，`appendTransaction` 可以返回一个与之一起应用的事务。`on("revision", …)` 收到每次修改，包括输入。
 
@@ -446,12 +495,39 @@ editor.on("transaction", () => {
 editor.run(insertMention(editor.suggestion("mention")!.range, "u1", "Joan"));
 ```
 
-- `link(options?)`：在 URL 后输入空格或 Enter 时，URL 变为链接，粘贴文本中的 URL 也一样（`autolink`）；在选区上粘贴 URL 会给选区加上链接（`linkOnPaste`）；按住 Mod 点按链接，或在编辑器只读时点按，会通过应用的 URL 处理打开它（`openOnClick`）；`enableClickSelection` 点按时选中整个链接。带协议和不带协议的 URL（`nsh.dev`、`https://nsh.dev/docs`、电子邮件地址）都能识别，不带协议的主机名使用 `defaultProtocol`（`http`）。链接接受 `http`、`https`、`ftp`、`ftps`、`mailto`、`tel`、`callto`、`sms`、`cid`、`xmpp` 以及 `protocols` 中的协议，因此 `setLink({ href })`、`toggleLink(attrs?)` 和自动链接会把脚本（`javascript:`）和 data URL 挡在外面。链接标记读写 HTML 时会挡掉 `javascript:`、`vbscript:` 和 `data:` URL（不论大小写，协议名中夹有空白或控制字符也一样）：这样的 `<a>` 读入为普通文字，这样的 `href` 也不会写出。其他 URL，包括应用自己的协议，照原样读入和写出。`unsetLink()` 移除选区所在的链接。在桌面平台和桌面形态的 Web 上，指针停在带链接的文字上时，会在指针下方显示链接的 `title` 和目的地，与 [TextView 的链接](./text-view.md)相同；在链接里按压和输入照常进行。由应用的标记视图渲染的文字，显示应用元素自己的内容。
+- `link(options?)`：在 URL 后输入空格或 Enter 时，URL 变为链接，粘贴文本中的 URL 也一样（`autolink`）；在选区上粘贴 URL 会给选区加上链接（`linkOnPaste`）；按住 Mod 点按链接，或在编辑器只读时点按，会通过应用的 URL 处理打开它（`openOnClick`）；`enableClickSelection` 点按时选中整个链接。带协议和不带协议的 URL（`nsh.dev`、`https://nsh.dev/docs`、电子邮件地址）都能识别，不带协议的主机名使用 `defaultProtocol`（`http`）。链接接受 `http`、`https`、`ftp`、`ftps`、`mailto`、`tel`、`callto`、`sms`、`cid`、`xmpp` 以及 `protocols` 中的协议，因此 `setLink({ href })`、`toggleLink(attrs?)` 和自动链接会把脚本（`javascript:`）和 data URL 挡在外面。链接标记读写 HTML 时会挡掉 `javascript:`、`vbscript:` 和 `data:` URL（不论大小写，协议名中夹有空白或控制字符也一样）：这样的 `<a>` 读入为普通文字，这样的 `href` 也不会写出。其他 URL，包括应用自己的协议，照原样读入和写出。`unsetLink()` 移除选区所在的链接。在桌面平台和桌面形态的 Web 上，指针停在带链接的文字上时，会在指针下方显示链接的 `title` 和目的地，与 [TextView 的链接](./text-view.md)相同；在链接里按压和输入照常进行。由应用的标记视图渲染的文字，显示应用元素自己的内容。应用自己显示链接卡片时，可用 `link({ hint: false })` 关掉这个提示，链接的去向改由应用显示。
 - `characterCount(options?)`：`editor.characters(mode?)` 统计文本的字符（`"textSize"`，与 JS 的 `length` 一样按 UTF-16 单元）或文档的位置数（`"nodeSize"`）；`editor.words()` 统计词数（Unicode 词边界）。设置 `limit` 后，会超出上限的修改被拒绝，粘贴的内容被截到放得下的长度；超出上限的初始文档会被截短（`autoTrim`）。`setCharacterLimit(limit)` 修改上限，`editor.characterLimit` 读取上限。
 - `suggestion(options?)`：跟踪光标前输入的触发字符（`char`，默认 `@`）。`allowSpaces` 让查询可以包含空格，`allowedPrefixes` 列出触发字符前可以出现的字符（默认一个空格；`anyPrefix` 接受任何字符），`startOfLine` 要求触发字符位于行首（`/` 命令菜单）。`editor.suggestion(key)` 给出 `{ active, range, query, text, lastKey, keyCount, open }`；活动范围带有应用的 `decorationClass`（查询为空时还有 `decorationEmptyClass`）。建议活动期间，`captureKeys` 中的按键归应用的列表：编辑器接收它们并把最后一个记录在状态中；Escape 关闭建议（`exitSuggestion(key)` 也可以）。`setSuggestionOpen(open, key?)` 告诉建议当前查询下列表是否显示（即状态中的 `open`）：关闭时，`captureKeys` 中的按键交给编辑器继续处理，没有匹配时 Enter 照常发送或换行，Escape 仍然关闭建议。它只对设置时的查询有效，查询每次变化都要重新设置；在此之前列表视为打开，按键归列表。异步加载条目的列表（例如远程搜索联系人）要等确定列表为空后再关闭，结果还在加载时不要关闭，否则 Enter 会在结果到达之前就生效。在 `plugins` 中，建议要放在 `starterKit()` 和应用自己的按键之前，按键才会先到达它。`replaceSuggestion(content, key?)` 用文本或 JSON 内容替换触发字符和查询。
 - `withMention(schema, { name?, char? })` 添加 Tiptap 的提及节点：带 `id`、`label` 和触发字符的行内原子节点，在文本中写作 `@label`，在 HTML 中写作 `<span data-type="mention">`。`insertMention(range, id, label?)` 用一个提及和一个空格替换建议的范围。
 
 弹出层属于应用：它读取建议的状态，放在 `coordsAtPos(range.from)` 处，并以自己的方式绘制条目。
+
+## 查找与替换
+
+`search` 插件就是 ProseMirror 的 [`prosemirror-search`](https://github.com/ProseMirror/prosemirror-search)，名称与它一致：设置查询后，所有匹配都会高亮，再用命令在匹配之间移动和替换。
+
+```tsx
+import { createRichEditor, findNext, findPrev, replaceAll, replaceNext, search, setSearchState, starterKit } from "nsh/base";
+
+const editor = createRichEditor({ plugins: [starterKit(), search()] });
+
+// 查找栏的输入变化时：
+editor.run(setSearchState({ search: "colour", replace: "color", caseSensitive: false, wholeWord: true }));
+const count = editor.getMatchHighlights().length;
+
+editor.run(findNext()); // 选中下一个匹配（Enter），到末尾回到开头
+editor.run(findPrev()); // 上一个（Shift-Enter）
+editor.run(replaceNext()); // 替换选中的匹配，并选中下一个
+editor.run(replaceAll()); // 全部替换，一次撤销
+```
+
+- `setSearchState(query, range?)` 设置查询：`search`（文本；`regexp: true` 时是正则表达式）、`caseSensitive`、`wholeWord`、`replace`，以及 `literal`。不设 `literal` 时，`search` 和 `replace` 里的 `\n`、`\t`、`\\` 分别是换行、制表符和反斜杠。`replace` 里 `$&` 表示整个匹配，`$1`..`$9` 表示正则表达式的分组。`range`（`{ from, to }`）只搜索文档的这一部分。空查询或无效的正则表达式找不到任何内容。
+- 匹配只在一个段落（或其他块）之内，可以跨过粗体、链接等标记，但不会跨过图片或提及。
+- `findNext()` / `findPrev()` 选中下一个 / 上一个匹配，到头后回绕；`findNextNoWrap()` / `findPrevNoWrap()` 到头即停。`replaceNext()` 替换选中的匹配并选中下一个（`replaceNextNoWrap()` 不回绕）；`replaceCurrent()` 替换后保持新文本选中；`replaceAll()` 作为一次修改替换全部匹配。什么都没做时返回 `false`。
+- `editor.getSearchState()` 返回 `{ query, range }`（没有插件时为 `null`）；`editor.getMatchHighlights()` 按顺序返回各匹配的范围，「第 3 个，共 12 个」就是选区在其中的位置。在 `transaction` 事件里读取。
+- 匹配用 `matchClass`（`bg-amber-400/30`）绘制，选中的匹配用 `activeMatchClass`（`bg-amber-400/70`）：`search({ matchClass, activeMatchClass })`。`search({ initialQuery, initialRange })` 可以带初始查询。
+
+查找栏由应用自己实现：输入框、快捷键（Mod-f、Enter、Escape）和显示位置。
 
 ## 块编辑器
 
@@ -566,3 +642,7 @@ Tab 与 Shift-Tab 在单元格之间移动，在最后一个单元格按 Tab 会
 - `moveTableRow({ from, to, select })` 与 `moveTableColumn({ from, to, select })` 移动一行或一列，连同其合并单元格跨越的行或列；`setColumnWidth({ col, width })` 与 `setRowHeight({ row, height })` 设置尺寸（`null` 表示随内容）。这些命令接受 `table`（表格之前的位置），以作用于选区所在表格之外的表格。
 
 表格可读写 HTML（`<table>` 与 `<th>` / `<td>`、`colspan`、`rowspan` 和 `data-colwidth`）和 Markdown：带表头行且每个单元格只有一个段落的表格写成 GFM 管道表格，其他表格写成其 HTML，读回后保持不变。纯文本中，一行是用制表符分隔的单元格组成的一行文字。
+
+## 无障碍
+
+屏幕阅读器把编辑器读作一个多行文本框，以它的 `accessibilityLabel` 称呼（没有设置时用它的 `placeholder`），内容是文档显示出来的样子：行内节点读作它显示的文字（它的 `renderText`，提及读作 `@Alice`），行内图片读作它的 `alt`，换行另起一行，每个文本块（段落、标题、列表项）各占一行。光标和选区按它们在这段文字中的位置报告给屏幕阅读器。编辑器画在文字行里的内容只在这段文字里读，行内节点视图自身的元素也是如此：它读作什么由节点的 `renderText` 决定。编辑器绘制的控件可以单独到达：任务项的复选框，以及 `details` 块的折叠标记（以摘要称呼，并报告是否展开）；块级节点视图也可以单独到达。

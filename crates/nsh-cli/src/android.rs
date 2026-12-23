@@ -17,9 +17,12 @@ use serde::Deserialize;
 use crate::apple::{Color, LaunchScreen, Themed};
 
 mod class_file;
+mod dev_route;
 mod libraries;
 mod library_manifest;
 mod library_resources;
+
+pub(crate) use dev_route::{Cleartext, DevRoute};
 
 /// The Android package name derived from the app's top-level `id`.
 pub(crate) fn derive_application_id(id: &str) -> anyhow::Result<String> {
@@ -66,8 +69,9 @@ pub(crate) use libraries::{Library, file_sha256};
 /// Minimum Android version (API 26, Android 8.0), as the runtime is built.
 pub(crate) const MIN_SDK: u32 = 26;
 /// The Android version apps target unless `nsh.json` `android.targetSdk`
-/// names another (API 35, Android 15: what Google Play requires).
-pub(crate) const DEFAULT_TARGET_SDK: u32 = 35;
+/// names another (API 36, Android 16: what Google Play requires of new apps
+/// and updates since 2026-08-31).
+pub(crate) const DEFAULT_TARGET_SDK: u32 = 36;
 /// The ABIs the runtime is built for: `nsh package --abi`'s values.
 pub(crate) const ABIS: [&str; 3] = ["arm64-v8a", "armeabi-v7a", "x86_64"];
 /// The ABIs `nsh package` puts into an APK unless `--abi` names others:
@@ -146,6 +150,11 @@ impl Sdk {
         }
     }
 
+    /// The SDK's directory.
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub(crate) fn adb(&self) -> PathBuf {
         self.root.join("platform-tools/adb")
     }
@@ -197,7 +206,7 @@ impl Sdk {
             let include = include.display().to_string().replace('\\', "/");
             extra.push_str(&format!(" -idirafter \"{include}\""));
         }
-        let mut cmd = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+        let mut cmd = crate::rust_app::cargo_command();
         cmd.env(format!("CC_{env_triple}"), &clang)
             .env(format!("CXX_{env_triple}"), &clangxx)
             .env(format!("AR_{env_triple}"), bin.join("llvm-ar"))
@@ -302,19 +311,33 @@ fn newest(dir: &Path) -> Option<PathBuf> {
 pub(crate) struct Apk<'a> {
     pub(crate) package: &'a str,
     pub(crate) label: &'a str,
+    /// The app's name in other languages (`nsh.json` `localizedNames`, by
+    /// language as Xcode names them). With any, the manifest's label is a
+    /// string resource, `@string/nsh_app_name`: `label` in `values/`, each
+    /// language's name in its `values-<qualifier>/` ([`label_resources`]),
+    /// which the launcher shows in the user's language.
+    pub(crate) localized_labels: &'a BTreeMap<String, String>,
     pub(crate) version_name: &'a str,
     pub(crate) version_code: u32,
     /// The API level the app targets (`targetSdkVersion`), which it also
     /// compiles against.
     pub(crate) target_sdk: u32,
+    /// The oldest API level the app runs on (`minSdkVersion`): [`MIN_SDK`]
+    /// unless `nsh.json` `android.minSdk` raises it. Its Java libraries
+    /// may need up to this level, and `d8` desugars them for it. The
+    /// runtime and the app's native code stay built for [`MIN_SDK`], which
+    /// runs on every later level.
+    pub(crate) min_sdk: u32,
+    /// Screen orientation declared on the app's main `<activity>`
+    /// (`android:screenOrientation`), from `nsh.json`
+    /// `android.screenOrientation`. `None` leaves the attribute off.
+    pub(crate) screen_orientation: Option<&'a str>,
     /// `com.longbridge.nsh.DevActivity` or `com.longbridge.nsh.AppActivity`.
     pub(crate) activity: &'a str,
-    /// Development builds: debuggable, cleartext HTTP (the dev server).
+    /// Development builds: debuggable, uncompressed native libraries.
     pub(crate) dev: bool,
-    /// Plain HTTP is allowed (`android:usesCleartextTraffic`): development
-    /// builds (the dev server's assets) and apps whose `nsh.json` sets
-    /// `android.usesCleartextTraffic`.
-    pub(crate) cleartext: bool,
+    /// Android's network security policy for plain HTTP.
+    pub(crate) cleartext: Cleartext,
     /// The app's data may leave the device: Android's default, and the
     /// development host's. Off (`nsh.json` `android.allowBackup`), the
     /// manifest has `android:allowBackup="false"`, which keeps the data out
@@ -324,12 +347,25 @@ pub(crate) struct Apk<'a> {
     /// ([`DATA_EXTRACTION_RULES`]): on Android 12+ some devices transfer
     /// an app's data to a new device whatever `allowBackup` says.
     pub(crate) backup: bool,
+    /// Whether native libraries are compressed in the package and extracted
+    /// to disk on install (`android:extractNativeLibs`): `None` keeps the
+    /// default of [`compressed_libraries`] (compressed in release APKs,
+    /// stored uncompressed in development APKs and App Bundles); `Some(true)`
+    /// forces extraction in development builds, release APKs and App Bundles
+    /// (disabling `uncompress_native_libraries` in `BundleConfig.pb`);
+    /// `Some(false)` stores them uncompressed even in release APKs.
+    pub(crate) extract_native_libs: Option<bool>,
     /// The app may show notifications: `POST_NOTIFICATIONS` is declared.
     pub(crate) notifications: bool,
     /// Web pages may use the microphone and the camera
     /// (`webview.media`): `RECORD_AUDIO` and `CAMERA` are declared.
     pub(crate) microphone: bool,
     pub(crate) camera: bool,
+    /// Packaged APK with app self-updates configured (`nsh.json` `"updater"`):
+    /// `REQUEST_INSTALL_PACKAGES` is declared so Android's package installer
+    /// can install downloaded APK updates. Always `false` for `.aab` (Play
+    /// Store) builds and the development host.
+    pub(crate) request_install_packages: bool,
     /// The Java libraries of the app and its crates (`android.libraries`):
     /// jar, dex and AAR files, packaged after the runtime's
     /// ([`libraries::prepare`], [`libraries::dex`]).
@@ -345,7 +381,12 @@ pub(crate) struct Apk<'a> {
     pub(crate) library_cache: &'a Path,
     /// The permissions the app declares itself (nsh.json
     /// `android.permissions`), in full: declared after NSH's, each once.
-    pub(crate) permissions: &'a [String],
+    pub(crate) permissions: &'a [crate::package::AndroidPermission],
+    /// Canonical names of permissions in `permissions` that came from crates'
+    /// `[package.metadata.nsh.android]` rather than the app's own `nsh.json`,
+    /// mapped to their owning crate. Entries absent from this map have
+    /// explicit app provenance and take precedence over AAR libraries.
+    pub(crate) permission_owners: Option<&'a BTreeMap<String, String>>,
     /// Elements the app's crates add to the manifest's `<queries>`
     /// ([`crate::module_meta`]): the other apps they start.
     pub(crate) queries: &'a [String],
@@ -359,8 +400,10 @@ pub(crate) struct Apk<'a> {
     pub(crate) schemes: &'a [String],
     /// The MIME types of the files the app opens (nsh.json `fileTypes`,
     /// their `mimeTypes`, each once): one `SEND` and one `SEND_MULTIPLE`
-    /// intent filter, so the app is in the share sheet for them, and the
-    /// accepted types `AppActivity` checks a share against. Empty: none.
+    /// intent filter, so the app is in the share sheet for them, one
+    /// `VIEW` filter of `content:` URIs, so it is in Open with for them,
+    /// and the accepted types `AppActivity` checks a share or an opened
+    /// file against. Empty: none.
     pub(crate) share_mime_types: &'a [String],
     /// Web links that open the app (nsh.json `links`): an intent filter
     /// Android verifies (App Links) for each, with its host and paths.
@@ -679,6 +722,25 @@ pub(crate) fn build(sdk: &Sdk, apk: &Apk<'_>, format: Format, out: &Path) -> any
         )?);
     }
 
+    // The app's name in other languages: the string resource the
+    // manifest's label names.
+    if !apk.localized_labels.is_empty() {
+        let res = work.join("res");
+        let mut files = Vec::new();
+        for (dir, xml) in label_resources(apk.label, apk.localized_labels) {
+            let dir = res.join(dir);
+            fs::create_dir_all(&dir)?;
+            let path = dir.join(format!("{LABEL_RESOURCE}.xml"));
+            fs::write(&path, xml)?;
+            files.push(path);
+        }
+        flat.extend(compile_resources(
+            sdk,
+            &files,
+            &work.join("compiled-label"),
+        )?);
+    }
+
     // The data extraction rules the manifest names when backups are off.
     if data_extraction_rules(apk) {
         let dir = work.join("res").join("xml");
@@ -689,6 +751,18 @@ pub(crate) fn build(sdk: &Sdk, apk: &Apk<'_>, format: Format, out: &Path) -> any
             sdk,
             &[path],
             &work.join("compiled-backup"),
+        )?);
+    }
+
+    if let Cleartext::Dev(route) = apk.cleartext {
+        let dir = work.join("res").join("xml");
+        fs::create_dir_all(&dir)?;
+        let path = dir.join("nsh_dev_network_security.xml");
+        fs::write(&path, route.network_security_config())?;
+        flat.extend(compile_resources(
+            sdk,
+            &[path],
+            &work.join("compiled-network-security"),
         )?);
     }
 
@@ -739,7 +813,7 @@ pub(crate) fn build(sdk: &Sdk, apk: &Apk<'_>, format: Format, out: &Path) -> any
         .arg(sdk.android_jar(apk.target_sdk)?)
         .arg("--manifest")
         .arg(&manifest)
-        .args(["--min-sdk-version", &MIN_SDK.to_string()])
+        .args(["--min-sdk-version", &apk.min_sdk.to_string()])
         .args(["--target-sdk-version", &apk.target_sdk.to_string()])
         .args(["--version-code", &apk.version_code.to_string()])
         .args(["--version-name", apk.version_name]);
@@ -763,7 +837,7 @@ pub(crate) fn build(sdk: &Sdk, apk: &Apk<'_>, format: Format, out: &Path) -> any
 
     if format == Format::Aab {
         let unsigned = work.join("unsigned.aab");
-        write_bundle(&base, &unsigned, apk, &java)?;
+        write_bundle(&base, &unsigned, apk, &java, compressed)?;
         sign_bundle(&apk.signing, &unsigned)?;
         fs::rename(&unsigned, out)?;
         fs::remove_dir_all(&work)?;
@@ -787,14 +861,17 @@ pub(crate) fn build(sdk: &Sdk, apk: &Apk<'_>, format: Format, out: &Path) -> any
 
 /// Whether the native libraries go into `format` compressed, the system
 /// extracting them when it installs the app (`extractNativeLibs="true"`),
-/// rather than stored and mapped in place: a release APK, which people
-/// download and install themselves, at about 40% of the size of its stored
-/// libraries (a `libnsh.so` of 53 MB deflates to 21 MB). A development APK
-/// keeps them stored, quicker to write and reinstall on each change; so
-/// does a bundle: Google Play compresses the download itself and its
-/// updates stay small with stored libraries.
+/// rather than stored and mapped in place. When `nsh.json` sets
+/// `android.extractNativeLibs`, that value wins for every format (including
+/// development APKs and App Bundles); otherwise a release APK compresses
+/// them, at about 40% of the size of its stored libraries (a `libnsh.so` of
+/// 53 MB deflates to 21 MB), while a development APK keeps them stored,
+/// quicker to write and reinstall on each change, and a bundle keeps them
+/// stored so Google Play compresses the download itself and its updates stay
+/// small.
 fn compressed_libraries(apk: &Apk<'_>, format: Format) -> bool {
-    format == Format::Apk && !apk.dev
+    apk.extract_native_libs
+        .unwrap_or(format == Format::Apk && !apk.dev)
 }
 
 /// The theme of the application: the launch theme ([`LAUNCH_THEME`]) when
@@ -967,6 +1044,69 @@ fn launch_resources(
     Ok(files)
 }
 
+/// The string resource of the app's name when it has names in other
+/// languages ([`Apk::localized_labels`]): NSH's prefix keeps it apart from
+/// the app's own resources (`android/res/`).
+const LABEL_RESOURCE: &str = "nsh_app_name";
+
+/// The resources of the app's name in other languages, by directory under
+/// `res/`: `label` in `values/`, each language's name in its own
+/// ([`locale_qualifier`]), each a `<string>` named [`LABEL_RESOURCE`].
+fn label_resources(label: &str, localized: &BTreeMap<String, String>) -> Vec<(String, String)> {
+    let file = |name: &str| {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n    \
+             <string name=\"{LABEL_RESOURCE}\">{}</string>\n</resources>\n",
+            string_resource(name)
+        )
+    };
+    let mut files = vec![("values".to_owned(), file(label))];
+    for (language, name) in localized {
+        files.push((format!("values-{}", locale_qualifier(language)), file(name)));
+    }
+    files
+}
+
+/// The qualifier of a `values-` directory for a language as Xcode names it
+/// ([`crate::apple::check_language`]): a two-letter language as it is
+/// (`ja`), with a two-letter region in Android's old form (`pt-rBR`,
+/// `zh-rHK`), any other (a script, a three-letter language, a numeric
+/// region) in the BCP 47 form of Android 7+ (`b+zh+Hans`, `b+zh+Hant+HK`,
+/// `b+es+419`). Android matches a script the user's locale implies
+/// (`zh-CN` is Hans, `zh-TW` and `zh-HK` Hant), as Apple does.
+fn locale_qualifier(language: &str) -> String {
+    let parts: Vec<&str> = language.split('-').collect();
+    let two_letters = |part: &str| part.len() == 2 && part.bytes().all(|b| b.is_ascii_alphabetic());
+    match parts.as_slice() {
+        [lang] if two_letters(lang) => (*lang).to_owned(),
+        [lang, region] if two_letters(lang) && two_letters(region) => format!("{lang}-r{region}"),
+        _ => format!("b+{}", parts.join("+")),
+    }
+}
+
+/// `text` as the value of a `<string>` resource: XML's markup escaped,
+/// and what `aapt2` reads as its own (quotes, the backslash, a leading `@`
+/// or `?`, which would make a reference) taken literally.
+fn string_resource(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for (i, c) in text.chars().enumerate() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '"' => out.push_str("\\\""),
+            '@' | '?' if i == 0 => {
+                out.push('\\');
+                out.push(c);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// The data extraction rules of an app that turns backups off
 /// ([`Apk::backup`]): every domain left out of cloud backups and of
 /// device-to-device transfers. A section without rules would let
@@ -1070,26 +1210,75 @@ fn receiver_permission(package: &str) -> String {
     format!("{package}.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION")
 }
 
-/// The permissions NSH declares: its own, then the app's
-/// (`android.permissions`), each once.
-fn declared_permissions(apk: &Apk<'_>) -> Vec<String> {
+/// The permissions NSH's own runtime features declare unconditionally.
+fn nsh_builtin_permissions(apk: &Apk<'_>) -> Vec<crate::package::AndroidPermission> {
+    use crate::package::AndroidPermission;
+
     // `ACCESS_NETWORK_STATE`: the default network's callback (`network()`).
     let mut permissions = vec![
-        "android.permission.INTERNET".to_owned(),
-        "android.permission.ACCESS_NETWORK_STATE".to_owned(),
+        AndroidPermission::new("android.permission.INTERNET"),
+        AndroidPermission::new("android.permission.ACCESS_NETWORK_STATE"),
     ];
     for (declared, name) in [
         (apk.notifications, "POST_NOTIFICATIONS"),
         (apk.microphone, "RECORD_AUDIO"),
         (apk.camera, "CAMERA"),
+        (apk.request_install_packages, "REQUEST_INSTALL_PACKAGES"),
     ] {
         if declared {
-            permissions.push(format!("android.permission.{name}"));
+            permissions.push(AndroidPermission::new(format!("android.permission.{name}")));
         }
     }
-    for name in apk.permissions {
-        if !permissions.contains(name) {
-            permissions.push(name.clone());
+    permissions
+}
+
+/// Permissions with NSH built-in or explicit app (`nsh.json`) provenance:
+/// these stay as declared and override crates and AAR libraries.
+fn fixed_permissions(apk: &Apk<'_>) -> Vec<crate::package::AndroidPermission> {
+    let mut permissions = nsh_builtin_permissions(apk);
+    for permission in apk.permissions {
+        let from_crate = apk
+            .permission_owners
+            .is_some_and(|owners| owners.contains_key(&permission.name));
+        if !from_crate && !permissions.iter().any(|have| have.name == permission.name) {
+            permissions.push(permission.clone());
+        }
+    }
+    permissions
+}
+
+/// Permissions contributed by crates (not NSH built-ins and not overridden by
+/// the app's `nsh.json`), paired with their owning crate name.
+fn crate_permissions<'a>(
+    apk: &'a Apk<'a>,
+) -> Vec<(&'a crate::package::AndroidPermission, &'a str)> {
+    let Some(owners) = apk.permission_owners else {
+        return Vec::new();
+    };
+    let fixed = fixed_permissions(apk);
+    let mut out = Vec::new();
+    for permission in apk.permissions {
+        if let Some(owner) = owners.get(&permission.name)
+            && !fixed.iter().any(|have| have.name == permission.name)
+            && !out
+                .iter()
+                .any(|(have, _): &(&crate::package::AndroidPermission, &str)| {
+                    have.name == permission.name
+                })
+        {
+            out.push((permission, owner.as_str()));
+        }
+    }
+    out
+}
+
+/// The permissions NSH declares: its own, then the app's and crates'
+/// (`android.permissions`), each once.
+fn declared_permissions(apk: &Apk<'_>) -> Vec<crate::package::AndroidPermission> {
+    let mut permissions = nsh_builtin_permissions(apk);
+    for permission in apk.permissions {
+        if !permissions.iter().any(|have| have.name == permission.name) {
+            permissions.push(permission.clone());
         }
     }
     permissions
@@ -1109,10 +1298,10 @@ fn manifest_xml(
         }
         None => "",
     };
-    let cleartext = if apk.cleartext {
-        r#" android:usesCleartextTraffic="true""#
-    } else {
-        ""
+    let cleartext = match apk.cleartext {
+        Cleartext::Default => "",
+        Cleartext::Any => r#" android:usesCleartextTraffic="true""#,
+        Cleartext::Dev(_) => r#" android:networkSecurityConfig="@xml/nsh_dev_network_security""#,
     };
     let backup = if apk.backup {
         ""
@@ -1126,16 +1315,44 @@ fn manifest_xml(
     } else {
         ""
     };
-    let label = apk
-        .label
-        .replace('&', "&amp;")
-        .replace('"', "&quot;")
-        .replace('<', "&lt;");
-    // NSH's own, then the app's (`android.permissions`), then the
-    // libraries'.
-    let permissions: String = declared_permissions(apk)
+    let label = if apk.localized_labels.is_empty() {
+        apk.label
+            .replace('&', "&amp;")
+            .replace('"', "&quot;")
+            .replace('<', "&lt;")
+    } else {
+        format!("@string/{LABEL_RESOURCE}")
+    };
+    // NSH's own and explicit app (`nsh.json`) permissions first; when AAR
+    // libraries are merged, crate permissions participate in `additions.top`
+    // so dependency bounds widen and flag conflicts are checked consistently.
+    let initial_permissions = if additions.merged_crate_permissions {
+        fixed_permissions(apk)
+    } else {
+        declared_permissions(apk)
+    };
+    let permissions: String = initial_permissions
         .iter()
-        .map(|name| format!("\n    <uses-permission android:name=\"{name}\" />"))
+        .map(|permission| {
+            let mut xml = format!(
+                "\n    <uses-permission android:name=\"{}\"",
+                xml_attribute(&permission.name)
+            );
+            if let Some(max_sdk) = permission.max_sdk_version {
+                let _ = std::fmt::Write::write_fmt(
+                    &mut xml,
+                    format_args!(" android:maxSdkVersion=\"{max_sdk}\""),
+                );
+            }
+            if let Some(flags) = &permission.uses_permission_flags {
+                let _ = std::fmt::Write::write_fmt(
+                    &mut xml,
+                    format_args!(" android:usesPermissionFlags=\"{}\"", xml_attribute(flags)),
+                );
+            }
+            xml.push_str(" />");
+            xml
+        })
         .collect();
     let receiver = receiver_permission(apk.package);
     let permissions = format!(
@@ -1150,6 +1367,13 @@ fn manifest_xml(
         } else {
             r#" android:launchMode="singleTask""#
         };
+    let screen_orientation = match apk.screen_orientation {
+        Some(orientation) => format!(
+            " android:screenOrientation=\"{}\"",
+            xml_attribute(orientation)
+        ),
+        None => String::new(),
+    };
     let schemes = if apk.schemes.is_empty() {
         String::new()
     } else {
@@ -1190,9 +1414,12 @@ fn manifest_xml(
             )
         })
         .collect();
-    // Files shared to the app (the share sheet): the types its `fileTypes`
-    // name by MIME type. A filter's `data` are alternatives, so one filter
-    // serves them all.
+    // Files shared to the app (the share sheet) and opened with it (a file
+    // manager's, a mail app's or Downloads' Open with: `VIEW` of a
+    // `content:` URI): the types its `fileTypes` name by MIME type. A
+    // filter's `data` are alternatives, so one filter serves them all; the
+    // `content` scheme keeps `file:` paths, which Android forbids handing
+    // to other apps, out of `VIEW`.
     let shares: String = if apk.share_mime_types.is_empty() {
         String::new()
     } else {
@@ -1206,11 +1433,12 @@ fn manifest_xml(
                 )
             })
             .collect();
-        ["SEND", "SEND_MULTIPLE"]
+        let content = "\n                <data android:scheme=\"content\" />";
+        [("SEND", ""), ("SEND_MULTIPLE", ""), ("VIEW", content)]
             .iter()
-            .map(|action| {
+            .map(|(action, scheme)| {
                 format!(
-                    "\n            <intent-filter>\n                <action android:name=\"android.intent.action.{action}\" />\n                <category android:name=\"android.intent.category.DEFAULT\" />{data}\n            </intent-filter>"
+                    "\n            <intent-filter>\n                <action android:name=\"android.intent.action.{action}\" />\n                <category android:name=\"android.intent.category.DEFAULT\" />{scheme}{data}\n            </intent-filter>"
                 )
             })
             .collect()
@@ -1227,6 +1455,14 @@ fn manifest_xml(
     };
     let queries = &additions.queries;
     let components = &additions.application;
+    let updater_provider = if apk.request_install_packages {
+        format!(
+            "\n        <!-- Narrow, read-only provider for digest-verified update APKs\n            (`UpdateApkProvider.uriForFile`): registered only for direct-APK\n            builds with whole-app updates. -->\n        <provider android:name=\"com.longbridge.nsh.UpdateApkProvider\"\n            android:authorities=\"{package}.nsh-updater\"\n            android:exported=\"false\"\n            android:grantUriPermissions=\"true\" />",
+            package = apk.package
+        )
+    } else {
+        String::new()
+    };
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="{package}">{permissions}
@@ -1249,8 +1485,8 @@ fn manifest_xml(
         <provider android:name="com.longbridge.nsh.FilesProvider"
             android:authorities="{package}.files"
             android:exported="false"
-            android:grantUriPermissions="true" />
-        <activity android:name="{activity}" android:exported="true"{launch_mode}
+            android:grantUriPermissions="true" />{updater_provider}
+        <activity android:name="{activity}" android:exported="true"{launch_mode}{screen_orientation}
             android:windowSoftInputMode="adjustResize"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|locale|layoutDirection">
             <intent-filter>
@@ -1307,9 +1543,17 @@ fn write_bundle(
     out: &Path,
     apk: &Apk<'_>,
     java: &libraries::Contents,
+    compressed_libraries: bool,
 ) -> anyhow::Result<()> {
     let files = work_file(out, "files.zip");
-    let abis = add_files(linked, &files, apk, java, &Layout::BUNDLE, false)?;
+    let abis = add_files(
+        linked,
+        &files,
+        apk,
+        java,
+        &Layout::BUNDLE,
+        compressed_libraries,
+    )?;
     use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
     let mut input = ZipArchive::new(fs::File::open(&files)?)?;
     let mut zip = ZipWriter::new(fs::File::create(out)?);
@@ -1326,7 +1570,7 @@ fn write_bundle(
         .filter(|(path, _)| libraries::stored_asset(path))
         .map(|(path, _)| format!("assets/{path}"))
         .collect();
-    zip.write_all(&bundle_config_pb(&stored))?;
+    zip.write_all(&bundle_config_pb(&stored, compressed_libraries))?;
     zip.finish()?;
     fs::remove_file(&files)?;
     Ok(())
@@ -1362,18 +1606,33 @@ mod pb {
 
 /// The bundletool version the bundle says built it, which picks the
 /// defaults Google Play builds the APKs with (native libraries stay
-/// uncompressed, as `extractNativeLibs="false"` needs).
+/// uncompressed by default, unless [`bundle_config_pb`] disables
+/// `uncompress_native_libraries` for `android.extractNativeLibs: true`).
 const BUNDLETOOL_VERSION: &str = "1.18.1";
 
-/// `BundleConfig { bundletool { version } compression { uncompressed_glob } }`
+/// `BundleConfig { bundletool { version } optimizations { ... } compression { uncompressed_glob } }`
 /// (bundletool's `config.proto`). Google Play compresses the APKs' assets
 /// as it decides, not as the bundle stores them: the module's `uncompressed`
-/// paths (`assets/...`) are named here to stay stored.
-fn bundle_config_pb(uncompressed: &[String]) -> Vec<u8> {
+/// paths (`assets/...`) are named here to stay stored. When
+/// `compressed_libraries` is set (`android.extractNativeLibs: true`),
+/// `optimizations.uncompress_native_libraries` is written as an empty
+/// submessage (`enabled = false`, its proto3 default) so bundletool 1.18.1
+/// keeps native libraries compressed and `android:extractNativeLibs="true"`
+/// in the split APKs it generates instead of applying its default.
+fn bundle_config_pb(uncompressed: &[String], compressed_libraries: bool) -> Vec<u8> {
     let mut bundletool = Vec::new();
     pb::bytes(&mut bundletool, 2, BUNDLETOOL_VERSION.as_bytes());
     let mut config = Vec::new();
     pb::bytes(&mut config, 1, &bundletool);
+    if compressed_libraries {
+        let mut optimizations = Vec::new();
+        // `Optimizations.uncompress_native_libraries = 2`: an explicit
+        // empty `UncompressNativeLibraries` message (`enabled = false` in
+        // proto3); bundletool's `OptimizationsMerger` checks
+        // `hasUncompressNativeLibraries()` and reads `getEnabled()` = false.
+        pb::bytes(&mut optimizations, 2, &[]);
+        pb::bytes(&mut config, 2, &optimizations);
+    }
     if !uncompressed.is_empty() {
         let mut compression = Vec::new();
         for path in uncompressed {
@@ -1657,30 +1916,52 @@ const SERIAL_ENV: &str = "ANDROID_SERIAL";
 /// device named but not ready is an error: another one would get the app.
 pub(crate) fn device(sdk: &Sdk, wanted: Option<&str>) -> anyhow::Result<String> {
     let from_env = env::var(SERIAL_ENV).ok();
-    let wanted = match wanted {
+    let chosen = choose_device(&devices(sdk)?, named(wanted, from_env.as_deref()))?;
+    if let Some(warning) = chosen.warning {
+        crate::ui::warn(warning);
+    }
+    Ok(chosen.serial)
+}
+
+/// The serial `wanted` (`--device`) or `ANDROID_SERIAL` names, when that
+/// device is connected; an error when it is and is not ready. `None`: none
+/// is named, or `wanted` names none that is connected.
+pub(crate) fn named_device(sdk: &Sdk, wanted: Option<&str>) -> anyhow::Result<Option<String>> {
+    let from_env = env::var(SERIAL_ENV).ok();
+    let Some(named) = named(wanted, from_env.as_deref()) else {
+        return Ok(None);
+    };
+    let devices = devices(sdk)?;
+    if named.from != SERIAL_ENV && !devices.iter().any(|d| d.serial == named.serial) {
+        return Ok(None);
+    }
+    Ok(Some(choose_device(&devices, Some(named))?.serial))
+}
+
+/// The device asked for: `--device`'s, else `ANDROID_SERIAL`'s.
+fn named<'a>(wanted: Option<&'a str>, from_env: Option<&'a str>) -> Option<Wanted<'a>> {
+    match wanted {
         Some(serial) => Some(Wanted {
             serial,
             from: "--device",
         }),
         None => from_env
-            .as_deref()
             .map(str::trim)
             .filter(|serial| !serial.is_empty())
             .map(|serial| Wanted {
                 serial,
                 from: SERIAL_ENV,
             }),
-    };
+    }
+}
+
+/// What `adb devices` lists.
+fn devices(sdk: &Sdk) -> anyhow::Result<Vec<AdbDevice>> {
     let output = Command::new(sdk.adb())
         .arg("devices")
         .output()
         .context("run adb devices")?;
-    let devices = parse_devices(&String::from_utf8_lossy(&output.stdout));
-    let chosen = choose_device(&devices, wanted)?;
-    if let Some(warning) = chosen.warning {
-        crate::ui::warn(warning);
-    }
-    Ok(chosen.serial)
+    Ok(parse_devices(&String::from_utf8_lossy(&output.stdout)))
 }
 
 /// A device or emulator `adb devices` lists.
@@ -1996,8 +2277,287 @@ pub(crate) fn adb(sdk: &Sdk, serial: &str, args: &[&str]) -> anyhow::Result<Stri
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// What a device's screen shows an app: views draw, and a test's steps
+/// reach them, only on a screen that is on and unlocked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Screen {
+    /// On: `dumpsys power` says `mWakefulness=Awake`.
+    pub(crate) awake: bool,
+    /// The lock screen shows: `dumpsys window policy`'s
+    /// `KeyguardServiceDelegate` says `showing=true`.
+    pub(crate) locked: bool,
+}
+
+impl Screen {
+    /// From `dumpsys power` and `dumpsys window policy`; what they do not
+    /// say counts as on and unlocked (a device that reports neither).
+    fn parse(power: &str, policy: &str) -> Screen {
+        let awake = power
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("mWakefulness="))
+            .is_none_or(|state| state.trim() == "Awake");
+        let locked = policy
+            .split_once("KeyguardServiceDelegate")
+            .and_then(|(_, delegate)| {
+                delegate
+                    .lines()
+                    .find_map(|line| line.trim().strip_prefix("showing="))
+            })
+            .is_some_and(|showing| showing.trim() == "true");
+        Screen { awake, locked }
+    }
+
+    fn of(sdk: &Sdk, serial: &str) -> anyhow::Result<Screen> {
+        Ok(Screen::parse(
+            &adb(sdk, serial, &["shell", "dumpsys", "power"])?,
+            &adb(sdk, serial, &["shell", "dumpsys", "window", "policy"])?,
+        ))
+    }
+}
+
+/// Turns `serial`'s screen on and dismisses its lock screen where that
+/// takes no credential (a swipe), before an app is started there. Returns
+/// whether the screen is still locked: a PIN, pattern or password only the
+/// user can enter.
+pub(crate) fn wake(sdk: &Sdk, serial: &str) -> anyhow::Result<bool> {
+    let screen = Screen::of(sdk, serial)?;
+    if screen.awake && !screen.locked {
+        return Ok(false);
+    }
+    if !screen.awake {
+        adb(
+            sdk,
+            serial,
+            &["shell", "input", "keyevent", "KEYCODE_WAKEUP"],
+        )?;
+    }
+    // A screen turned on may show the lock screen it did not report asleep.
+    adb(sdk, serial, &["shell", "wm", "dismiss-keyguard"])?;
+    // The lock screen leaves in an animation.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let screen = Screen::of(sdk, serial)?;
+        if !screen.locked || std::time::Instant::now() >= deadline {
+            return Ok(screen.locked);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// [`wake`] before `nsh run` or `nsh package --run` starts an app: a
+/// screen still locked is the user's to unlock, and the app waits behind
+/// it.
+pub(crate) fn wake_for_run(sdk: &Sdk, serial: &str) -> anyhow::Result<()> {
+    if wake(sdk, serial)? {
+        crate::ui::warn(locked_message(serial));
+    }
+    Ok(())
+}
+
+/// [`wake`]'s message for a screen still locked.
+pub(crate) fn locked_message(serial: &str) -> String {
+    format!(
+        "{serial}'s screen is locked: unlock it, the app's views draw only on an unlocked screen \
+         (Settings › Developer options › Stay awake keeps a charging device's screen on)"
+    )
+}
+
 #[cfg(test)]
 mod tests {
+
+    /// A dozing or asleep screen and a showing lock screen, as Android 8
+    /// to 17 print them; a device that prints neither counts as ready.
+    #[test]
+    fn a_screen_is_ready_when_awake_and_unlocked() {
+        use super::Screen;
+        let power = |state: &str| {
+            format!(
+                "POWER MANAGER (dumpsys power)\n  mWakefulness={state}\n  mWakefulnessChanging=false\n"
+            )
+        };
+        let policy = |showing: bool| {
+            format!(
+                "WINDOW MANAGER POLICY STATE (dumpsys window policy)\n    mKeyguardOccluded=false\n    KeyguardServiceDelegate\n      showing={showing}\n      inputRestricted={showing}\n      occluded=false\n"
+            )
+        };
+        assert_eq!(
+            Screen::parse(&power("Awake"), &policy(false)),
+            Screen {
+                awake: true,
+                locked: false
+            }
+        );
+        assert_eq!(
+            Screen::parse(&power("Dozing"), &policy(true)),
+            Screen {
+                awake: false,
+                locked: true
+            }
+        );
+        assert_eq!(
+            Screen::parse(&power("Asleep"), &policy(false)),
+            Screen {
+                awake: false,
+                locked: false
+            }
+        );
+        assert_eq!(
+            Screen::parse("", ""),
+            Screen {
+                awake: true,
+                locked: false
+            }
+        );
+        // Another `showing=` before the delegate's is not the lock screen's.
+        assert!(
+            !Screen::parse(
+                &power("Awake"),
+                &format!("    showing=true\n{}", policy(false))
+            )
+            .locked
+        );
+    }
+
+    /// `nsh.json` `localizedNames`: the label becomes a string resource,
+    /// with the name in each language's `values-` directory.
+    #[test]
+    fn localized_labels_are_string_resources() {
+        use std::collections::BTreeMap;
+
+        use super::{Apk, label_resources, libraries, manifest_xml, string_resource};
+        let labels: BTreeMap<String, String> = [
+            ("ja", "例"),
+            ("pt-BR", "Exemplo"),
+            ("zh-HK", "示例港"),
+            ("zh-Hans", "示例"),
+            ("zh-Hant-HK", "示例"),
+            ("fil", "Halimbawa"),
+            ("es-419", "Ejemplo"),
+        ]
+        .into_iter()
+        .map(|(language, name)| (language.to_owned(), name.to_owned()))
+        .collect();
+        let dirs: Vec<String> = label_resources("A & 'B'", &labels)
+            .into_iter()
+            .map(|(dir, _)| dir)
+            .collect();
+        assert_eq!(
+            dirs,
+            [
+                "values",
+                "values-b+es+419",
+                "values-b+fil",
+                "values-ja",
+                "values-pt-rBR",
+                "values-zh-rHK",
+                "values-b+zh+Hans",
+                "values-b+zh+Hant+HK",
+            ]
+        );
+        assert_eq!(
+            label_resources("A & 'B' \"C\" \\", &BTreeMap::new())[0].1,
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n    \
+             <string name=\"nsh_app_name\">A &amp; \\'B\\' \\\"C\\\" \\\\</string>\n</resources>\n"
+        );
+        // A leading `@` or `?` would be a reference.
+        assert_eq!(string_resource("@home"), "\\@home");
+        assert_eq!(string_resource("?a?"), "\\?a?");
+
+        let java = libraries::Contents::default();
+        let plain = apk(false, false);
+        let manifest = manifest_xml(&plain, &java.manifest, false);
+        assert!(manifest.contains("android:label=\"App\""), "{manifest}");
+        let localized = Apk {
+            localized_labels: &labels,
+            ..apk(false, false)
+        };
+        let manifest = manifest_xml(&localized, &java.manifest, false);
+        assert!(
+            manifest.contains("android:label=\"@string/nsh_app_name\""),
+            "{manifest}"
+        );
+    }
+
+    #[test]
+    fn request_install_packages_and_updater_provider_are_declared_only_when_enabled() {
+        let java = super::libraries::Contents::default();
+        let plain = super::manifest_xml(&apk(false, false), &java.manifest, false);
+        assert!(
+            !plain.contains("REQUEST_INSTALL_PACKAGES"),
+            "plain APK must not declare REQUEST_INSTALL_PACKAGES: {plain}"
+        );
+        assert!(
+            !plain.contains("UpdateApkProvider") && !plain.contains(".nsh-updater"),
+            "plain APK must not declare UpdateApkProvider: {plain}"
+        );
+
+        // Even if a merged/app permission declares REQUEST_INSTALL_PACKAGES
+        // (e.g. an AAB build whose dependency requests it), UpdateApkProvider
+        // stays omitted so direct-APK self-update remains gated off.
+        let explicit = vec![crate::package::AndroidPermission::new(
+            "android.permission.REQUEST_INSTALL_PACKAGES",
+        )];
+        let merged_only = super::Apk {
+            request_install_packages: false,
+            permissions: &explicit,
+            ..apk(false, false)
+        };
+        let merged_manifest = super::manifest_xml(&merged_only, &java.manifest, false);
+        assert!(
+            merged_manifest.contains("android.permission.REQUEST_INSTALL_PACKAGES"),
+            "{merged_manifest}"
+        );
+        assert!(
+            !merged_manifest.contains("UpdateApkProvider")
+                && !merged_manifest.contains(".nsh-updater"),
+            "merged REQUEST_INSTALL_PACKAGES must not register UpdateApkProvider: {merged_manifest}"
+        );
+
+        let updater = super::Apk {
+            request_install_packages: true,
+            ..apk(false, false)
+        };
+        let manifest = super::manifest_xml(&updater, &java.manifest, false);
+        assert_eq!(
+            manifest
+                .matches("android.permission.REQUEST_INSTALL_PACKAGES")
+                .count(),
+            1,
+            "{manifest}"
+        );
+        assert_eq!(
+            manifest
+                .matches(r#"<provider android:name="com.longbridge.nsh.UpdateApkProvider""#)
+                .count(),
+            1,
+            "{manifest}"
+        );
+        assert!(
+            manifest.contains(r#"android:authorities="com.example.app.nsh-updater""#),
+            "{manifest}"
+        );
+
+        let both = super::Apk {
+            request_install_packages: true,
+            permissions: &explicit,
+            ..apk(false, false)
+        };
+        let manifest = super::manifest_xml(&both, &java.manifest, false);
+        assert_eq!(
+            manifest
+                .matches("android.permission.REQUEST_INSTALL_PACKAGES")
+                .count(),
+            1,
+            "{manifest}"
+        );
+        assert_eq!(
+            manifest
+                .matches(r#"<provider android:name="com.longbridge.nsh.UpdateApkProvider""#)
+                .count(),
+            1,
+            "{manifest}"
+        );
+    }
 
     #[test]
     fn default_sdk_root_follows_android_studio() {
@@ -2271,24 +2831,32 @@ mod tests {
         }
     }
 
-    fn apk(rust: bool, notifications: bool) -> super::Apk<'static> {
+    pub(super) fn apk(rust: bool, notifications: bool) -> super::Apk<'static> {
+        static NO_LABELS: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
         super::Apk {
             package: "com.example.app",
             label: "App",
+            localized_labels: &NO_LABELS,
             version_name: "1.0",
             version_code: 1,
             target_sdk: super::DEFAULT_TARGET_SDK,
+            min_sdk: super::MIN_SDK,
+            screen_orientation: None,
             activity: "com.longbridge.nsh.AppActivity",
             dev: false,
-            cleartext: false,
+            cleartext: super::Cleartext::Default,
             backup: true,
+            extract_native_libs: None,
             notifications,
             microphone: false,
             camera: false,
+            request_install_packages: false,
             libraries: &[],
             library_cache: std::path::Path::new("."),
             manifest_placeholders: Some(&NO_PLACEHOLDERS),
             permissions: &[],
+            permission_owners: None,
             queries: &[],
             application: &[],
             schemes: &[],
@@ -2466,14 +3034,15 @@ mod tests {
     }
 
     #[test]
-    fn mime_types_of_file_types_open_the_share_sheet() {
+    fn mime_types_of_file_types_open_the_share_sheet_and_open_with() {
         let types = nsh_core::file_type::file_types_from_json(&serde_json::json!([
             { "name": "Images", "extensions": ["png"], "mimeTypes": ["image/png"] },
             { "name": "Documents", "extensions": ["pdf"], "mimeTypes": ["application/pdf", "image/png"] },
+            { "name": "Text", "extensions": ["txt"], "mimeTypes": ["text/plain"] },
             { "name": "Notes", "extensions": ["note"] }
         ]));
         let mime_types = crate::package::file_mime_types(&types);
-        assert_eq!(mime_types, ["image/png", "application/pdf"]);
+        assert_eq!(mime_types, ["image/png", "application/pdf", "text/plain"]);
         let manifest = manifest_of(&super::Apk {
             share_mime_types: &mime_types,
             ..apk(false, false)
@@ -2487,32 +3056,50 @@ mod tests {
         assert_eq!(filters.len(), 2, "{manifest}");
         assert!(filters[0].contains(r#"android.intent.action.SEND" />"#));
         assert!(filters[1].contains(r#"android.intent.action.SEND_MULTIPLE" />"#));
-        for filter in &filters {
+        // Open with: `VIEW` of the same types, `content:` URIs only.
+        let views: Vec<&str> = manifest
+            .split("<intent-filter>")
+            .skip(1)
+            .map(|rest| rest.split("</intent-filter>").next().unwrap())
+            .filter(|filter| filter.contains("android.intent.action.VIEW"))
+            .collect();
+        assert_eq!(views.len(), 1, "{manifest}");
+        assert!(views[0].contains(r#"<data android:scheme="content" />"#));
+        assert!(
+            !views[0].contains("android:scheme=\"file\""),
+            "{}",
+            views[0]
+        );
+        for filter in filters.iter().chain(&views) {
             assert!(
                 filter.contains(r#"<category android:name="android.intent.category.DEFAULT" />"#)
             );
             assert!(filter.contains(r#"<data android:mimeType="image/png" />"#));
             assert!(filter.contains(r#"<data android:mimeType="application/pdf" />"#));
+            // Text shared to the app comes through the same filter, once.
+            assert!(filter.contains(r#"<data android:mimeType="text/plain" />"#));
+            assert_eq!(filter.matches("text/plain").count(), 1, "{filter}");
             assert!(!filter.contains("BROWSABLE"), "{filter}");
         }
         // The running app gets the share (`onNewIntent`), and `AppActivity`
         // checks it against the same list.
         assert!(manifest.contains(r#"android:launchMode="singleTask""#));
         assert!(manifest.contains(
-            r#"<meta-data android:name="com.longbridge.nsh.SHARE_MIME_TYPES" android:value="image/png application/pdf" />"#
+            r#"<meta-data android:name="com.longbridge.nsh.SHARE_MIME_TYPES" android:value="image/png application/pdf text/plain" />"#
         ));
         let application = manifest.find("<application").unwrap();
         let activity = manifest.find("<activity").unwrap();
         let at = manifest.find("SHARE_MIME_TYPES").unwrap();
         assert!(application < at && at < activity, "{manifest}");
         // Opt in: neither an absent declaration nor extensions alone adds share filters.
-        let extensions_only = crate::package::file_mime_types(&types[2..]);
+        let extensions_only = crate::package::file_mime_types(&types[3..]);
         for share_mime_types in [&[][..], &extensions_only] {
             let none = manifest_of(&super::Apk {
                 share_mime_types,
                 ..apk(false, false)
             });
             assert!(!none.contains("action.SEND"), "{none}");
+            assert!(!none.contains("action.VIEW"), "{none}");
             assert!(!none.contains("SHARE_MIME_TYPES"), "{none}");
             assert!(!none.contains("singleTask"), "{none}");
         }
@@ -2697,22 +3284,51 @@ mod tests {
             dev: true,
             ..apk(false, false)
         };
+        // Defaults when `android.extractNativeLibs` is unset.
         assert!(compressed_libraries(&release, Format::Apk));
         assert!(!compressed_libraries(&dev, Format::Apk));
         assert!(!compressed_libraries(&release, Format::Aab));
 
+        // Explicit `android.extractNativeLibs` overrides every format.
+        for extract in [true, false] {
+            let release_override = super::Apk {
+                extract_native_libs: Some(extract),
+                ..apk(false, false)
+            };
+            let dev_override = super::Apk {
+                dev: true,
+                extract_native_libs: Some(extract),
+                ..apk(false, false)
+            };
+            assert_eq!(
+                compressed_libraries(&release_override, Format::Apk),
+                extract
+            );
+            assert_eq!(compressed_libraries(&dev_override, Format::Apk), extract);
+            assert_eq!(
+                compressed_libraries(&release_override, Format::Aab),
+                extract
+            );
+        }
+
         let (dir, base) = runtime_and_base("compressed");
         let runtime = dir.join("runtime");
-        let apk = super::Apk {
-            runtime: &runtime,
-            ..apk(false, false)
-        };
         let java = super::libraries::Contents::default();
         let out = dir.join("out.zip");
-        for (compressed, method) in [
-            (true, zip::CompressionMethod::Deflated),
-            (false, zip::CompressionMethod::Stored),
+        for (dev_build, extract_native_libs, expected_compressed, method) in [
+            (false, None, true, zip::CompressionMethod::Deflated),
+            (true, None, false, zip::CompressionMethod::Stored),
+            (true, Some(true), true, zip::CompressionMethod::Deflated),
+            (false, Some(false), false, zip::CompressionMethod::Stored),
         ] {
+            let apk = super::Apk {
+                dev: dev_build,
+                extract_native_libs,
+                runtime: &runtime,
+                ..apk(false, false)
+            };
+            let compressed = compressed_libraries(&apk, Format::Apk);
+            assert_eq!(compressed, expected_compressed);
             super::add_files(&base, &out, &apk, &java, &super::Layout::APK, compressed).unwrap();
             let mut archive = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
             let lib = archive.by_name("lib/arm64-v8a/libnsh.so").unwrap();
@@ -3019,7 +3635,7 @@ mod tests {
             "",
             &[(
                 "META-INF/com/android/build/gradle/aar-metadata.properties",
-                b"minCompileSdk=36\n",
+                b"minCompileSdk=37\n",
             )],
         );
         let error = super::libraries::prepare(&apk, &dir)
@@ -3027,7 +3643,7 @@ mod tests {
             .to_string();
         assert!(
             error.contains(
-                "(its minCompileSdk), the app against 35: set nsh.json `android.targetSdk` to 36"
+                "(its minCompileSdk), the app against 36: set nsh.json `android.targetSdk` to 37"
             ),
             "{error}"
         );
@@ -3079,11 +3695,11 @@ mod tests {
     #[test]
     fn an_app_declares_the_permissions_it_lists_once() {
         let listed = [
-            "android.permission.READ_CONTACTS".to_owned(),
-            "android.permission.ACCESS_NETWORK_STATE".to_owned(),
-            "android.permission.POST_NOTIFICATIONS".to_owned(),
-            "com.example.permission.READ".to_owned(),
-            "android.permission.INTERNET".to_owned(),
+            crate::package::AndroidPermission::new("android.permission.READ_CONTACTS"),
+            crate::package::AndroidPermission::new("android.permission.ACCESS_NETWORK_STATE"),
+            crate::package::AndroidPermission::new("android.permission.POST_NOTIFICATIONS"),
+            crate::package::AndroidPermission::new("com.example.permission.READ"),
+            crate::package::AndroidPermission::new("android.permission.INTERNET"),
         ];
         let manifest = manifest_of(&super::Apk {
             permissions: &listed,
@@ -3130,6 +3746,84 @@ mod tests {
     }
 
     #[test]
+    fn manifest_emits_permission_xml_attributes_and_escapes_values() {
+        use crate::package::AndroidPermission;
+
+        let listed = [
+            AndroidPermission {
+                name: "android.permission.BLUETOOTH".into(),
+                max_sdk_version: Some(30),
+                uses_permission_flags: None,
+            },
+            AndroidPermission {
+                name: "android.permission.BLUETOOTH_SCAN".into(),
+                max_sdk_version: None,
+                uses_permission_flags: Some("neverForLocation".into()),
+            },
+            AndroidPermission {
+                name: "android.permission.NEARBY_WIFI_DEVICES".into(),
+                max_sdk_version: Some(34),
+                uses_permission_flags: Some("neverForLocation".into()),
+            },
+            AndroidPermission::new("android.permission.BLUETOOTH_CONNECT"),
+            // NSH's built-in INTERNET stays unconditional even if listed with attributes.
+            AndroidPermission {
+                name: "android.permission.INTERNET".into(),
+                max_sdk_version: Some(30),
+                uses_permission_flags: Some("neverForLocation".into()),
+            },
+            // Defense-in-depth XML escaping if an AndroidPermission is constructed directly.
+            AndroidPermission {
+                name: "com.example.A&B".into(),
+                max_sdk_version: None,
+                uses_permission_flags: Some("a\"<>&'b".into()),
+            },
+        ];
+        let manifest = manifest_of(&super::Apk {
+            permissions: &listed,
+            ..apk(false, false)
+        });
+        assert!(
+            manifest.contains(
+                r#"<uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />"#
+            ),
+            "{manifest}"
+        );
+        assert!(
+            manifest.contains(
+                r#"<uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" />"#
+            ),
+            "{manifest}"
+        );
+        assert!(
+            manifest.contains(
+                r#"<uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES" android:maxSdkVersion="34" android:usesPermissionFlags="neverForLocation" />"#
+            ),
+            "{manifest}"
+        );
+        assert!(
+            manifest.contains(
+                r#"<uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />"#
+            ),
+            "{manifest}"
+        );
+        assert_eq!(
+            manifest
+                .matches(r#"<uses-permission android:name="android.permission.INTERNET" />"#)
+                .count(),
+            1,
+            "{manifest}"
+        );
+        assert!(!manifest.contains(r#"android.permission.INTERNET" android:maxSdkVersion"#));
+        assert!(
+            manifest.contains(
+                r#"<uses-permission android:name="com.example.A&amp;B" android:usesPermissionFlags="a&quot;&lt;&gt;&amp;&apos;b" />"#
+            ),
+            "{manifest}"
+        );
+    }
+
+    #[test]
     fn the_crates_add_queries_and_components() {
         let queries = [
             r#"<intent><action android:name="android.media.action.IMAGE_CAPTURE"/></intent>"#
@@ -3160,16 +3854,120 @@ mod tests {
 
     #[test]
     fn only_an_app_that_asks_allows_cleartext_traffic() {
-        let attribute = r#"android:usesCleartextTraffic="true""#;
-        assert!(!manifest_of(&apk(false, false)).contains(attribute));
-        let manifest = manifest_of(&super::Apk {
-            cleartext: true,
+        let cleartext = r#"android:usesCleartextTraffic="true""#;
+        let network_security = r#"android:networkSecurityConfig="@xml/nsh_dev_network_security""#;
+
+        // Packaged AppActivity without cleartext emits neither attribute (even
+        // for a Rust app's development build, which uses AppActivity).
+        for dev in [false, true] {
+            let packaged = super::Apk {
+                dev,
+                ..apk(false, false)
+            };
+            let manifest = manifest_of(&packaged);
+            assert!(!manifest.contains(cleartext), "{manifest}");
+            assert!(!manifest.contains(network_security), "{manifest}");
+        }
+
+        // Packaged AppActivity with cleartext emits usesCleartextTraffic only.
+        let allowed = super::Apk {
+            cleartext: super::Cleartext::Any,
             ..apk(false, false)
-        });
+        };
+        let manifest = manifest_of(&allowed);
         let application = manifest.find("<application").unwrap();
         let activity = manifest.find("<activity").unwrap();
-        let at = manifest.find(attribute).expect(&manifest);
+        let at = manifest.find(cleartext).expect(&manifest);
         assert!(application < at && at < activity, "{manifest}");
+        assert!(!manifest.contains(network_security), "{manifest}");
+    }
+
+    #[test]
+    fn the_development_host_limits_cleartext_to_loopback_unless_asked() {
+        let cleartext = r#"android:usesCleartextTraffic="true""#;
+        let network_security = r#"android:networkSecurityConfig="@xml/nsh_dev_network_security""#;
+
+        let loopback = super::Apk {
+            activity: "com.longbridge.nsh.DevActivity",
+            dev: true,
+            cleartext: super::Cleartext::Dev(super::DevRoute::Reverse),
+            ..apk(false, false)
+        };
+        let manifest = manifest_of(&loopback);
+        let application = manifest.find("<application").unwrap();
+        let activity = manifest.find("<activity").unwrap();
+        let at = manifest.find(network_security).expect(&manifest);
+        assert!(application < at && at < activity, "{manifest}");
+        assert!(!manifest.contains("usesCleartextTraffic"), "{manifest}");
+
+        // The generated XML blocks cleartext by default and permits 127.0.0.1.
+        let xml = super::DevRoute::Reverse.network_security_config();
+        assert!(
+            xml.contains(r#"<base-config cleartextTrafficPermitted="false" />"#),
+            "{xml}"
+        );
+        assert!(
+            xml.contains(r#"<domain-config cleartextTrafficPermitted="true">"#),
+            "{xml}"
+        );
+        assert!(xml.contains("<domain>127.0.0.1</domain>"), "{xml}");
+        assert!(!xml.contains("10.0.2.2"), "{xml}");
+        // Placed in `work/res/xml/`, so `library_resources::generated` protects
+        // it from AAR collisions.
+        let (values, defined) =
+            super::library_resources::defined("xml/nsh_dev_network_security.xml", xml.as_bytes())
+                .unwrap();
+        assert!(!values);
+        assert_eq!(
+            defined,
+            [super::library_resources::Defined {
+                kind: "xml".to_owned(),
+                name: "nsh_dev_network_security".to_owned(),
+                config: String::new(),
+            }]
+        );
+
+        // Opting in via `android.usesCleartextTraffic` switches to global
+        // cleartext and omits the loopback-only network security config.
+        let allowed = super::Apk {
+            cleartext: super::Cleartext::Any,
+            ..loopback
+        };
+        let manifest = manifest_of(&allowed);
+        let application = manifest.find("<application").unwrap();
+        let activity = manifest.find("<activity").unwrap();
+        let at = manifest.find(cleartext).expect(&manifest);
+        assert!(application < at && at < activity, "{manifest}");
+        assert!(!manifest.contains("networkSecurityConfig"), "{manifest}");
+    }
+
+    #[test]
+    fn an_app_that_declares_screen_orientation_sets_it_on_the_activity() {
+        assert!(!manifest_of(&apk(false, false)).contains("android:screenOrientation"));
+        for orientation in ["landscape", "sensorLandscape"] {
+            let manifest = manifest_of(&super::Apk {
+                screen_orientation: Some(orientation),
+                ..apk(false, false)
+            });
+            let attribute = format!(r#" android:screenOrientation="{orientation}""#);
+            let activity = manifest.find("<activity").unwrap();
+            let intent_filter = manifest.find("<intent-filter>").unwrap();
+            let at = manifest.find(&attribute).expect(&manifest);
+            assert!(activity < at && at < intent_filter, "{manifest}");
+        }
+        // Combines cleanly with `android:launchMode` when schemes are also set.
+        let schemes = ["demo".to_owned()];
+        let manifest = manifest_of(&super::Apk {
+            schemes: &schemes,
+            screen_orientation: Some("sensorLandscape"),
+            ..apk(false, false)
+        });
+        assert!(
+            manifest.contains(
+                r#"android:launchMode="singleTask" android:screenOrientation="sensorLandscape""#
+            ),
+            "{manifest}"
+        );
     }
 
     #[test]
@@ -3392,18 +4190,79 @@ mod tests {
     fn bundle_metadata_is_what_bundletool_writes() {
         // `bundletool build-bundle` 1.18.1's own `BundleConfig.pb` and, for
         // a module with these two ABIs, `base/native.pb`.
-        assert_eq!(super::bundle_config_pb(&[]), b"\x0a\x08\x12\x061.18.1");
+        assert_eq!(
+            super::bundle_config_pb(&[], false),
+            b"\x0a\x08\x12\x061.18.1"
+        );
         // Libraries' assets of the kinds `aapt2` stores stay stored, by
         // their own paths, escaped as globs.
         let stored = ["assets/a[1].mp3".to_owned()];
         assert_eq!(
-            super::bundle_config_pb(&stored),
+            super::bundle_config_pb(&stored, false),
             b"\x0a\x08\x12\x061.18.1\x1a\x13\x0a\x11assets/a\\[1\\].mp3"
+        );
+        // `android.extractNativeLibs: true` sets
+        // `optimizations { uncompress_native_libraries {} }` (`enabled = false`
+        // in proto3) so bundletool 1.18.1 keeps `.so` files compressed and
+        // `extractNativeLibs="true"` in generated split APKs.
+        assert_eq!(
+            super::bundle_config_pb(&[], true),
+            b"\x0a\x08\x12\x061.18.1\x12\x02\x12\x00"
+        );
+        assert_eq!(
+            super::bundle_config_pb(&stored, true),
+            b"\x0a\x08\x12\x061.18.1\x12\x02\x12\x00\x1a\x13\x0a\x11assets/a\\[1\\].mp3"
         );
         let abis = ["arm64-v8a".to_owned(), "armeabi-v7a".to_owned()];
         let mut expected = b"\x0a\x15\x0a\x0dlib/arm64-v8a\x12\x04\x0a\x02\x08\x03".to_vec();
         expected.extend_from_slice(b"\x0a\x17\x0a\x0flib/armeabi-v7a\x12\x04\x0a\x02\x08\x02");
         assert_eq!(super::native_pb(&abis).unwrap(), expected);
+
+        // `write_bundle` wires both `.so` compression and `BundleConfig.pb`.
+        let (dir, base) = runtime_and_base("bundle-extract");
+        let runtime = dir.join("runtime");
+        let java = super::libraries::Contents::default();
+        for (extract_native_libs, method, expected_config) in [
+            (
+                None,
+                zip::CompressionMethod::Stored,
+                &b"\x0a\x08\x12\x061.18.1"[..],
+            ),
+            (
+                Some(false),
+                zip::CompressionMethod::Stored,
+                &b"\x0a\x08\x12\x061.18.1"[..],
+            ),
+            (
+                Some(true),
+                zip::CompressionMethod::Deflated,
+                &b"\x0a\x08\x12\x061.18.1\x12\x02\x12\x00"[..],
+            ),
+        ] {
+            let apk = super::Apk {
+                extract_native_libs,
+                runtime: &runtime,
+                ..apk(false, false)
+            };
+            let compressed = super::compressed_libraries(&apk, super::Format::Aab);
+            let aab = dir.join("out.aab");
+            super::write_bundle(&base, &aab, &apk, &java, compressed).unwrap();
+            let mut archive = zip::ZipArchive::new(std::fs::File::open(&aab).unwrap()).unwrap();
+            assert_eq!(
+                archive
+                    .by_name("base/lib/arm64-v8a/libnsh.so")
+                    .unwrap()
+                    .compression(),
+                method
+            );
+            assert_eq!(read(&aab, "BundleConfig.pb"), expected_config);
+            let manifest = super::manifest_xml(&apk, &java.manifest, compressed);
+            assert!(
+                manifest.contains(&format!("android:extractNativeLibs=\"{compressed}\"")),
+                "{manifest}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// An update the device has no room for: the development host's old

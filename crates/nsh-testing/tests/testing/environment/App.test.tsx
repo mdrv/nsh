@@ -11,6 +11,7 @@ test("the environment is what open asks for", async () => {
       temperatureUnit: "fahrenheit",
     },
     reducedMotion: true,
+    fontScale: 1.3,
     platform: "android",
     width: 320,
     height: 640,
@@ -23,6 +24,7 @@ test("the environment is what open asks for", async () => {
   // What open does not set is the locale's region's.
   expect(app.shows("Regional: h12 1 metric fahrenheit")).toBe(true);
   expect(app.shows("Motion: reduced")).toBe(true);
+  expect(app.shows("Font scale: 1.3")).toBe(true);
   expect(app.shows("OS: android")).toBe(true);
   expect(app.shows("Size: 320x640")).toBe(true);
 });
@@ -32,6 +34,7 @@ test("the defaults are a light iPhone in en-US", async () => {
   expect(app.shows("Scheme: light")).toBe(true);
   expect(app.shows("Locale: en-US")).toBe(true);
   expect(app.shows("Motion: full")).toBe(true);
+  expect(app.shows("Font scale: 1")).toBe(true);
   expect(app.shows("OS: ios")).toBe(true);
   expect(app.shows("Size: 390x844")).toBe(true);
   expect(app.shows("Reserved: none")).toBe(true);
@@ -50,6 +53,38 @@ test("the reserved regions are what open asks for", async () => {
     reservedRegions: [{ kind: "division", bounds: { origin: { x: 460, y: 0 }, size: { width: 31, height: 669 } } }],
   });
   expect(app.shows("Reserved: division 460,0 31x669")).toBe(true);
+});
+
+test("the reserved regions change while the app runs", async () => {
+  const app = await open("./App.tsx", { width: 951, height: 669 });
+  expect(app.shows("Reserved: none")).toBe(true);
+  // The display folds: its fold appears, then moves, then goes.
+  await app.setReservedRegions([{ kind: "division", bounds: { origin: { x: 460, y: 0 }, size: { width: 31, height: 669 } } }]);
+  expect(app.shows("Reserved: division 460,0 31x669")).toBe(true);
+  await app.setReservedRegions([
+    { kind: "division", bounds: { origin: { x: 0, y: 330 }, size: { width: 951, height: 9 } } },
+    { kind: "occlusion", bounds: { origin: { x: 400, y: 0 }, size: { width: 150, height: 30 } } },
+  ]);
+  expect(app.shows("Reserved: division 0,330 951x9; occlusion 400,0 150x30")).toBe(true);
+  await app.setReservedRegions([]);
+  expect(app.shows("Reserved: none")).toBe(true);
+});
+
+test("the software keyboard is what open asks for, and what the test raises", async () => {
+  const app = await open("./App.tsx", { keyboardHeight: 336 });
+  expect(app.shows("Keyboard: 336")).toBe(true);
+  // A style that reads `env(keyboard-inset-height)` follows it: the composer
+  // at the page's bottom is a keyboard's height taller with the keyboard up.
+  const raised = app.layout("id:composer")!.height;
+  // Put away, then up again: what a field taking the focus and leaving it
+  // looks like on a phone.
+  await app.setKeyboardHeight(0);
+  expect(app.shows("Keyboard: 0")).toBe(true);
+  const put = app.layout("id:composer")!.height;
+  expect(raised - put).toBe(336);
+  await app.setKeyboardHeight(250);
+  expect(app.shows("Keyboard: 250")).toBe(true);
+  expect(app.layout("id:composer")!.height - put).toBe(250);
 });
 
 test("the regional preferences follow the system's", async () => {
@@ -143,6 +178,10 @@ test("an invalid time zone fails open", async () => {
   );
 });
 
+test("a font scale that is not a positive number fails open", async () => {
+  await expect(() => open("./App.tsx", { fontScale: 0 })).rejects.toThrow("fontScale must be a positive number");
+});
+
 test("an invalid locale fails open", async () => {
   await expect(() => open("./App.tsx", { locale: "!" })).rejects.toThrow("is not a locale");
 });
@@ -187,6 +226,49 @@ test("a route's function that throws fails the step", async () => {
   const app = await open("./App.tsx", {
     network: {
       "POST https://api.test/broken": () => {
+        throw new Error("no such item");
+      },
+    },
+  });
+  await expect(() => app.press("Broken")).rejects.toThrow("no such item");
+});
+
+test("a route's function may hold its answer over steps", async () => {
+  const answers: ((body: string) => void)[] = [];
+  const held = () => new Promise<{ body: string }>((resolve) => answers.push((body) => resolve({ body })));
+  const app = await open("./App.tsx", {
+    network: { "POST https://api.test/items/7": held, "POST https://api.test/echo": () => ({ body: "echoed" }) },
+  });
+  await app.press("Item");
+  expect(app.shows("Result: none")).toBe(true);
+  // Steps go on, waits keep their own time and other routes answer.
+  await expect(() => app.waitFor("Result: 200 seven", { timeout: 100 })).rejects.toMatchObject({
+    code: "ETIMEDOUT",
+  });
+  await app.press("Echo");
+  await app.waitFor("Result: 200 echoed");
+  answers[0]("seven");
+  await app.waitFor("Result: 200 seven");
+});
+
+test("a held answer reaches a step taken along with another", async () => {
+  let answer = () => {};
+  const app = await open("./App.tsx", {
+    network: {
+      "POST https://api.test/items/7": () => new Promise((resolve) => (answer = () => resolve({ body: "seven" }))),
+    },
+  });
+  await app.press("Item");
+  setTimeout(answer, 500);
+  // The short one ends before the answer comes: the other still hears of it.
+  await Promise.all([app.wait(50), app.waitFor("Result: 200 seven")]);
+});
+
+test("a route's function that throws after a while fails the step", async () => {
+  const app = await open("./App.tsx", {
+    network: {
+      "POST https://api.test/broken": async () => {
+        await new Promise((resolve) => setTimeout(resolve, 300));
         throw new Error("no such item");
       },
     },

@@ -25,7 +25,7 @@ use nsh_core::{
     ModalAnimation, ModalConfig, ModalPresentation, NavShader, NodeId, PayloadValue, Points,
     ScreenAnimation, ScreenConfig, SheetDetent, Size,
     desktop::{MenuAction, MenuItem},
-    element::header::{KeptContent, same_buttons},
+    element::header::{KeptContent, MenuLifetime, same_buttons},
 };
 use nsh_engine::EngineControl;
 use objc2::{
@@ -39,9 +39,10 @@ use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSString};
 use objc2_quartz_core::{CAMediaTiming, CATransaction, CATransform3D, CATransition};
 use objc2_ui_kit::{
     NSDirectionalRectEdge, NSForegroundColorAttributeName, UIAction,
-    UIAdaptivePresentationControllerDelegate, UIBarButtonItem, UIBarButtonItemStyle,
-    UIBarButtonSystemItem, UIBehavioralStyle, UIButton, UIButtonConfiguration, UIColor,
-    UIControlEvents, UIEdgeInsets, UIGestureRecognizer, UIGestureRecognizerDelegate, UIImage,
+    UIAdaptivePresentationControllerDelegate, UIBarButtonItem, UIBarButtonItemBadge,
+    UIBarButtonItemStyle, UIBarButtonSystemItem, UIBehavioralStyle, UIButton,
+    UIButtonConfiguration, UIColor, UIControlEvents, UIEdgeInsets, UIFont, UIGestureRecognizer,
+    UIGestureRecognizerDelegate, UIImage, UIImageRenderingMode, UIImageSymbolConfiguration,
     UIInterfaceOrientationMask, UIMenu, UIMenuElement, UIMenuElementAttributes, UIMenuElementState,
     UIMenuOptions, UIModalPresentationStyle, UIModalTransitionStyle, UINavigationBar,
     UINavigationBarAppearance, UINavigationController, UINavigationControllerDelegate,
@@ -49,12 +50,19 @@ use objc2_ui_kit::{
     UIScrollView, UISheetPresentationController, UISheetPresentationControllerDelegate,
     UISheetPresentationControllerDetent, UISheetPresentationControllerDetentIdentifierLarge,
     UISheetPresentationControllerDetentIdentifierMedium,
-    UISheetPresentationControllerDetentResolutionContext, UIView, UIViewAutoresizing,
-    UIViewController, UIViewControllerTransitionCoordinator,
-    UIViewControllerTransitionCoordinatorContext,
+    UISheetPresentationControllerDetentResolutionContext, UITransitionContextFromViewControllerKey,
+    UIUserInterfaceLayoutDirection, UIView, UIViewAutoresizing, UIViewController,
+    UIViewControllerTransitionCoordinator, UIViewControllerTransitionCoordinatorContext,
 };
 
-use crate::{bottom_bar::Update as BottomBarUpdate, mount::SharedMounter, native_view::NshView};
+use crate::{
+    bottom_bar::Update as BottomBarUpdate,
+    mount::SharedMounter,
+    native_view::NshView,
+    state_words::StateWords,
+    system_menu_button::keep_item_order,
+    system_tab_bar::{DOT_FONT_SIZE, DOT_GLYPH},
+};
 
 fn insets_payload(i: EdgeInsets) -> EventPayload {
     EventPayload::Map(vec![
@@ -883,19 +891,164 @@ pub(crate) struct NavIvars {
     mounter: SharedMounter,
     /// The app's own change of screens is being applied.
     applying: Cell<bool>,
+    /// The safe area compensation is being written (`compensate_safe_area`).
+    compensating: Cell<bool>,
+    /// How long, in seconds, the change of screens `reconcile` just made
+    /// without UIKit's animation runs (a fade, a shared-element move, a
+    /// shader): its pages hear `onTransitionEnd` once it is over, as no
+    /// transition coordinator tells when that is. Taken by the next
+    /// `willShow`, which UIKit calls from `setViewControllers` for a stack
+    /// on screen; one off screen leaves it to its next showing, whose end
+    /// then comes as late.
+    settles_in: Cell<f64>,
+}
+
+/// Shows the hidden bar of `nav` for the page an animated transition
+/// brings in, where UIKit keeps the bar at rest; `false` when it does not
+/// apply (the bar shows already, or no animated transition runs), for the
+/// caller to show the bar UIKit's way.
+///
+/// UIKit's animated `setNavigationBarHidden(false, animated: true)` slides
+/// the bar in at the top of the stack's view, but a stack that does not
+/// start under the status bar keeps its bar lower at rest: 16 points down
+/// in an iPhone page sheet with a grabber, 10 in an iPad stack below the
+/// status bar. The page that arrives gets the safe area of the bar where it
+/// slides in, so the page's content, and the bar with it, dropped by those
+/// points as the transition ended (`didShow` lays the page out again for
+/// that). Shown without
+/// animation, UIKit puts the bar at its place at once; it slides in here
+/// along the transition, from the side the page comes in from, as UIKit's
+/// own does.
+pub(crate) fn show_bar_along_transition(nav: &UINavigationController) -> bool {
+    if !nav.isNavigationBarHidden() {
+        return false;
+    }
+    let Some(coordinator) = nav.transitionCoordinator() else {
+        return false;
+    };
+    let Some(view) = nav.viewIfLoaded() else {
+        return false;
+    };
+    if !coordinator.isAnimated() || view.window().is_none() {
+        return false;
+    }
+    // A push keeps the page that leaves on the stack.
+    // SAFETY: UIKit's immutable key.
+    let push =
+        unsafe { coordinator.viewControllerForKey(UITransitionContextFromViewControllerKey) }
+            .is_some_and(|from| {
+                nav.viewControllers()
+                    .iter()
+                    .any(|c| std::ptr::eq::<UIViewController>(&*c, &*from))
+            });
+    let rtl =
+        view.effectiveUserInterfaceLayoutDirection() == UIUserInterfaceLayoutDirection::RightToLeft;
+    nav.setNavigationBarHidden_animated(false, false);
+    // Laid out now, before the transition's animation starts: a pass while
+    // it runs puts the bar at the top again.
+    view.layoutIfNeeded();
+    let bar = nav.navigationBar();
+    let width = bar.bounds().size.width;
+    // A push comes in from the trailing edge, a pop from the leading one.
+    let dx = if push != rtl { width } else { -width };
+    let rest = CATransform3D::new_translation(0.0, 0.0, 0.0);
+    bar.layer()
+        .setTransform(CATransform3D::new_translation(dx, 0.0, 0.0));
+    let sliding = bar.clone();
+    let along = RcBlock::new(
+        move |_: NonNull<ProtocolObject<dyn UIViewControllerTransitionCoordinatorContext>>| {
+            sliding.layer().setTransform(rest);
+        },
+    );
+    // A cancelled transition runs the slide back; the page that stays then
+    // hides the bar again (`willShow` comes for it once more).
+    let settling = bar.clone();
+    let done = RcBlock::new(
+        move |_: NonNull<ProtocolObject<dyn UIViewControllerTransitionCoordinatorContext>>| {
+            settling.layer().setTransform(rest);
+        },
+    );
+    if !coordinator.animateAlongsideTransition_completion(Some(&along), Some(&done)) {
+        bar.layer().setTransform(rest);
+    }
+    true
+}
+
+/// iOS 26's full-screen content pop gesture recognizer, when present.
+fn content_back_swipe(nav: &UINavigationController) -> Option<Retained<UIGestureRecognizer>> {
+    nav.respondsToSelector(objc2::sel!(interactiveContentPopGestureRecognizer))
+        .then(|| nav.interactiveContentPopGestureRecognizer())
+        .flatten()
 }
 
 /// The recognizers of `nav`'s swipe back: the screen edge's and, since
 /// iOS 26, the content's, which can take an edge drag too.
 pub(crate) fn back_swipes(nav: &UINavigationController) -> Vec<Retained<UIGestureRecognizer>> {
-    let content = nav
-        .respondsToSelector(objc2::sel!(interactiveContentPopGestureRecognizer))
-        .then(|| nav.interactiveContentPopGestureRecognizer())
-        .flatten();
     nav.interactivePopGestureRecognizer()
         .into_iter()
-        .chain(content)
+        .chain(content_back_swipe(nav))
         .collect()
+}
+
+/// Whether a `panActivation` can recognize a mid-page drag in `back_dir`,
+/// so iOS 26's content pop recognizer should wait for it to fail first.
+/// Edge pans defer to back swipes instead; vertical-only pans and pans
+/// locked to the opposite direction cannot take a back-swipe drag.
+fn activation_competes_with_content_pop(
+    a: nsh_core::PanActivation,
+    back_dir: nsh_core::PanDirection,
+) -> bool {
+    if a.edge.is_some() {
+        return false;
+    }
+    match a.way() {
+        Some(way) => way == back_dir,
+        None => a.axis() != Some(false),
+    }
+}
+
+/// Whether `recognizer` is a stack's iOS 26 content pop recognizer and
+/// `other` is a descendant view's horizontal pan that should win over a
+/// mid-page swipe back.
+fn content_pop_defers_to(
+    recognizer: &UIGestureRecognizer,
+    other: &UIGestureRecognizer,
+    is_plain_horizontal_pan: impl FnOnce() -> bool,
+) -> bool {
+    if !other.isEnabled() {
+        return false;
+    }
+    let (Some(nav_view), Some(other_view)) = (recognizer.view(), other.view()) else {
+        return false;
+    };
+    if std::ptr::eq::<UIView>(&*nav_view, &*other_view) || !other_view.isDescendantOfView(&nav_view)
+    {
+        return false;
+    }
+    let Some(nav) =
+        controller_of(&nav_view).and_then(|c| c.downcast::<UINavigationController>().ok())
+    else {
+        return false;
+    };
+    let is_content_pop = content_back_swipe(&nav)
+        .is_some_and(|r| std::ptr::eq::<UIGestureRecognizer>(&*r, recognizer));
+    if !is_content_pop {
+        return false;
+    }
+    let back_dir = if nav_view.effectiveUserInterfaceLayoutDirection()
+        == UIUserInterfaceLayoutDirection::RightToLeft
+    {
+        nsh_core::PanDirection::Left
+    } else {
+        nsh_core::PanDirection::Right
+    };
+    if let Some(pan) = other.downcast_ref::<crate::touch::ActivatedPan>() {
+        return activation_competes_with_content_pop(pan.activation(), back_dir);
+    }
+    if let Some(gate) = other.downcast_ref::<crate::touch::PanGate>() {
+        return activation_competes_with_content_pop(gate.activation(), back_dir);
+    }
+    is_plain_horizontal_pan()
 }
 
 /// Whether `other` is the swipe back of a stack `view` is in (or of a stack
@@ -1002,14 +1155,14 @@ fn size_screens(nav: &UINavigationController) {
 /// behind on the side the bar left. The stack's frame is its untransformed
 /// place: a container's transform moves the picture of the stack, not the
 /// part of the window it covers (see [`hold_safe_area`]).
-fn clip_side_safe_area(nav: &UINavigationController) {
+fn clip_side_safe_area(nav: &UINavigationController) -> bool {
     let Some(view) = nav.viewIfLoaded() else {
-        return;
+        return false;
     };
     // Out of the window there is no bar to measure against; the layout pass
     // that follows the stack going back in works this out again.
     let Some(window) = view.window() else {
-        return;
+        return false;
     };
     let safe = window.safeAreaInsets();
     let bounds = window.bounds();
@@ -1021,6 +1174,7 @@ fn clip_side_safe_area(nav: &UINavigationController) {
     let covered = |min: CGFloat, max: CGFloat| (stack_max.min(max) - stack_min.max(min)).max(0.0);
     let left = covered(bounds.min().x, bounds.min().x + safe.left) - safe.left;
     let right = covered(bounds.max().x - safe.right, bounds.max().x) - safe.right;
+    let mut wrote = false;
     for controller in nav.viewControllers().iter() {
         let current = controller.additionalSafeAreaInsets();
         if current.left == left && current.right == right {
@@ -1031,7 +1185,9 @@ fn clip_side_safe_area(nav: &UINavigationController) {
             right,
             ..current
         });
+        wrote = true;
     }
+    wrote
 }
 
 /// The superview of the outermost transformed layer between `view` (itself
@@ -1075,12 +1231,12 @@ fn untransformed_place(view: &UIView) -> Option<(Retained<UIView>, CGRect)> {
 /// host's tab bar when the host scales its tab controller) are measured by
 /// UIKit in the same picture and stay as they are: nothing here takes away
 /// from what UIKit granted. With no transform around, nothing is added.
-fn hold_safe_area(nav: &UINavigationController) {
+fn hold_safe_area(nav: &UINavigationController) -> bool {
     let Some(view) = nav.viewIfLoaded() else {
-        return;
+        return false;
     };
     if view.window().is_none() {
-        return;
+        return false;
     }
     let current = nav.additionalSafeAreaInsets();
     let wanted = match untransformed_place(&view) {
@@ -1129,9 +1285,10 @@ fn hold_safe_area(nav: &UINavigationController) {
         && near(current.bottom, wanted.bottom)
         && near(current.right, wanted.right)
     {
-        return;
+        return false;
     }
     nav.setAdditionalSafeAreaInsets(wanted);
+    true
 }
 
 /// Lays `nav` and its bar out for the stack's untransformed place.
@@ -1272,8 +1429,7 @@ define_class!(
             // SAFETY: calling the superclass implementation.
             let _: () = unsafe { msg_send![super(self), viewDidLayoutSubviews] };
             size_screens(self);
-            clip_side_safe_area(self);
-            hold_safe_area(self);
+            self.compensate_safe_area();
             // A column of a split (or its compact stack): the core lays the
             // column's pages out at the size the split gives it.
             let ivars = self.ivars();
@@ -1290,18 +1446,49 @@ define_class!(
         fn view_safe_area_insets_did_change(&self) {
             // SAFETY: calling the superclass implementation.
             let _: () = unsafe { msg_send![super(self), viewSafeAreaInsetsDidChange] };
-            clip_side_safe_area(self);
-            hold_safe_area(self);
+            self.compensate_safe_area();
         }
     }
 );
 
 impl NavController {
+    /// Works out the screens' and the stack's safe area compensation
+    /// ([`clip_side_safe_area`], [`hold_safe_area`]).
+    ///
+    /// Writing `additionalSafeAreaInsets` makes UIKit tell this controller
+    /// of the change before the write returns, so this runs again inside
+    /// itself. Each pass is worked out from geometry, so that inner run has
+    /// nothing to add when UIKit reports the insets back as written; when it
+    /// does not (a container's transform moving while the keyboard resizes
+    /// the page, #5146), each run wrote again and they nested until the
+    /// main thread's stack overflowed. The inner run is skipped. Skipping it
+    /// alone could leave a value read mid-update in place until some later
+    /// layout pass (a transform settling starts none), so once a write has
+    /// returned the outer run works the compensation out again, a few times
+    /// at most, until a pass writes nothing.
+    fn compensate_safe_area(&self) {
+        const PASSES: usize = 3;
+        let compensating = &self.ivars().compensating;
+        if compensating.replace(true) {
+            return;
+        }
+        for _ in 0..PASSES {
+            // Both run on every pass: `|`, not `||`.
+            let wrote = clip_side_safe_area(self) | hold_safe_area(self);
+            if !wrote {
+                break;
+            }
+        }
+        compensating.set(false);
+    }
+
     fn new(mtm: MainThreadMarker, stack: NodeId, mounter: SharedMounter) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(NavIvars {
             stack,
             mounter,
             applying: Cell::new(false),
+            compensating: Cell::new(false),
+            settles_in: Cell::new(0.0),
         });
         // SAFETY: UIViewController's designated initializer.
         unsafe {
@@ -1315,6 +1502,20 @@ pub(crate) struct StackDelegateIvars {
     mounter: SharedMounter,
     /// An accepted gesture ended editing; return it if the same page wins.
     editor: RefCell<Option<Weak<UIView>>>,
+    /// The page on top after the last transition (`didShow`): the one that
+    /// leaves when the next shows a page below it.
+    top: RefCell<Option<Weak<UIViewController>>>,
+    /// The end of a change without UIKit's animation, waiting for its
+    /// motion (`end_after`): the page, `closing`, and which wait it is.
+    pending_end: RefCell<Option<(Retained<UIViewController>, bool, u64)>>,
+    /// Counts the waits (`pending_end`'s and `coordinated_end`'s), so a
+    /// wait whose end already went out finds another one pending (or none)
+    /// and leaves it.
+    ends: Cell<u64>,
+    /// The end of a change with UIKit's animation, until its coordinator's
+    /// completion or `didShow`, whichever comes first, sends it: the page,
+    /// `closing`, and which wait it is (counted with `ends`).
+    coordinated_end: RefCell<Option<(Retained<UIViewController>, bool, u64)>>,
 }
 
 define_class!(
@@ -1339,9 +1540,10 @@ define_class!(
             // the transition starts, with a live `transitionCoordinator` — the
             // place a `UITabBarController` moves its bar from.
             update_bottom_bar(nav, BottomBarUpdate::AlongsideTransition);
-            // A swipe back that the user cancels ends without `didShow`, so the
-            // bar has to be put back where the stack now says it belongs once
-            // the interaction ends (a completed one lands on the same value).
+            // A swipe back that the user cancels may end without `didShow`, so
+            // the bar has to be put back where the stack now says it belongs
+            // once the interaction ends (a completed one lands on the same
+            // value).
             if let Some(coordinator) = nav.transitionCoordinator() {
                 let nav = unsafe {
                     Retained::retain(
@@ -1358,16 +1560,24 @@ define_class!(
                 );
                 coordinator.notifyWhenInteractionChangesUsingBlock(&block);
             }
+            self.tell_transition(nav, controller);
             self.with_mounter(|m| m.stack_will_show(nav, controller, animated));
+            self.fly_heroes(nav);
         }
 
         #[unsafe(method(navigationController:didShowViewController:animated:))]
         fn did_show(
             &self,
             nav: &UINavigationController,
-            controller: &UIViewController,
+            controller: Option<&UIViewController>,
             _animated: bool,
         ) {
+            // UIKit passes nil for a stack laid out with no page: a column
+            // of a split that expands, before its pages come back from the
+            // compact stack. UIKit calls again once a page is shown.
+            let Some(controller) = controller else {
+                return;
+            };
             if let Some(editor) = self.ivars().editor.borrow_mut().take()
                 && let Some(editor) = editor.load()
                 && let Some(view) = controller.view()
@@ -1402,12 +1612,18 @@ define_class!(
             // UIKit may still expose the coordinator here, but the animation
             // is over. Reconcile the bar directly against the final stack.
             update_bottom_bar(nav, BottomBarUpdate::Settled);
+            *self.ivars().top.borrow_mut() = Some(Weak::new(controller));
+            // UIKit tells `didShow` before the coordinator's completion: the
+            // end goes out first, as the page that left is reported popped
+            // next and the app removes it then.
+            self.end_shown(nav, controller);
             let stack = self.ivars().stack;
             self.with_mounter(|m| m.stack_did_show(stack));
             // UIKit installs its own pop delegate while loading the navigation
-            // view. Restore ours after showing a screen so hidden headers still
-            // use the mounted swipe-back policy.
-            if let Some(pop) = nav.interactivePopGestureRecognizer() {
+            // view. Restore ours after showing a screen so hidden headers and
+            // iOS 26's content pop recognizer still use the mounted swipe-back
+            // policy.
+            for pop in back_swipes(nav) {
                 pop.setDelegate(Some(ProtocolObject::from_ref(self)));
             }
         }
@@ -1437,6 +1653,31 @@ define_class!(
                 view.endEditing(true);
             }
             allowed
+        }
+
+        /// On iOS 26, `interactiveContentPopGestureRecognizer` begins from a
+        /// mid-page drag after ~10pt. Replacing UIKit's default delegate with
+        /// `StackDelegate` drops UIKit's yielding to descendant horizontal
+        /// pans, so a view's `ActivatedPan` / `PanGate` with a larger
+        /// `active_offset_x` (or plain horizontal pan) would lose the race
+        /// and pop the page. Let descendant non-edge horizontal pans decide
+        /// first while keeping the screen-edge `interactivePopGestureRecognizer`
+        /// ahead of them.
+        #[unsafe(method(gestureRecognizer:shouldRequireFailureOfGestureRecognizer:))]
+        fn requires_failure_of(
+            &self,
+            recognizer: &UIGestureRecognizer,
+            other: &UIGestureRecognizer,
+        ) -> bool {
+            let mtm = self.mtm();
+            content_pop_defers_to(recognizer, other, || {
+                self.ivars()
+                    .mounter
+                    .get(mtm)
+                    .try_borrow()
+                    .ok()
+                    .is_some_and(|m| m.as_ref().is_some_and(|m| m.is_horizontal_plain_pan(other)))
+            })
         }
     }
 );
@@ -1515,7 +1756,7 @@ define_class!(
             if let Ok(mut m) = ivars.mounter.get(self.mtm()).try_borrow_mut()
                 && let Some(m) = m.as_mut()
             {
-                m.menu_id_event(press_id);
+                m.menu_id_event(press_id, None);
             }
         }
     }
@@ -1606,14 +1847,19 @@ fn system_image(name: &str) -> Option<Retained<UIImage>> {
 }
 
 /// Dispatches a menu / press id as the root's `Menu` event.
-fn menu_select(mounter: &SharedMounter, mtm: MainThreadMarker, id: u32) {
+fn menu_select(
+    mounter: &SharedMounter,
+    mtm: MainThreadMarker,
+    id: u32,
+    lifetime: Option<Arc<MenuLifetime>>,
+) {
     if id == 0 {
         return;
     }
     if let Ok(mut m) = mounter.get(mtm).try_borrow_mut()
         && let Some(m) = m.as_mut()
     {
-        m.menu_id_event(id);
+        m.menu_id_event(id, lifetime);
     }
 }
 
@@ -1622,13 +1868,14 @@ fn make_menu_action(
     mtm: MainThreadMarker,
     action: &MenuAction,
     mounter: SharedMounter,
+    lifetime: Option<Arc<MenuLifetime>>,
 ) -> Retained<UIAction> {
     let title = NSString::from_str(&action.label);
     // Prefer an SF Symbol; `icon` (an image source) is for desktop menus.
     let image = action.symbol.as_deref().and_then(system_image);
     let id = action.id;
     let handler = RcBlock::new(move |_: NonNull<UIAction>| {
-        menu_select(&mounter, mtm, id);
+        menu_select(&mounter, mtm, id, lifetime.clone());
     });
     // No UIKit identifier: the API lets an app reuse an action id in two
     // menus, and UIKit may drop or merge elements that share one. The
@@ -1664,8 +1911,9 @@ fn make_menu(
     mtm: MainThreadMarker,
     items: &[MenuItem],
     mounter: &SharedMounter,
+    lifetime: Option<&Arc<MenuLifetime>>,
 ) -> Retained<UIMenu> {
-    let children = menu_children(mtm, items, mounter, true);
+    let children = menu_children(mtm, items, mounter, lifetime, true);
     UIMenu::menuWithTitle_children(&NSString::from_str(""), &children, mtm)
 }
 
@@ -1674,6 +1922,7 @@ fn menu_element(
     mtm: MainThreadMarker,
     entry: &MenuItem,
     mounter: &SharedMounter,
+    lifetime: Option<&Arc<MenuLifetime>>,
     enabled: bool,
 ) -> Option<Retained<UIMenuElement>> {
     match entry {
@@ -1687,6 +1936,7 @@ fn menu_element(
                 mtm,
                 &action,
                 mounter.clone(),
+                lifetime.cloned(),
             )))
         }
         MenuItem::Submenu {
@@ -1698,7 +1948,7 @@ fn menu_element(
             inline,
         } => {
             let child_enabled = enabled && *submenu_enabled;
-            let nested = menu_children(mtm, items, mounter, child_enabled);
+            let nested = menu_children(mtm, items, mounter, lifetime, child_enabled);
             let image = symbol.as_deref().and_then(system_image);
             let options = if *inline {
                 UIMenuOptions::DisplayInline
@@ -1726,13 +1976,14 @@ fn menu_children(
     mtm: MainThreadMarker,
     entries: &[MenuItem],
     mounter: &SharedMounter,
+    lifetime: Option<&Arc<MenuLifetime>>,
     enabled: bool,
 ) -> Retained<NSArray<UIMenuElement>> {
     let has_separator = entries.iter().any(|e| matches!(e, MenuItem::Separator));
     if !has_separator {
         let children: Vec<_> = entries
             .iter()
-            .filter_map(|entry| menu_element(mtm, entry, mounter, enabled))
+            .filter_map(|entry| menu_element(mtm, entry, mounter, lifetime, enabled))
             .collect();
         return NSArray::from_retained_slice(&children);
     }
@@ -1759,7 +2010,7 @@ fn menu_children(
         match entry {
             MenuItem::Separator => flush(&mut group, &mut children),
             other => {
-                if let Some(el) = menu_element(mtm, other, mounter, enabled) {
+                if let Some(el) = menu_element(mtm, other, mounter, lifetime, enabled) {
                     group.push(el);
                 }
             }
@@ -1769,11 +2020,15 @@ fn menu_children(
     NSArray::from_retained_slice(&children)
 }
 
-/// A bar button from its content only (no menu, target or action yet).
+/// A bar button from its content only (no menu, target or action yet);
+/// `badge` picks a symbol's badge variant where bar buttons have no badge
+/// of their own ([`header_symbol`]).
 fn make_header_item_content(
     mtm: MainThreadMarker,
     content: &HeaderItemContent,
     fallback_title: &str,
+    badge: Option<&str>,
+    enabled: bool,
 ) -> Retained<UIBarButtonItem> {
     match content {
         // SAFETY: UIKit's designated initializer with no target yet; the
@@ -1786,7 +2041,7 @@ fn make_header_item_content(
                 None,
             )
         },
-        HeaderItemContent::Symbol(name) => match system_image(name) {
+        HeaderItemContent::Symbol(name) => match header_symbol(name, badge, enabled) {
             Some(image) => unsafe {
                 UIBarButtonItem::initWithImage_style_target_action(
                     UIBarButtonItem::alloc(mtm),
@@ -1817,7 +2072,12 @@ fn make_header_item_content(
         },
         HeaderItemContent::SymbolTitle { symbol, title } => {
             let button = symbol_title_button(mtm);
-            show_symbol_title(mtm, &button, symbol, title);
+            show_symbol_title(
+                mtm,
+                &button,
+                header_symbol(symbol, badge, enabled).as_deref(),
+                title,
+            );
             UIBarButtonItem::initWithCustomView(UIBarButtonItem::alloc(mtm), &button)
         }
         _ => unsafe {
@@ -1841,13 +2101,18 @@ fn symbol_title_button(mtm: MainThreadMarker) -> Retained<UIButton> {
     UIButton::buttonWithConfiguration_primaryAction(&config, None)
 }
 
-/// Shows `symbol` (`title` alone for a name SF Symbols does not have) and
-/// `title` on `button` ([`symbol_title_button`]).
-fn show_symbol_title(mtm: MainThreadMarker, button: &UIButton, symbol: &str, title: &str) {
+/// Shows `image` (`title` alone without one: a name SF Symbols does not
+/// have) and `title` on `button` ([`symbol_title_button`]).
+fn show_symbol_title(
+    mtm: MainThreadMarker,
+    button: &UIButton,
+    image: Option<&UIImage>,
+    title: &str,
+) {
     let config = button
         .configuration()
         .unwrap_or_else(|| UIButtonConfiguration::plainButtonConfiguration(mtm));
-    config.setImage(system_image(symbol).as_deref());
+    config.setImage(image);
     config.setTitle(Some(&NSString::from_str(title)));
     // The gap UIKit leaves between a symbol and its label in a menu row.
     config.setImagePadding(4.0);
@@ -1867,6 +2132,7 @@ fn update_header_item(
     button: &UIBarButtonItem,
     target: Option<&HeaderItemTarget>,
     mounter: &SharedMounter,
+    words: &StateWords,
 ) {
     // What to show is the core's (`kept_button`, tested there); this applies it.
     let kept = nsh_core::element::header::kept_button(item);
@@ -1875,24 +2141,34 @@ fn update_header_item(
             button.setTitle(Some(&NSString::from_str(title)));
             button.setImage(None);
         }
-        KeptContent::Symbol { name, fallback } => match system_image(name) {
-            Some(image) => {
-                button.setImage(Some(&image));
-                button.setTitle(None);
+        KeptContent::Symbol { name, fallback } => {
+            match header_symbol(name, kept.badge, kept.enabled) {
+                Some(image) => {
+                    button.setImage(Some(&image));
+                    button.setTitle(None);
+                }
+                None => {
+                    button.setTitle(Some(&NSString::from_str(fallback)));
+                    button.setImage(None);
+                }
             }
-            None => {
-                button.setTitle(Some(&NSString::from_str(fallback)));
-                button.setImage(None);
-            }
-        },
+        }
         KeptContent::SymbolTitle { name, title } => {
             if let Some(custom) = custom_button(button) {
-                show_symbol_title(mtm, &custom, name, title);
+                show_symbol_title(
+                    mtm,
+                    &custom,
+                    header_symbol(name, kept.badge, kept.enabled).as_deref(),
+                    title,
+                );
             }
         }
         KeptContent::Unchanged => {}
     }
-    let menu = item.menu.as_ref().map(|menu| make_menu(mtm, menu, mounter));
+    let menu = item
+        .menu
+        .as_ref()
+        .map(|menu| make_menu(mtm, menu, mounter, item.menu_lifetime.as_ref()));
     match custom_button(button) {
         Some(custom) => {
             custom.setShowsMenuAsPrimaryAction(menu.is_some());
@@ -1908,6 +2184,7 @@ fn update_header_item(
     }
     button.setEnabled(kept.enabled);
     set_shares_background(button, kept.shares_background);
+    set_badge(mtm, button, kept.badge, words);
     // `None` clears a label an earlier binding set.
     set_item_label(mtm, button, kept.label);
     set_item_id(button, item);
@@ -1920,6 +2197,90 @@ fn set_shares_background(button: &UIBarButtonItem, shares: bool) {
     if button.respondsToSelector(objc2::sel!(setSharesBackground:)) {
         button.setSharesBackground(shares);
     }
+}
+
+/// Whether bar buttons draw a badge of their own (iOS 26's
+/// `UIBarButtonItemBadge` and `UIBarButtonItem.badge`).
+fn bar_buttons_have_badges() -> bool {
+    AnyClass::get(c"UIBarButtonItemBadge").is_some()
+        && UIBarButtonItem::class().responds_to(objc2::sel!(setBadge:))
+}
+
+/// The system's badge on `button`: `""` a dot, other text as given (`None`
+/// takes the one set before away). Earlier iOS versions have no such badge:
+/// there [`header_symbol`] shows a symbol's badge variant instead.
+///
+/// VoiceOver reads a badge as the button's value: UIKit words a text badge
+/// itself, but would read the dot's glyph, so a dot's value is the words
+/// UIKit speaks for its own dot badge (`new_items`), in the language of the
+/// app's text; any other badge clears it.
+fn set_badge(
+    mtm: MainThreadMarker,
+    button: &UIBarButtonItem,
+    badge: Option<&str>,
+    words: &StateWords,
+) {
+    use objc2_ui_kit::NSObjectUIAccessibility;
+    if !bar_buttons_have_badges() {
+        return;
+    }
+    let value = (badge == Some("")).then(|| NSString::from_str(words.new_items));
+    let badge = badge.map(|text| match text {
+        "" => dot_badge(mtm),
+        text => UIBarButtonItemBadge::badgeWithString(&NSString::from_str(text), mtm),
+    });
+    button.setBadge(badge.as_deref());
+    button.setAccessibilityValue(value.as_deref(), mtm);
+}
+
+/// A badge with no text, as a tab's: UIKit's `indicatorBadge` is as large
+/// as a one-digit badge whatever its font, but a badge with text is sized
+/// to its text, so the dot is a small glyph in the badge's red on a clear
+/// badge, in the place UIKit gives badges.
+fn dot_badge(mtm: MainThreadMarker) -> Retained<UIBarButtonItemBadge> {
+    let badge = UIBarButtonItemBadge::badgeWithString(&NSString::from_str(DOT_GLYPH), mtm);
+    badge.setBackgroundColor(Some(&UIColor::clearColor()));
+    badge.setForegroundColor(Some(&UIColor::systemRedColor()));
+    badge.setFont(Some(&UIFont::systemFontOfSize(DOT_FONT_SIZE)));
+    badge
+}
+
+/// The SF Symbol that draws `name` with a badge, for a badged symbol
+/// button where bar buttons have no badge of their own (before iOS 26):
+/// `.badge` goes before a trailing `.fill`, as SF Symbols names them
+/// (`bell` → `bell.badge`, `bell.fill` → `bell.badge.fill`). The caller
+/// keeps `name` when SF Symbols has no such symbol.
+fn badge_symbol(name: &str) -> String {
+    match name.strip_suffix(".fill") {
+        Some(base) => format!("{base}.badge.fill"),
+        None => format!("{name}.badge"),
+    }
+}
+
+/// The SF Symbol `name` on a bar button with `badge`. Where bar buttons
+/// draw no badge of their own (before iOS 26), a badged button shows the
+/// symbol's badge variant (`bell.badge`; `name` itself when SF Symbols has
+/// none), the badge in red and the rest in the tint. The bar draws its
+/// buttons' images as templates, in one color, so the image keeps its own
+/// colors, which a disabled button does not dim: there the variant is a
+/// template like the other buttons, dimmed with its badge.
+fn header_symbol(name: &str, badge: Option<&str>, enabled: bool) -> Option<Retained<UIImage>> {
+    if badge.is_some()
+        && !bar_buttons_have_badges()
+        && let Some(image) = system_image(&badge_symbol(name))
+    {
+        if !enabled {
+            return Some(image);
+        }
+        let colors =
+            NSArray::from_retained_slice(&[UIColor::systemRedColor(), UIColor::tintColor()]);
+        let palette = UIImageSymbolConfiguration::configurationWithPaletteColors(&colors);
+        let image = image
+            .imageByApplyingSymbolConfiguration(&palette)
+            .unwrap_or(image);
+        return Some(image.imageWithRenderingMode(UIImageRenderingMode::AlwaysOriginal));
+    }
+    system_image(name)
 }
 
 /// VoiceOver's label of a bar button, on the system button it shows when
@@ -1952,16 +2313,29 @@ fn make_header_item(
     item: &HeaderItem,
     mounter: SharedMounter,
     targets: &mut Vec<Option<Retained<HeaderItemTarget>>>,
+    words: &StateWords,
 ) -> Retained<UIBarButtonItem> {
     let fallback = item.label.as_deref().unwrap_or(match &item.content {
         HeaderItemContent::Label(t) => t.as_ref(),
         HeaderItemContent::Symbol(s) => s.as_ref(),
         _ => "",
     });
-    let button = make_header_item_content(mtm, &item.content, fallback);
+    let button = make_header_item_content(
+        mtm,
+        &item.content,
+        fallback,
+        item.badge.as_deref(),
+        !item.disabled,
+    );
     let custom = custom_button(&button);
+    // On every button, as a later binding can give it a menu
+    // (`update_header_item`).
+    keep_item_order(&button);
+    if let Some(custom) = &custom {
+        keep_item_order(custom);
+    }
     if let Some(menu) = &item.menu {
-        let menu = make_menu(mtm, menu, &mounter);
+        let menu = make_menu(mtm, menu, &mounter, item.menu_lifetime.as_ref());
         match &custom {
             Some(custom) => {
                 custom.setMenu(Some(&menu));
@@ -1995,6 +2369,7 @@ fn make_header_item(
     }
     button.setEnabled(!item.disabled);
     set_shares_background(&button, item.shares_background);
+    set_badge(mtm, &button, item.badge.as_deref(), words);
     if let Some(label) = item.label.as_deref() {
         set_item_label(mtm, &button, Some(label));
     }
@@ -2036,9 +2411,236 @@ impl StackDelegate {
             stack,
             mounter,
             editor: RefCell::new(None),
+            top: RefCell::new(None),
+            pending_end: RefCell::new(None),
+            ends: Cell::new(0),
+            coordinated_end: RefCell::new(None),
         });
         // SAFETY: NSObject's designated initializer.
         unsafe { msg_send![super(this), init] }
+    }
+
+    /// `willShow`: the page that comes (a push) or goes (a pop, a swipe
+    /// back starting) hears its transition start, then its end, or
+    /// `onGestureCancel` when the user lets the swipe go and it stays. The
+    /// events go out from the screen's own engine control: the mounter is
+    /// busy while a batch sets the view controllers.
+    ///
+    /// What `willShow` sees differs by how the screens change, so the
+    /// page and the moment of the end are not read off one state:
+    /// - an animated `setViewControllers` that pops still lists the page
+    ///   that leaves, below which `controller` sits: the page on top
+    ///   closes when `controller` is below it, or when it is gone;
+    /// - a change without UIKit's animation (a fade, a shared-element
+    ///   move, a shader) has no coordinator: its end comes once the
+    ///   motion `reconcile` ran is over (`settles_in`);
+    /// - a swipe the user lets go calls `willShow` again for the page
+    ///   that stays, with the coordinator cancelled: the completion of
+    ///   the first call already tells the cancel.
+    fn tell_transition(&self, nav: &UINavigationController, controller: &UIViewController) {
+        let settles_in = nav
+            .downcast_ref::<NavController>()
+            .map_or(0.0, |n| n.ivars().settles_in.replace(0.0));
+        let previous = self.ivars().top.borrow().as_ref().and_then(Weak::load);
+        let coordinator = nav.transitionCoordinator();
+        if coordinator.as_ref().is_some_and(|c| c.isCancelled())
+            || previous
+                .as_ref()
+                .is_some_and(|p| std::ptr::eq::<UIViewController>(&**p, controller))
+        {
+            return;
+        }
+        let shown = nav.viewControllers();
+        let index = |c: &UIViewController| {
+            shown
+                .iter()
+                .position(|s| std::ptr::eq::<UIViewController>(&*s, c))
+        };
+        let closing = previous.as_ref().is_some_and(|p| match index(p) {
+            None => true,
+            Some(top) => index(controller).is_some_and(|below| below < top),
+        });
+        let page: Retained<UIViewController> = match previous.filter(|_| closing) {
+            Some(leaving) => leaving,
+            None => controller.retain(),
+        };
+        // A change made before the motion of the last one was over: that
+        // one ends now, before this one starts.
+        self.flush_end();
+        let unsent = self.ivars().coordinated_end.borrow_mut().take();
+        if let Some((page, closing, _)) = unsent {
+            screen_transition_event(&page, EventKind::TransitionEnd, closing);
+        }
+        screen_transition_event(&page, EventKind::TransitionStart, closing);
+        let Some(coordinator) = coordinator else {
+            self.end_after(page, closing, settles_in);
+            return;
+        };
+        let wait = self.next_wait();
+        *self.ivars().coordinated_end.borrow_mut() = Some((page.clone(), closing, wait));
+        let delegate = Weak::from_retained(&self.retain());
+        let ending = page.clone();
+        let block = RcBlock::new(
+            move |context: NonNull<
+                ProtocolObject<dyn UIViewControllerTransitionCoordinatorContext>,
+            >| {
+                // A stack already gone has no page left to tell.
+                let Some(delegate) = delegate.load() else {
+                    return;
+                };
+                // Still this change's end, unless `didShow` (or the next
+                // change) sent it.
+                let unsent = delegate.take_coordinated_end(wait);
+                // SAFETY: UIKit passes a live context to the completion.
+                if unsafe { context.as_ref() }.isCancelled() {
+                    screen_transition_event(&ending, EventKind::GestureCancel, closing);
+                } else if unsent {
+                    screen_transition_event(&ending, EventKind::TransitionEnd, closing);
+                }
+            },
+        );
+        if !coordinator.animateAlongsideTransition_completion(None, Some(&block)) {
+            self.take_coordinated_end(wait);
+            screen_transition_event(&page, EventKind::TransitionEnd, closing);
+        }
+    }
+
+    /// A pop UIKit makes (the back swipe, the back button, not the app's)
+    /// of a page with heroes ([`ScreenConfig::hero_links`]): they move into
+    /// their sources along the transition ([`crate::hero`]), and the page's
+    /// `Dismiss` tells the core so ([`crate::mount::Mounter::hero_flights`]).
+    fn fly_heroes(&self, nav: &UINavigationController) {
+        let Some(coordinator) = nav.transitionCoordinator() else {
+            return;
+        };
+        // A cancelled swipe calls `willShow` again for the page that stays.
+        if coordinator.isCancelled()
+            || nav
+                .downcast_ref::<NavController>()
+                .is_some_and(|n| n.ivars().applying.get())
+        {
+            return;
+        }
+        // SAFETY: UIKit's immutable key.
+        let Some(from) =
+            (unsafe { coordinator.viewControllerForKey(UITransitionContextFromViewControllerKey) })
+        else {
+            return;
+        };
+        // A pop: the page that leaves is off the stack already.
+        if nav
+            .viewControllers()
+            .iter()
+            .any(|c| std::ptr::eq::<UIViewController>(&*c, &*from))
+        {
+            return;
+        }
+        let (Some(screen), Some(view)) =
+            (from.downcast_ref::<ScreenController>(), from.viewIfLoaded())
+        else {
+            return;
+        };
+        let page = screen.screen_id();
+        let mut heroes = None;
+        self.with_mounter(|m| heroes = m.hero_flights(page));
+        let Some(heroes) = heroes else {
+            return;
+        };
+        let mtm = self.mtm();
+        let mounter = self.ivars().mounter.clone();
+        let landing = Rc::new(HeroLanding { mounter, page, mtm });
+        if crate::hero::fly(&coordinator, &view, heroes, landing.clone(), mtm) {
+            return;
+        }
+        // Too late to move along: the core moves them once the app takes
+        // the page out.
+        crate::hero::Landing::page_gone(&*landing, true);
+    }
+
+    /// `didShow`: the page of a change with UIKit's animation hears its end
+    /// now if the change completed — the page that left is neither
+    /// `controller` nor still in the stack, or the one that came is
+    /// `controller`. A swipe the user lets go shows the page that stays
+    /// again: its coordinator's completion tells the cancel.
+    fn end_shown(&self, nav: &UINavigationController, controller: &UIViewController) {
+        let completed = match self.ivars().coordinated_end.borrow().as_ref() {
+            Some((page, true, _)) => {
+                !std::ptr::eq::<UIViewController>(&**page, controller)
+                    && !nav
+                        .viewControllers()
+                        .iter()
+                        .any(|c| std::ptr::eq::<UIViewController>(&*c, &**page))
+            }
+            Some((page, false, _)) => std::ptr::eq::<UIViewController>(&**page, controller),
+            None => false,
+        };
+        if !completed {
+            return;
+        }
+        let pending = self.ivars().coordinated_end.borrow_mut().take();
+        if let Some((page, closing, _)) = pending {
+            screen_transition_event(&page, EventKind::TransitionEnd, closing);
+        }
+    }
+
+    /// Takes the coordinated end still waiting if it is `wait`'s: whether
+    /// it was.
+    fn take_coordinated_end(&self, wait: u64) -> bool {
+        let mut pending = self.ivars().coordinated_end.borrow_mut();
+        let due = pending.as_ref().is_some_and(|p| p.2 == wait);
+        if due {
+            *pending = None;
+        }
+        due
+    }
+
+    /// The number of the next wait for an end.
+    fn next_wait(&self) -> u64 {
+        let wait = self.ivars().ends.get().wrapping_add(1);
+        self.ivars().ends.set(wait);
+        wait
+    }
+
+    /// Tells `page` that its transition ended, `seconds` from now (at once
+    /// for a change without motion), unless another starts before:
+    /// [`Self::flush_end`] then sends it first.
+    fn end_after(&self, page: Retained<UIViewController>, closing: bool, seconds: f64) {
+        if seconds <= 0.0 {
+            screen_transition_event(&page, EventKind::TransitionEnd, closing);
+            return;
+        }
+        let wait = self.next_wait();
+        *self.ivars().pending_end.borrow_mut() = Some((page, closing, wait));
+        let mtm = self.mtm();
+        let delegate = MainThreadBound::new(Weak::from_retained(&self.retain()), mtm);
+        let when = DispatchTime::NOW.time((seconds * 1e9) as i64);
+        let scheduled = DispatchQueue::main().after(when, move || {
+            let mtm = MainThreadMarker::new().expect("the main queue");
+            let Some(delegate) = delegate.into_inner(mtm).load() else {
+                return;
+            };
+            let due = delegate
+                .ivars()
+                .pending_end
+                .borrow()
+                .as_ref()
+                .is_some_and(|p| p.2 == wait);
+            if due {
+                delegate.flush_end();
+            }
+        });
+        if let Err(err) = scheduled {
+            log::warn!("cannot wait for the end of a page transition: {err:?}");
+            self.flush_end();
+        }
+    }
+
+    /// Sends the end still waiting for its motion, if any.
+    fn flush_end(&self) {
+        let pending = self.ivars().pending_end.borrow_mut().take();
+        if let Some((page, closing, _)) = pending {
+            screen_transition_event(&page, EventKind::TransitionEnd, closing);
+        }
     }
 
     fn with_mounter(&self, f: impl FnOnce(&mut crate::mount::Mounter)) {
@@ -2051,6 +2653,63 @@ impl StackDelegate {
         }
     }
 }
+
+/// What the mounter says once the heroes of page `page` landed.
+struct HeroLanding {
+    mounter: SharedMounter,
+    page: NodeId,
+    mtm: MainThreadMarker,
+}
+
+impl crate::hero::Landing for HeroLanding {
+    fn page_gone(&self, cancelled: bool) -> bool {
+        let gone = match self.mounter.get(self.mtm).try_borrow() {
+            Ok(m) => m
+                .as_ref()
+                .is_none_or(|m| m.heroes_landed(self.page, cancelled)),
+            // Inside a batch: the page is still there for UIKit.
+            Err(_) => false,
+        };
+        if cancelled {
+            return gone;
+        }
+        // A pop that went through leaves no mark for a later one, also
+        // when it sent no `Dismiss` to take it (the first page of a split's
+        // column). Cleared after this turn: the `Dismiss` that UIKit's
+        // `didShow` sends in the same turn takes it first, whichever of the
+        // two UIKit calls first.
+        let (mounter, page) = (self.mounter.clone(), self.page);
+        DispatchQueue::main().exec_async(move || {
+            let mtm = MainThreadMarker::new().expect("main queue");
+            if let Ok(m) = mounter.get(mtm).try_borrow()
+                && let Some(m) = m.as_ref()
+            {
+                m.heroes_landed(page, true);
+            }
+        });
+        gone
+    }
+
+    fn refly_seconds(&self) -> f64 {
+        FADE_SECONDS
+    }
+}
+
+/// Tells the page of `controller` (when it is one) that its transition
+/// started, ended or was cancelled (`kind`).
+fn screen_transition_event(controller: &UIViewController, kind: EventKind, closing: bool) {
+    if let Some(screen) = controller.downcast_ref::<ScreenController>() {
+        let id = screen.ivars().id;
+        screen.ivars().control.dispatch_event(
+            id,
+            kind,
+            nsh_core::navigation::transition_payload(closing),
+        );
+    }
+}
+
+/// How long a `fade` or `shared` page cross-fades, in seconds.
+const FADE_SECONDS: f64 = 0.25;
 
 /// A navigation stack.
 pub(crate) struct StackHost {
@@ -2183,12 +2842,16 @@ impl StackHost {
     /// the one on top until now: through one, the screens change at once,
     /// after `before` was given the navigation controller's view, the
     /// shader and whether it pops, and answered whether it draws it (where
-    /// it cannot, the screens change with their own motion).
+    /// it cannot, the screens change with their own motion). `motion` is
+    /// how long, in seconds, the layout moves of the batch making the
+    /// change run: a shared-element page's transition lasts as long as its
+    /// heroes move.
     pub(crate) fn reconcile(
         &self,
         screens: &[(NodeId, Retained<ScreenController>, ScreenAnimation)],
         leaving: Option<ScreenAnimation>,
         shaders: (Option<&NavShader>, Option<&NavShader>),
+        motion: f64,
         before: impl FnOnce(&UIView, &NavShader, bool) -> bool,
     ) {
         let desired: Vec<Retained<UIViewController>> = screens
@@ -2216,17 +2879,34 @@ impl StackHost {
             leaving
         }
         .unwrap_or_default();
+        // A page cross-fades around its shared elements.
+        let fades = matches!(animation, ScreenAnimation::Fade | ScreenAnimation::Shared);
         let shader = if pushing { shaders.0 } else { shaders.1 }
             .filter(|_| top_changed && current.count() > 0);
         let through = match (shader, self.nav.view()) {
             (Some(shader), Some(view)) => before(&view, shader, !pushing),
             _ => false,
         };
-        let animated =
-            !through && top_changed && current.count() > 0 && animation == ScreenAnimation::Default;
-        if !through && top_changed && current.count() > 0 && animation == ScreenAnimation::Fade {
+        // UIKit's own push or pop.
+        let slides = matches!(animation, ScreenAnimation::Default | ScreenAnimation::Slide);
+        let animated = !through && top_changed && current.count() > 0 && slides;
+        // Without UIKit's animation no coordinator says when the change is
+        // over: the pages hear its end after the motion run here.
+        let settles_in = match shader {
+            Some(shader) if through => shader.duration.as_secs_f64(),
+            _ if top_changed && current.count() > 0 && fades => {
+                if animation == ScreenAnimation::Shared {
+                    FADE_SECONDS.max(motion)
+                } else {
+                    FADE_SECONDS
+                }
+            }
+            _ => 0.0,
+        };
+        self.nav.ivars().settles_in.set(settles_in);
+        if !through && top_changed && current.count() > 0 && fades {
             let fade = CATransition::new();
-            fade.setDuration(0.25);
+            fade.setDuration(FADE_SECONDS);
             if let Some(view) = self.nav.view() {
                 view.layer().addAnimation_forKey(&fade, None);
             }
@@ -2347,15 +3027,21 @@ fn update_bottom_bar(nav: &UINavigationController, update: BottomBarUpdate) {
             return;
         }
         for sub in view.subviews().iter() {
-            if sub.isHidden() {
-                continue;
-            }
             // SAFETY: asking UIKit for the class of a subview.
             let is_bar: bool =
                 unsafe { msg_send![&*sub, isKindOfClass: objc2_ui_kit::UITabBar::class()] };
             if is_bar {
-                out.push(sub.clone());
-            } else {
+                // Our bar hides itself once a push has moved it out of sight
+                // (`nshSetBottomHidden:`), so a hidden one is still the bar
+                // the pop has to bring back. A hidden container still rules
+                // it out (checked above at each level).
+                // SAFETY: asking a view whether it is ours.
+                let ours: bool =
+                    unsafe { msg_send![&*sub, respondsToSelector: sel!(nshSetBottomHidden:)] };
+                if ours || !sub.isHidden() {
+                    out.push(sub.clone());
+                }
+            } else if !sub.isHidden() {
                 collect_tab_bars(&sub, depth - 1, out);
             }
         }
@@ -2430,6 +3116,10 @@ pub(crate) struct ScreenHost {
     /// The screen's root view, placed by the core.
     pub(crate) view: Retained<NshView>,
     pub(crate) config: ScreenConfig,
+    /// A pop UIKit makes of this page moves its heroes
+    /// ([`crate::mount::Mounter::hero_flights`]): its `Dismiss` comes after
+    /// the core is told so.
+    pub(crate) heroes_flying: Cell<bool>,
 }
 
 impl ScreenHost {
@@ -2444,6 +3134,7 @@ impl ScreenHost {
             controller,
             view,
             config: ScreenConfig::default(),
+            heroes_flying: Cell::new(false),
             left_system: RefCell::new(None),
             right_system: RefCell::new(None),
             left_items: RefCell::new(None),
@@ -2458,6 +3149,7 @@ impl ScreenHost {
         &self,
         item: impl Fn(NodeId) -> Option<Retained<UIView>>,
         press: Option<SharedMounter>,
+        words: &StateWords,
     ) {
         let mtm = self.controller.mtm();
         let c = &self.config;
@@ -2513,7 +3205,9 @@ impl ScreenHost {
                     let mut targets = Vec::new();
                     let buttons: Vec<_> = items
                         .iter()
-                        .map(|item| make_header_item(mtm, item, mounter.clone(), &mut targets))
+                        .map(|item| {
+                            make_header_item(mtm, item, mounter.clone(), &mut targets, words)
+                        })
                         .collect();
                     *kept = Some((items.to_vec(), buttons, targets));
                 } else {
@@ -2526,7 +3220,7 @@ impl ScreenHost {
                     for (item, (button, target)) in
                         items.iter().zip(buttons.iter().zip(targets.iter()))
                     {
-                        update_header_item(mtm, item, button, target.as_deref(), &mounter);
+                        update_header_item(mtm, item, button, target.as_deref(), &mounter, words);
                     }
                 }
                 *cached = items.to_vec();
@@ -3039,10 +3733,11 @@ fn dismiss_settled(
     if let Some(moving) = transition_at(&controller)
         && let Some(coordinator) = moving.transitionCoordinator()
     {
-        let pending = Cell::new(Some((controller.clone(), done.clone())));
+        let pending = Rc::new(Cell::new(Some((controller.clone(), done.clone()))));
+        let on_completion = pending.clone();
         let wait = RcBlock::new(
             move |_: NonNull<ProtocolObject<dyn UIViewControllerTransitionCoordinatorContext>>| {
-                let Some((controller, done)) = pending.take() else {
+                let Some((controller, done)) = on_completion.take() else {
                     return;
                 };
                 let mtm = controller.mtm();
@@ -3057,8 +3752,10 @@ fn dismiss_settled(
                 });
             },
         );
-        // Refused when the transition is already ending.
-        if coordinator.animateAlongsideTransition_completion(None, Some(&wait)) {
+        // UIKit can call the completion even when it returns false.
+        if coordinator.animateAlongsideTransition_completion(None, Some(&wait))
+            || pending.take().is_none()
+        {
             controller.ivars().deferred.set(true);
             return;
         }
@@ -3266,16 +3963,50 @@ pub(crate) fn bar_button(
 /// animating, which takes no gesture for a sheet until it ends.
 #[cfg(feature = "dev")]
 pub(crate) fn navigation_transitioning(window: &objc2_ui_kit::UIWindow) -> bool {
-    fn walk(c: &UIViewController) -> bool {
+    navigation_transition(window).is_some()
+}
+
+/// The transition of the stack in `window` that pushes or pops a page.
+#[cfg(feature = "dev")]
+pub(crate) fn navigation_transition(
+    window: &objc2_ui_kit::UIWindow,
+) -> Option<Retained<ProtocolObject<dyn UIViewControllerTransitionCoordinator>>> {
+    fn walk(
+        c: &UIViewController,
+    ) -> Option<Retained<ProtocolObject<dyn UIViewControllerTransitionCoordinator>>> {
         if c.isKindOfClass(<UINavigationController as objc2::ClassType>::class())
-            && c.transitionCoordinator().is_some()
+            && let Some(coordinator) = c.transitionCoordinator()
         {
-            return true;
+            return Some(coordinator);
         }
-        c.childViewControllers().iter().any(|c| walk(&c))
-            || c.presentedViewController().is_some_and(|p| walk(&p))
+        c.childViewControllers()
+            .iter()
+            .find_map(|c| walk(&c))
+            .or_else(|| c.presentedViewController().and_then(|p| walk(&p)))
     }
-    window.rootViewController().is_some_and(|root| walk(&root))
+    window.rootViewController().and_then(|root| walk(&root))
+}
+
+/// The deepest stack with more than one page that shows in `window`.
+#[cfg(feature = "dev")]
+pub(crate) fn shown_stack(
+    window: &objc2_ui_kit::UIWindow,
+) -> Option<Retained<UINavigationController>> {
+    fn walk(c: &UIViewController) -> Option<Retained<UINavigationController>> {
+        let deeper = c
+            .presentedViewController()
+            .and_then(|p| walk(&p))
+            .or_else(|| c.childViewControllers().iter().find_map(|c| walk(&c)));
+        deeper.or_else(|| {
+            c.downcast_ref::<UINavigationController>()
+                .filter(|n| {
+                    n.viewControllers().len() > 1
+                        && n.viewIfLoaded().is_some_and(|v| v.window().is_some())
+                })
+                .map(|n| n.retain())
+        })
+    }
+    walk(&*window.rootViewController()?)
 }
 
 /// The sheet presented over `window`'s app (a modal), whose swipe down
@@ -3350,4 +4081,105 @@ pub(crate) fn controller_of(view: &UIView) -> Option<Retained<UIViewController>>
         responder = r.nextResponder();
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use nsh_core::{PanActivation, PanDirection, PanEdge, Points};
+
+    use super::{
+        DefinedClass, SharedMounter, StackDelegate, UINavigationController,
+        activation_competes_with_content_pop, badge_symbol,
+    };
+
+    /// UIKit tells a stack laid out with no page that it shows nil (a column
+    /// of a split that expands, before its pages come back).
+    #[test]
+    fn a_stack_shown_with_no_page_is_left_alone() {
+        use std::cell::RefCell;
+
+        use dispatch2::MainThreadBound;
+        use objc2::{MainThreadMarker, msg_send, runtime::AnyObject};
+
+        // SAFETY: the controller and the delegate are made, told and dropped
+        // on this test thread only; the controller loads no view.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let mounter = SharedMounter::new(MainThreadBound::new(RefCell::new(None), mtm));
+        // Kept: the last one waits for the main queue as it drops, which a
+        // test never runs.
+        std::mem::forget(mounter.clone());
+        let delegate = StackDelegate::new(mtm, 1, mounter);
+        let nav = UINavigationController::new(mtm);
+        let page: Option<&AnyObject> = None;
+        // SAFETY: the delegate's own method, with the arguments UIKit gives.
+        let _: () = unsafe {
+            msg_send![
+                &*delegate,
+                navigationController: &*nav,
+                didShowViewController: page,
+                animated: false,
+            ]
+        };
+        assert!(delegate.ivars().top.borrow().is_none());
+    }
+
+    #[test]
+    fn the_badge_symbol_goes_before_fill() {
+        assert_eq!(badge_symbol("bell"), "bell.badge");
+        assert_eq!(badge_symbol("bell.fill"), "bell.badge.fill");
+        assert_eq!(badge_symbol("envelope.open"), "envelope.open.badge");
+    }
+
+    #[test]
+    fn content_pop_defers_only_to_non_edge_pans_matching_back_direction() {
+        let horiz = PanActivation::horizontal(Points(18.0), Points(12.0));
+        assert!(activation_competes_with_content_pop(
+            horiz,
+            PanDirection::Right
+        ));
+        assert!(activation_competes_with_content_pop(
+            horiz,
+            PanDirection::Left
+        ));
+
+        let right = PanActivation::default()
+            .direction(PanDirection::Right)
+            .active_offset_x(Points(18.0));
+        assert!(activation_competes_with_content_pop(
+            right,
+            PanDirection::Right
+        ));
+        assert!(!activation_competes_with_content_pop(
+            right,
+            PanDirection::Left
+        ));
+
+        let left = PanActivation::default().direction(PanDirection::Left);
+        assert!(!activation_competes_with_content_pop(
+            left,
+            PanDirection::Right
+        ));
+        assert!(activation_competes_with_content_pop(
+            left,
+            PanDirection::Left
+        ));
+
+        let vert = PanActivation::vertical(Points(16.0), Points(12.0));
+        assert!(!activation_competes_with_content_pop(
+            vert,
+            PanDirection::Right
+        ));
+        let down = PanActivation::default().direction(PanDirection::Down);
+        assert!(!activation_competes_with_content_pop(
+            down,
+            PanDirection::Right
+        ));
+
+        // Edge pans defer to back swipes instead; never create a circular requirement.
+        let edge = PanActivation::default().edge(PanEdge::Left);
+        assert!(!activation_competes_with_content_pop(
+            edge,
+            PanDirection::Right
+        ));
+    }
 }

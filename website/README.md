@@ -29,7 +29,7 @@ Set `PUBLIC_SITE_BASE=/sub/path/` to build for a sub-path.
 
 This repository holds English and Chinese only, and a change updates only those.
 Every other language is machine translated in
-[longbridge/nsh-website-translates](https://github.com/longbridge/nsh-website-translates),
+[native-shell/nsh-website-translates](https://github.com/native-shell/nsh-website-translates),
 which also lists the languages and runs the translation. The published root clones
 it to `translations/` (git-ignored); older versions, pull requests and local builds
 do without. The home page is translated too: its words are `src/home/en.json`
@@ -102,15 +102,16 @@ demo: guide-getting-started     # optional; a demo from demos/<name>.tsx
 
 - **Quote values that contain `: `** (a colon and a space), or YAML fails to
   parse the file and the build stops. `bun run test` names such files.
-- **Sidebar order**: `index` first, then by `order` (missing = 999), then
+- **Sidebar order**: `index` first, then by `group` (the order of `GROUPS` in
+  `src/lib/docs-taxonomy.ts`), then by integer `order` (missing = 999), then
   alphabetically by title. Chinese pages sort by their English counterpart,
   so both locales list pages in the same order; the Chinese labels are the
   Chinese titles. A Chinese page keeps the same `order`, `group` and `demo`
   as its English page (`tests/content.test.ts`).
-- **Groups**: a section's pages can be listed under group headings
-  (`group:`, a key of `GROUPS` in `src/lib/sections.ts`; the Guide uses
-  them). A group is a run of consecutive pages, so keep a group's `order`
-  values together.
+- **Groups**: a section's pages are listed under group headings (`group:`, a
+  key of `GROUPS` in `src/lib/docs-taxonomy.ts`; both the Docs sidebar and
+  `/llms.txt` share this taxonomy). Give each page in `docs/` an explicit
+  group and unique integer `order` (steps of 10 within its group).
 - **Elements** list the primitives (`group: primitives`), then the base
   components (`group: base`), as the gallery's Elements does. A primitive
   takes an `order` (steps of 10, from the simplest); a base component takes
@@ -144,11 +145,19 @@ demo: guide-getting-started     # optional; a demo from demos/<name>.tsx
   ```
   ````
 
-  The `.md` endpoints and `llms-full.txt` print the fences as plain
-  consecutive blocks (`src/lib/remark-code-tabs.js`).
+  A tab that is not a language names itself with `tab="…"`, as the ways
+  to install on the Installation page (`sh tabs tab="Homebrew"`). Named
+  tabs take their label's width and are not remembered.
 
-Each page is also served as Markdown at its URL plus `.md`; `/llms.txt`
-lists every page and `/llms-full.txt` holds all English pages.
+  The `.md` endpoints and `llms-full.txt` print the fences as plain
+  consecutive blocks, a named one under its name in bold
+  (`src/lib/remark-code-tabs.js`).
+
+Each page is also served as clean Markdown at its URL plus `.md` (HTML wrappers
+stripped, `<details>` unwrapped so single-page fetches stay self-contained);
+`/llms.txt` lists every page grouped by the same sidebar taxonomy and
+`/llms-full.txt` holds all English pages in reading order with compact
+`data-llms-summary` folding.
 
 ## Deployment
 
@@ -162,14 +171,19 @@ test without deploying.
 The published site holds every version of the documentation, as GPUI Kit's
 does: the latest release at `/`, `main` at `/versions/main` and each earlier
 release (from v0.2.0) at `/versions/<tag>`, with a menu in the header that
-opens the same page in another version. `bun run build:versions`
+opens the same page in another version. Every release stays published, but
+the menu lists only `main` and the newest patch of each minor release from
+v0.5. `bun run build:versions`
 (`scripts/versions.js`) builds them all into `dist/`. Every version uses this
 checkout's site (layouts, components, styles); a release takes from its tag
 only its pages (`docs`, `elements`, `modules`, `zh-CN`) and its demos, which
 run on the player its own `cargo xtask web` builds, so a page and its demo
-always match. A release's xtask runs on the toolchain's own Cargo
-(`rustup which cargo`): those up to v0.4.0 read the playground from the
-`--target-dir` they pass, which huacnlee/cargo ignores. Releases' builds are kept in `.versions/` (cached in CI) and
+always match. A release's player is published with it (`nsh-web-play.tar.gz`
+on the release, built by native-shell/publisher) and the deployment unpacks it
+into `.versions/<tag>/play`, so a release's WebAssembly is built only once.
+Without it, the script builds the player with the tag's own xtask, on the
+toolchain's own Cargo (`rustup which cargo`): those up to v0.4.0 read the
+playground from the `--target-dir` they pass, which huacnlee/cargo ignores. Releases' builds are kept in `.versions/` (cached in CI) and
 rebuilt only when the site's own files change or, for the latest, the catalog's
 commit. Versions other than the latest are not indexed (their canonical link is
 the latest's page) and link to the latest's App Stories. The Release workflow's completion deploys the site, so

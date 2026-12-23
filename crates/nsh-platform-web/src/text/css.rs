@@ -1,7 +1,9 @@
 //! The CSS that text is measured and drawn with. It depends on nothing of
 //! the browser, so its tests run off WebAssembly too (`tests/text`).
 
-use nsh_core::{FontVariant, ResolvedTextStyle};
+use std::borrow::Cow;
+
+use nsh_core::{FontFeatureSettings, FontVariant, FontVariationSettings, ResolvedTextStyle};
 
 /// The system font stack (what `fontFamily` unset means).
 const SYSTEM_FONT: &str = "-apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, \
@@ -15,11 +17,46 @@ pub(crate) fn css_font(style: &ResolvedTextStyle) -> String {
         _ => SYSTEM_FONT.to_owned(),
     };
     format!(
-        "{}{} {}px {family}",
+        "{}{}{} {}px {family}",
         if style.italic { "italic " } else { "" },
+        // CSS can synthesize small caps even if `smcp` is explicitly off.
+        // With an explicit tag, request only the OpenType feature instead.
+        if style.font_variant.has(FontVariant::SMALL_CAPS)
+            && style.font_feature_settings.get(*b"smcp").is_none()
+        {
+            "small-caps "
+        } else {
+            ""
+        },
         style.font_weight,
         style.font_size.0
     )
+}
+
+/// The settings of a font the `font` shorthand cannot carry and resets:
+/// OpenType features and variable font axes.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub(crate) struct FontSettings {
+    pub(crate) features: FontFeatureSettings,
+    pub(crate) variations: FontVariationSettings,
+}
+
+impl FontSettings {
+    pub(crate) fn of(style: &ResolvedTextStyle) -> Self {
+        Self {
+            features: style.font_feature_settings,
+            variations: style.font_variation_settings,
+        }
+    }
+
+    /// Both values as `setFontSettings` in `nsh.js` reads them: `normal`, or
+    /// the features and the axes separated by `;`, which neither contains.
+    pub(crate) fn css(self) -> Cow<'static, str> {
+        if self == Self::default() {
+            return "normal".into();
+        }
+        format!("{};{}", self.features.css(), self.variations.css()).into()
+    }
 }
 
 /// The CSS `font-variant-numeric` of a style's variant (`None`: normal).

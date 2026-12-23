@@ -192,6 +192,10 @@ impl LayoutCache {
 
     pub(crate) fn clear(&mut self) {
         self.laid_out = false;
+        self.clear_measures();
+    }
+
+    pub(crate) fn clear_measures(&mut self) {
         // Its room is kept: a node cleared is mostly laid out again.
         self.measures.clear();
         *self.used.get_mut() = 0;
@@ -205,8 +209,9 @@ impl LayoutCache {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use taffy::Line;
+
+    use super::*;
 
     fn input(width: f32) -> LayoutInput {
         LayoutInput {

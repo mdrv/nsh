@@ -113,6 +113,110 @@ function Corners() {
   );
 }
 
+/**
+ * Liquid Glass (`glassEffect`) side by side: default static glass vs interactive
+ * glass (`glassEffect: "regular interactive"`, iOS 26+ and macOS 27+) in matching pill and round controls,
+ * showing pressed, dragged-off and released states in the same card.
+ */
+function LiquidGlass() {
+  const interactive = signal(true);
+  const state = signal("Rest — press, hold, or drag off");
+  const presses = signal(0);
+
+  const glassStyle = (shape: "pill" | "circle", isInteractive: boolean): ViewStyle => ({
+    ...(shape === "pill"
+      ? { minWidth: 108, height: 36, paddingHorizontal: 18, borderRadius: 18 }
+      : { width: 40, height: 40, borderRadius: 20 }),
+    alignItems: "center",
+    justifyContent: "center",
+    backdropFilter: "blur(20px)",
+    glassEffect: isInteractive ? "regular interactive" : "regular",
+    backgroundColor: isDark() ? "rgba(255,255,255,0.08)" : "rgba(255,255,255,0.18)",
+  });
+
+  function GlassButton(props: { testID: string; name: string; label: string; shape: "pill" | "circle"; isInteractive: () => boolean }) {
+    return (
+      <View
+        testID={props.testID}
+        style={glassStyle(props.shape, props.isInteractive())}
+        onPressDown={() => state.set(`Holding ${props.name}`)}
+        onPressUp={() => state.set(`Released outside ${props.name} (cancelled)`)}
+        onPress={() => {
+          const next = presses() + 1;
+          presses.set(next);
+          state.set(`Pressed ${props.name} · ${next}×`);
+        }}
+      >
+        <Text style={{ fontSize: props.shape === "pill" ? 13 : 15, fontWeight: "600", color: colors.text }}>{props.label}</Text>
+      </View>
+    );
+  }
+
+  function GlassColumn(props: { heading: () => string; prefix: string; label: string; symbol: string; isInteractive: () => boolean }) {
+    return (
+      <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 12 }}>
+        <Text style={{ fontSize: 12, fontWeight: "600", color: "#ffffff", textShadow: "0 1px 3px rgba(0,0,0,0.6)" }}>
+          {props.heading()}
+        </Text>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+          <GlassButton
+            testID={`glass-${props.prefix}-pill`}
+            name={`${props.label} pill`}
+            label={props.label}
+            shape="pill"
+            isInteractive={props.isInteractive}
+          />
+          <GlassButton
+            testID={`glass-${props.prefix}-circle`}
+            name={`${props.label} round`}
+            label={props.symbol}
+            shape="circle"
+            isInteractive={props.isInteractive}
+          />
+        </View>
+      </View>
+    );
+  }
+
+  return (
+    <Card
+      icon="spark"
+      title="Liquid Glass"
+      subtitle="glassEffect · interactive"
+      right={<LabeledToggle label="Interactive" value={interactive()} onChange={(v) => interactive.set(v)} />}
+    >
+      <View
+        style={{
+          height: 152,
+          borderRadius: radius.control,
+          borderCurve: "continuous",
+          overflow: "hidden",
+          backgroundColor: colors.surface,
+        }}
+      >
+        <Image
+          src={photoUrl(isDark() ? "moon" : "day", "small")}
+          style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0, objectFit: "cover" }}
+        />
+        <View style={{ flex: 1, flexDirection: "row", padding: 16, gap: 16 }}>
+          <GlassColumn heading={() => "Default"} prefix="default" label="Default" symbol="+" isInteractive={() => false} />
+          <GlassColumn
+            heading={() => (interactive() ? "Interactive" : "Interactive (off)")}
+            prefix="interactive"
+            label="Interactive"
+            symbol="★"
+            isInteractive={() => interactive()}
+          />
+        </View>
+      </View>
+      <Caption
+        label={state()}
+        note={<Text style={{ fontFamily: mono }}>{interactive() ? 'glassEffect: "regular interactive"' : 'glassEffect: "regular"'}</Text>}
+      />
+    </Card>
+  );
+}
+
 /** A blur growing toward the bottom: layers of `backdropFilter`, each masked in further along. */
 function ProgressiveBlur() {
   const layers = [1.5, 3, 6, 12, 24];
@@ -280,6 +384,89 @@ function Shadows() {
   );
 }
 
+/**
+ * The colors of each gradient, for dark and light mode. The light sets are
+ * deeper: a bright yellow or mint is lost on white.
+ */
+const gradients = {
+  rainbow: {
+    dark: ["#ff5f6d", "#ff9f43", "#ffd93d", "#4ade80", "#38bdf8", "#818cf8", "#d680ff"],
+    light: ["#f5274e", "#ff7a00", "#f7b500", "#2dbd4e", "#0a9bf0", "#5558f5", "#b52df0"],
+  },
+  sunset: { dark: ["#ffe066", "#ff9f43", "#ff4d6d"], light: ["#ffbe0b", "#ff7a00", "#f0244f"] },
+  aurora: { dark: ["#4aa8ff", "#2fd6a3", "#f4e04d"], light: ["#0a7cff", "#00b88a", "#7cc71f", "#f5bd00"] },
+  orchid: { dark: ["#ff8fa3", "#f27adf", "#a78bfa"], light: ["#f5386f", "#cc2bdc", "#7440f5"] },
+  lagoon: { dark: ["#5eead4", "#4cc3ff", "#8b9cff"], light: ["#00a896", "#0a8cf0", "#5558f5"] },
+};
+
+/** The gradient `name` along `angle`, between the positions `from` and `to`. */
+function gradient(name: keyof typeof gradients, angle: string, from = "0%", to = "100%") {
+  const [first, ...rest] = gradients[name][isDark() ? "dark" : "light"];
+  return `linear-gradient(${angle}, ${first} ${from}, ${rest.join(", ")} ${to})`;
+}
+
+/** A message whose author's name and avatar share a gradient, as chat apps color a role. */
+function Message(props: { initials: string; name: string; role: keyof typeof gradients; time: string; children: string }) {
+  return (
+    <View style={{ flexDirection: "row", gap: 12 }}>
+      <View style={{ width: 36, height: 36, borderRadius: 18, alignItems: "center", justifyContent: "center", backgroundImage: gradient(props.role, "135deg") }}>
+        <Text style={{ fontSize: 13, fontWeight: "700", color: isDark() ? "#0c1020" : "#ffffff" }}>{props.initials}</Text>
+      </View>
+      <View style={{ flex: 1, gap: 2 }}>
+        <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8 }}>
+          <Text style={{ fontSize: 15, fontWeight: "700", color: "transparent", backgroundImage: gradient(props.role, "90deg"), backgroundClip: "text" }}>{props.name}</Text>
+          <Text style={{ fontSize: 12, color: colors.faint, fontVariant: ["tabular-nums"] }}>{props.time}</Text>
+        </View>
+        <Text style={{ fontSize: 14, lineHeight: 20, color: colors.text }}>{props.children}</Text>
+      </View>
+    </View>
+  );
+}
+
+/**
+ * `backgroundClip: "text"`: the text's own `backgroundImage` fills its
+ * glyphs, here with a different gradient for each use.
+ */
+function GradientText() {
+  const headline = { fontSize: 34, lineHeight: 40, fontWeight: "700", letterSpacing: -1, textAlign: "center" } as const;
+  return (
+    <Card icon="text" title="Gradient text" subtitle="backgroundImage · backgroundClip">
+      <View style={{ ...stage(), height: 168 }}>
+        <Text style={{ ...headline, color: colors.text }}>Write it once.</Text>
+        <Text style={{ ...headline, color: "transparent", backgroundImage: gradient("rainbow", "90deg"), backgroundClip: "text" }}>Native everywhere.</Text>
+      </View>
+      <Grid>
+        <Tile label="Top to bottom" code="180deg" note="Yellow above, red below">
+          <Text
+            style={{
+              fontSize: 56,
+              lineHeight: 64,
+              fontWeight: "700",
+              letterSpacing: -2,
+              fontVariant: ["tabular-nums"],
+              color: "transparent",
+              backgroundImage: gradient("sunset", "180deg", "18%", "82%"),
+              backgroundClip: "text",
+            }}
+          >
+            120
+          </Text>
+        </Tile>
+        <Tile label="Any script" code="90deg" note="One gradient across the line">
+          <Text style={{ fontSize: 34, lineHeight: 44, fontWeight: "700", color: "transparent", backgroundImage: gradient("aurora", "90deg"), backgroundClip: "text" }}>渐变文字</Text>
+        </Tile>
+      </Grid>
+      <View style={{ height: 1, backgroundColor: colors.line }} />
+      <Message initials="MC" name="Mira Chen" role="orchid" time="09:41">
+        The role colors are in. Each name is one Text with its own gradient.
+      </Message>
+      <Message initials="JO" name="Jonas Okafor" role="lagoon" time="09:42">
+        Dark mode looks right too. It has brighter colors of its own.
+      </Message>
+    </Card>
+  );
+}
+
 /** Clipping, stacking order and opacity, each one tap away. */
 function Layers() {
   const clip = signal(true);
@@ -356,16 +543,20 @@ function Layers() {
 }
 
 /**
- * `clipPath: inset(...)`: a panel opening out of the corner it is anchored
- * to, and a wipe between two photographs, both transitioned by name.
+ * `clipPath`: a panel opening out of the corner it is anchored to and a wipe
+ * between two photographs (`inset(...)`), a card with its corners cut off by
+ * a fixed length and a photograph with a slanted edge (`polygon(...)`), each
+ * transitioned by name.
  */
 function ClipPath() {
   const open = signal(false);
   const wipe = signal(30);
+  const cut = signal(18);
+  const slant = signal(24);
   const motion = { transitionProperty: "clip-path", transitionDuration: 420, transitionTimingFunction: "cubic-bezier(0.32, 0.72, 0, 1)" } as const;
   const fill = { position: "absolute", left: 0, top: 0, right: 0, bottom: 0 } as const;
   return (
-    <Card icon="styles" title="Clip path" subtitle="clipPath: inset() · transition">
+    <Card icon="styles" title="Clip path" subtitle="clipPath: inset() · polygon() · transition">
       <Grid>
         <Tile label={open() ? "Open" : "Closed"} code={open() ? "inset(0 round 16px)" : "inset(0 0 100% 100% round 16px)"} note={hint("Tap to open", "Click to open")} onPress={() => open.set(!open())}>
           <View style={{ width: 132, height: 84 }}>
@@ -388,7 +579,7 @@ function ClipPath() {
               <View style={{ height: 6, width: 84, borderRadius: 3, backgroundColor: alpha(colors.accent, 0.35) }} />
               <View style={{ height: 6, width: 60, borderRadius: 3, backgroundColor: alpha(colors.accent, 0.2) }} />
             </View>
-            <View style={{ position: "absolute", right: 6, top: 6, width: 22, height: 22, borderRadius: 11, alignItems: "center", justifyContent: "center", backgroundColor: colors.accentFill }}>
+            <View testID="clip-toggle" style={{ position: "absolute", right: 6, top: 6, width: 22, height: 22, borderRadius: 11, alignItems: "center", justifyContent: "center", backgroundColor: colors.accentFill }}>
               <Text style={{ fontSize: 14, fontWeight: "700", color: colors.onAccent }}>{open() ? "×" : "+"}</Text>
             </View>
           </View>
@@ -397,6 +588,33 @@ function ClipPath() {
           <View style={{ width: 132, height: 84, borderRadius: 14, borderCurve: "continuous", overflow: "hidden", backgroundColor: colors.surface }}>
             <Image src={photoUrl("day", "small")} style={{ ...fill, objectFit: "cover" }} />
             <Image testID="wipe" src={photoUrl("moon", "small")} style={{ ...fill, objectFit: "cover", clipPath: `inset(0 ${100 - wipe()}% 0 0)`, ...motion }} />
+          </View>
+        </Tile>
+        <Tile label="Cut corners" code={`calc(100% - ${cut()}px)`} note={hint("Tap to cut less or more", "Click to cut less or more")} onPress={() => cut.set(cut() === 18 ? 6 : 18)}>
+          <View
+            testID="cut"
+            style={{
+              width: 132,
+              height: 84,
+              padding: 12,
+              gap: 6,
+              justifyContent: "flex-end",
+              backgroundImage: `linear-gradient(135deg, ${colors.accentFill}, ${colors.info})`,
+              clipPath: `polygon(0 0, calc(100% - ${cut()}px) 0, 100% ${cut()}px, 100% 100%, ${cut()}px 100%, 0 calc(100% - ${cut()}px))`,
+              ...motion,
+            }}
+          >
+            <Text style={{ fontSize: 13, fontWeight: "700", color: colors.onAccent, marginLeft: 12 }}>Ticket</Text>
+          </View>
+        </Tile>
+        <Tile label="Slanted edge" code={`polygon(${slant()}% 0, …)`} note={hint("Tap to turn the edge", "Click to turn the edge")} onPress={() => slant.set(slant() === 24 ? 0 : 24)}>
+          <View style={{ width: 132, height: 84, borderRadius: 14, borderCurve: "continuous", overflow: "hidden", backgroundColor: colors.surface }}>
+            <Image src={photoUrl("moon", "small")} style={{ ...fill, objectFit: "cover" }} />
+            <Image
+              testID="slant"
+              src={photoUrl("day", "small")}
+              style={{ ...fill, objectFit: "cover", clipPath: `polygon(${38 + slant()}% 0, 100% 0, 100% 100%, ${62 - slant()}% 100%)`, ...motion }}
+            />
           </View>
         </Tile>
       </Grid>
@@ -549,7 +767,7 @@ function Transforms() {
             <Label color={colors.accent}>X axis</Label>
           </View>
         </Tile>
-        <Tile label="Skew" code="skewX(-12deg)" note="iOS">
+        <Tile label="Skew" code="skewX(-12deg)">
           <View style={{ ...box(), borderRadius: 10, backgroundColor: tints.warn, borderWidth: 1, borderColor: colors.warn, transform: "skewX(-12deg)" }}>
             <Label color={colors.warn}>Skew</Label>
           </View>
@@ -672,6 +890,8 @@ export function Styles() {
   // cards its Cells hold (borders, clipping and layers, numerals, the
   // writing direction) and leaves the others out.
   const sections =
-    platform.idiom === "terminal" ? [Borders, Layers, Numerals, RightToLeft] : [Corners, ProgressiveBlur, Borders, Shadows, Layers, ClipPath, MaskFade, Transforms, Numerals, RightToLeft];
+    platform.idiom === "terminal"
+      ? [Borders, Layers, Numerals, RightToLeft]
+      : [Corners, LiquidGlass, ProgressiveBlur, Borders, Shadows, GradientText, Layers, ClipPath, MaskFade, Transforms, Numerals, RightToLeft];
   return <DemoPage cards={sections} />;
 }

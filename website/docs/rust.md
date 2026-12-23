@@ -1,8 +1,8 @@
 ---
 title: Building with Rust
 description: "When a Native Shell app adds Rust to its TSX through nshm, and when it is written entirely in Rust, with no QuickJS on any platform; how Rust apps are built, themed and tested, and how they take TSX screens."
-order: 5.8
-group: start
+order: 10
+group: rust
 ---
 
 # Building with Rust
@@ -218,36 +218,30 @@ let thumbnails = nsh_core::cache_dir().map(|dir| dir.join("thumbnails"));
 ```
 
 On the desktops, Rust code shows the system's file dialogs and hands local paths to
-the system, each answer awaited in a task: `pick_paths` with an `OpenDialog`
-(`OpenDialog::files()`, `::folders()` or `::files_and_folders()`), `pick_save_path`
-with a `SaveDialog`, `open_path` (the file's default app), `reveal_path` (the item
+the system, each answer awaited in a task: `file_dialog()`
+with `.open_file()`, `.open_files()`, `.open_folder()`, `.open_folders()` and
+`.save_file()`, plus `open_path` (the file's default app), `reveal_path` (the item
 selected in Finder, File Explorer or the file manager) and `move_to_trash` (where the
-item went, when macOS says). The dialogs answer `Ok(None)` when the user cancels and
-an error when they cannot show (on Linux without a file chooser portal, and on iOS,
-Android and the web, where `open_path`, `reveal_path` and `move_to_trash` answer
-an error too). Every request that fails answers its error, never `false`.
+item went, when macOS says). Single-path dialogs answer `Ok(None)` and multi-path
+dialogs answer `Ok(vec![])` when the user cancels, and an error when they cannot show
+(on Linux without a file chooser portal, or on platforms without file dialogs). Every
+request that fails answers its error, never `false`.
 
 ```rust
-use nsh_core::{
-    file_dialog::{FileFilter, OpenDialog},
-    prelude::*,
-};
+use nsh_core::prelude::*;
 
 fn open_notes() {
-    let picked = pick_paths(
-        OpenDialog::files()
-            .multiple(true)
-            .filter(FileFilter::new("Markdown", ["md", "markdown"]))
-            .button_label("Open"),
-    );
+    let picked = file_dialog()
+        .filter(FileFilter::new("Markdown", ["md", "markdown"]))
+        .button_label("Open")
+        .open_files();
     spawn(async move {
         match picked.await {
-            Ok(Some(paths)) => {
+            Ok(paths) => {
                 for path in paths {
                     let _ = reveal_path(path).await;
                 }
             }
-            Ok(None) => {} // Cancelled.
             Err(error) => log::warn!("no file dialog: {error}"),
         }
     });
@@ -256,10 +250,10 @@ fn open_notes() {
 
 ## Signing in on the web
 
-Sign-in sessions (an OAuth 2 authorization page that redirects back to the app) moved out of NSH core into the [nsh-oauth2](https://github.com/longbridge/nsh-oauth2) nshm. It works from Rust and TSX: iOS shows `ASWebAuthenticationSession`, Android a Custom Tab, the desktops the system browser.
+Sign-in sessions (an OAuth 2 authorization page that redirects back to the app) moved out of NSH core into the [nsh-oauth2](https://github.com/native-shell/nsh-oauth2) nshm. It works from Rust and TSX: iOS shows `ASWebAuthenticationSession`, Android a Custom Tab, the desktops the system browser.
 
 ```sh
-nsh add github:longbridge/nsh-oauth2
+nsh add github:native-shell/nsh-oauth2
 ```
 
 `nsh_core::element::open_auth_session` and `close_auth_session` were removed from core. Use `nsh_oauth2::open_auth_session` and `nsh_oauth2::close_auth_session`, which take the same `AuthSessionRequest` and answer with the same outcome and error types.
@@ -414,7 +408,8 @@ task, which runs to its end. A component's ref method also reaches the platform 
 (TSX calls it and moves on); one returning `Result<(), E>` gives `Promise<void>`, which rejects with the `Err`'s
 message (the call runs with the UI's changes, after the TSX call returned, so the Promise carries its error; one
 nobody awaits or catches is logged as an [unhandled rejection](./dev-server-and-debugging.md#logs)); one
-returning a value gives `Promise<T>`. Arguments and results are typed from the signature: numbers, strings, `Option`, `Vec`, your
+returning a value gives `Promise<T>`. Arguments and results are typed from the signature: numbers, strings, `Option`, `Vec`,
+string-keyed maps (`BTreeMap<String, V>` or `HashMap<String, V>`, a `Record<string, V>`), your
 `#[derive(JsObject)]` structs and `#[derive(PropEnum)]` enums, instances of your classes, and TSX functions
 (`Callback<A, R>`, which Rust calls at once inside a call, or later with `post` and `call_async`; TS sees
 `(value: number) => void` for a `Callback<f64>`, and `#[args(balance)] listener: Callback<f64>` names the argument,
@@ -424,7 +419,9 @@ when what called `on` goes (a component, or the module's run under hot reload). 
 (a session, a sync engine's status) is a `Signal<T>` or `Memo<T>` a function with `cx` (or an `async` one) returns,
 often `global::<T>()`: TSX gets `Accessor<T>` (`const copies = await Ledger.copies()`), a read-only `() => T` its
 reactive graph tracks, so `{copies().count}` updates when Rust sets it, one JS turn later; TSX writes through the
-module's functions. An event's handler gets one object: a variant's value is its field `value`, which
+module's functions. High-frequency numeric streams (audio meters, shader uniforms, smooth progress) can bypass JS
+turns entirely with `AnimatedRef` (accepting a TSX `AnimatedValue` and calling `.set(v)` / `.stop()` directly on
+the core from `cx` or `async` tasks) or by returning a Rust `AnimatedValue` from a `cx` or `async` function. An event's handler gets one object: a variant's value is its field `value`, which
 `#[args(price)]` on the variant names (`onSelect({ price })`), and `#[args(open, reason)]` names the fields of a
 variant of several. An argument of
 the wrong type throws a `TypeError` in the call, or rejects the Promise of one that returns a Promise; an `Err`
@@ -643,10 +640,12 @@ values of the light appearance, `dark` those of the dark one, and `theme` those 
 - Values are written as in CSS. Colors are any CSS color (`#7c3aed`, `rgb(…)`, `hsl(…)`, `oklch(…)`, `white`),
   `color-mix(in oklab, var(--primary) 80%, white)`, or another token of the same appearance, `var(--primary)` (with a
   fallback: `var(--brand, #7c3aed)`). Numbers and lengths are `rem` (16 points), `px` (points), plain numbers,
-  `var(--radius)` (with a fallback: `var(--radius-sm, 4px)`), or `calc()` with `+`, `-`, `*`, and `/` (such as
-  `calc(var(--radius) - 4px)`). Fonts are font family lists:
-  the first family that is not a generic one is used, and a generic first family (`system-ui`, `sans-serif`) is the
-  system font.
+  `var(--radius)` (with a fallback: `var(--radius-sm, 4px)`), or `calc()` with `+`, `-`, `*`, `/` and the comparison
+  functions `min()`, `max()` and `clamp()` (such as `calc(var(--radius) - 4px)` or `max(var(--radius) - 8px, 0px)`,
+  which stops at zero). A `font-*` name is a font, but for `font-weight-*`, a number as in Tailwind 4
+  (`"font-weight-medium": "500"`). Fonts are CSS font family fallback lists:
+  the full list is preserved as in `fontFamily`, and a list that names only generic sans/serif families
+  (`system-ui`, `sans-serif`, `serif`) uses the system font.
 - **Your own tokens.** Any other name is a token of the app, as a variable in Tailwind's `@theme` is: `"up"` above is
   `theme().color("up")` in Rust, `bg-up` / `text-up/70` in classes and `token("up")` in TSX
   ([Theme tokens](./tailwind.md#theme-tokens)). A number such as `"radius-card": "14px"` is `theme().number("radius-card")`
@@ -722,8 +721,9 @@ The rest of the function (tokens, setups, files, modules, any other code) is kep
 even for its effects only. A component registered another way (in a loop, a helper function, a block or under a
 `cfg`) is kept the same way, so a component that Rust code makes by name (`ComponentElement::by_name`) and the app
 never imports can be registered inside a block. Components that only code loaded with `import()` uses are downloaded
-with that code ([Split bundles](./web.md#split-bundles)). Native runners, and a Rust app's root (`"root"`), link the
-whole set.
+with that code ([Split bundles](./web.md#split-bundles)). A Rust app's root (`"root"`) on the web registers the set
+in the same parts: a component it makes only by name (`ComponentElement::by_name`) is downloaded the first time it is
+made, and the rest is in `nsh.wasm` ([Rust apps](./web.md#rust-apps)). Native runners link the whole set.
 
 The split is checked on the machine that builds the app: when `nsh` describes the app, it makes the set both ways,
 from the function as written and from its parts, and links the set whole if they register anything differently

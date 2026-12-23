@@ -416,6 +416,7 @@ mod transform_part {
     pub(super) const ROTATE: u8 = 2;
     pub(super) const SCALE: u8 = 4;
     pub(super) const TRANSFORM: u8 = 8;
+    pub(super) const PERSPECTIVE: u8 = 16;
 }
 
 /// Accumulated [`Part`]s of the matching rules, later ones winning.
@@ -516,6 +517,7 @@ impl Parts {
             RotateX(_) | RotateY(_) | RotateZ(_) | SkewX(_) | SkewY(_) | TransformNone => {
                 transform_part::TRANSFORM
             }
+            Perspective(_) => transform_part::PERSPECTIVE,
             _ => 0,
         };
         match part {
@@ -644,7 +646,9 @@ impl Parts {
             // its own).
             // `perspective-*` is CSS's `perspective` property: depth for the
             // children, not a step of the view's own transform.
-            style.perspective = self.perspective.flatten().map(px);
+            if self.transform_parts & transform_part::PERSPECTIVE != 0 {
+                style.perspective = self.perspective.flatten().map(px);
+            }
             let step = |kind, v| (kind, v, None);
             if self.transform_parts & transform_part::TRANSLATE != 0 {
                 let mut steps = Vec::new();
@@ -879,6 +883,24 @@ impl Parts {
 
 // --- Values -----------------------------------------------------------------
 
+/// Unquotes a single quoted family name (`'Fira Code'` -> `Fira Code`),
+/// keeping quotes on comma-separated fallback stacks (`'JetBrains Mono',
+/// monospace`), names with commas or escapes (`'ACME, Inc'`, `"A\"B"`),
+/// and quoted CSS generic keywords (`"serif"`).
+fn unquote_single_family(value: &str) -> &str {
+    let bytes = value.as_bytes();
+    if bytes.len() >= 2 && matches!(bytes[0], b'"' | b'\'') && bytes[bytes.len() - 1] == bytes[0] {
+        let quote = bytes[0] as char;
+        let inner = &value[1..value.len() - 1];
+        if !inner.contains([quote, ',', '\\'])
+            && !crate::style::is_css_generic_keyword(inner.trim())
+        {
+            return inner;
+        }
+    }
+    value
+}
+
 /// `[...]` contents with `_` as spaces (`\_` stays an underscore).
 fn arbitrary(v: &str) -> Option<Cow<'_, str>> {
     let inner = v.strip_prefix('[')?.strip_suffix(']')?;
@@ -906,6 +928,22 @@ fn arbitrary(v: &str) -> Option<Cow<'_, str>> {
 /// An arbitrary value without a type hint (`[length:2px]` -> `2px`).
 fn arbitrary_hinted<'a>(v: &'a str, hint: &str) -> Option<&'a str> {
     v.strip_prefix(hint).and_then(|v| v.strip_prefix(':'))
+}
+
+/// Splits a bracketed value with an optional `/` modifier (`[…]/50` or `[…]`),
+/// rejecting any other trailing text after the closing `]`.
+fn bracketed_with_modifier(v: &str) -> Option<(&str, Option<&str>)> {
+    if !v.starts_with('[') {
+        return None;
+    }
+    let end = v.find(']')?;
+    let rest = &v[end + 1..];
+    let modifier = if rest.is_empty() {
+        None
+    } else {
+        Some(rest.strip_prefix('/')?)
+    };
+    Some((&v[..=end], modifier))
 }
 
 /// A bare number as Tailwind takes one: written as JavaScript prints it
@@ -945,6 +983,17 @@ fn fraction(v: &str) -> Option<f32> {
     (b > 0.0).then(|| a / b)
 }
 
+/// A CSS `<ratio>` (`2.39/1`, `4 / 3`, `16/9.5`): two positive finite numbers
+/// separated by `/`.
+fn arbitrary_ratio(v: &str) -> Option<f32> {
+    let (a, b) = v.split_once('/')?;
+    let a = css::number(a.trim())?;
+    let b = css::number(b.trim())?;
+    (a > 0.0 && b > 0.0)
+        .then(|| a / b)
+        .filter(|r| r.is_finite() && *r > 0.0)
+}
+
 /// A ring's width or offset in brackets, with or without its hint
 /// (`[3px]`, `[length:3px]`).
 fn ring_length(theme: &Theme, value: &str) -> Option<f32> {
@@ -959,15 +1008,24 @@ fn class_length(theme: &Theme, value: &str) -> Option<f32> {
     class_length_literal(theme, value)
 }
 
+/// A CSS length in points, honoring `theme.rem` for `rem` values (in any
+/// ASCII case) and accepting bare numbers as [`css::length`] does.
+fn theme_length(theme: &Theme, value: &str) -> Option<f32> {
+    let value = value.trim();
+    if let Some(n) = css::strip_unit(value, "rem") {
+        return css::number(n)
+            .map(|n| n * theme.rem)
+            .filter(|n| n.is_finite());
+    }
+    css::length(value)
+}
+
 fn class_length_literal(theme: &Theme, value: &str) -> Option<f32> {
     let value = value.trim();
     if css::number(value).is_some_and(|n| n != 0.0) {
         return None;
     }
-    if let Some(n) = value.strip_suffix("rem") {
-        return css::number(n).map(|n| n * theme.rem);
-    }
-    css::length(value)
+    theme_length(theme, value)
 }
 
 /// A typed operand in a length `calc()` expression.
@@ -1212,8 +1270,7 @@ fn points(theme: &Theme, v: &str) -> Option<f32> {
 fn color_value(theme: &Theme, v: &str) -> Option<(Color, bool)> {
     // `[rgb(0_0_0)]/50` or `red-500/50`: the modifier follows the base.
     let (base, modifier) = if v.starts_with('[') {
-        let end = v.find(']')?;
-        (&v[..=end], v[end + 1..].strip_prefix('/'))
+        bracketed_with_modifier(v)?
     } else {
         match v.rsplit_once('/') {
             Some((b, m)) => (b, Some(m)),
@@ -1238,10 +1295,10 @@ fn color_value(theme: &Theme, v: &str) -> Option<(Color, bool)> {
 /// hex, `rgb()`, `hsl()`, `hwb()` or named color), which a gradient without
 /// an interpolation method mixes in sRGB; the palette's colors are OKLCH.
 fn legacy_color(v: &str) -> bool {
-    let base = match v.find(']') {
-        Some(end) if v.starts_with('[') => &v[1..end],
-        _ => return false,
+    let Some((base, _)) = bracketed_with_modifier(v) else {
+        return false;
     };
+    let base = &base[1..base.len() - 1];
     css::is_legacy_color(arbitrary_hinted(base, "color").unwrap_or(base))
 }
 
@@ -1272,14 +1329,8 @@ fn alpha_modifier(m: &str) -> Option<f32> {
 /// currentColor at an alpha.
 fn current(v: &str) -> Option<f32> {
     let (base, modifier) = if v.starts_with('[') {
-        let end = v.find(']')?;
-        let rest = &v[end + 1..];
-        let modifier = match rest.strip_prefix('/') {
-            Some(m) => Some(m),
-            None if rest.is_empty() => None,
-            None => return None,
-        };
-        let a = arbitrary(&v[..=end])?;
+        let (base, modifier) = bracketed_with_modifier(v)?;
+        let a = arbitrary(base)?;
         let a = arbitrary_hinted(&a, "color").unwrap_or(&a);
         (css::is_current_color(a).then_some("current")?, modifier)
     } else {
@@ -1409,9 +1460,9 @@ fn millis(v: &str) -> Option<f32> {
     match arbitrary(v) {
         Some(a) => {
             let a = a.trim();
-            if let Some(n) = a.strip_suffix("ms") {
+            if let Some(n) = crate::css::strip_unit(a, "ms") {
                 arbitrary_num(n)
-            } else if let Some(n) = a.strip_suffix('s') {
+            } else if let Some(n) = crate::css::strip_unit(a, "s") {
                 arbitrary_num(n).map(|s| s * 1000.0)
             } else {
                 arbitrary_num(a)
@@ -1421,21 +1472,39 @@ fn millis(v: &str) -> Option<f32> {
     }
 }
 
-/// A factor from a percentage step (`scale-150` = 1.5) or arbitrary.
-fn percent_factor(v: &str) -> Option<f32> {
-    match arbitrary(v) {
+/// A non-negative filter factor from a percentage step (`brightness-150` =
+/// 1.5) or arbitrary CSS amount (`[150%]`, `[1.5]`).
+/// CSS Filter Effects 1 §5 forbids negative filter amounts.
+fn non_negative_factor(v: &str) -> Option<f32> {
+    let factor = match arbitrary(v) {
         Some(a) => css::amount(&a),
         None => int(v).map(|n| n / 100.0),
-    }
+    }?;
+    (factor.is_finite() && factor >= 0.0).then_some(factor)
+}
+
+/// A unit-interval filter factor (`grayscale`, `invert`, `sepia`): rejects
+/// negative and non-finite amounts and clamps amounts over 100% to `1.0`,
+/// matching CSS Filter Effects 1 §5 and `css::filter`.
+fn unit_factor(v: &str) -> Option<f32> {
+    non_negative_factor(v).map(|n| n.min(1.0))
 }
 
 /// An opacity from a percentage (`opacity-50`, `opacity-2.5`) or
 /// arbitrary.
 fn opacity_factor(v: &str) -> Option<f32> {
-    match arbitrary(v) {
+    let factor = match arbitrary(v) {
         Some(a) => css::amount(&a),
         None => num(v).map(|n| n / 100.0),
-    }
+    }?;
+    factor.is_finite().then_some(factor)
+}
+
+/// A `backdrop-opacity` filter factor: accepts the same fractional percentage
+/// steps and arbitrary values as `opacity-*`, rejects negative and non-finite
+/// amounts, and clamps amounts over 100% to `1.0`.
+fn filter_opacity_factor(v: &str) -> Option<f32> {
+    opacity_factor(v).filter(|n| *n >= 0.0).map(|n| n.min(1.0))
 }
 
 /// A scale factor: a percentage step (`scale-95`) or arbitrary, with or
@@ -1452,6 +1521,16 @@ fn scale_factor(v: &str) -> Option<f32> {
 
 /// Parses one utility.
 pub(crate) fn parse(theme: &Theme, utility: &str) -> Option<Vec<Decl>> {
+    if let Some(value) = utility.strip_prefix("[font-feature-settings:") {
+        let value = value.strip_suffix(']')?;
+        let decoded = arbitrary(&format!("[{value}]"))?.into_owned();
+        return one(arb(K::FontFeatureSettings, &decoded)?);
+    }
+    if let Some(value) = utility.strip_prefix("[font-variation-settings:") {
+        let value = value.strip_suffix(']')?;
+        let decoded = arbitrary(&format!("[{value}]"))?.into_owned();
+        return one(arb(K::FontVariationSettings, &decoded)?);
+    }
     if theme.rem != REM_SIZE.0 && utility.contains('[') && utility.contains("rem") {
         let normalized = rem_lengths(utility, theme.rem);
         if normalized != utility {
@@ -1949,10 +2028,13 @@ fn keyword(u: &str) -> Option<Vec<Decl>> {
         "text-justify" => sets(K::TextAlign, "justify"),
         "text-start" => sets(K::TextAlign, "start"),
         "text-end" => sets(K::TextAlign, "end"),
-        // `vertical-align` of views and images inside a text (`align-top`,
-        // `align-bottom`, `align-sub` and `align-super` are the line box's
-        // or the baseline's, which NSH does not place by).
+        // `vertical-align` of views and images inside a text, and of the
+        // baselines of nested texts (`align-sub`, `align-super`;
+        // `align-top` and `align-bottom` are the line box's, which NSH
+        // does not place by).
         "align-baseline" => sets(K::VerticalAlign, "baseline"),
+        "align-sub" => sets(K::VerticalAlign, "sub"),
+        "align-super" => sets(K::VerticalAlign, "super"),
         "align-text-top" => sets(K::VerticalAlign, "text-top"),
         "align-text-bottom" => sets(K::VerticalAlign, "text-bottom"),
         "align-middle" => sets(K::VerticalAlign, "middle"),
@@ -2075,6 +2157,8 @@ fn keyword(u: &str) -> Option<Vec<Decl>> {
         "translate-none" => Decl::Part(Part::TranslateNone),
         "scale-none" => Decl::Part(Part::ScaleNone),
         "rotate-none" => Decl::Part(Part::RotateNone),
+        "bg-clip-text" => sets(K::BackgroundClip, "text"),
+        "bg-clip-border" => sets(K::BackgroundClip, "border-box"),
         "backface-hidden" => sets(K::BackfaceVisibility, "hidden"),
         "backface-visible" => sets(K::BackfaceVisibility, "visible"),
         // NSH composes every transform alike, and flat is the default.
@@ -2109,6 +2193,11 @@ fn keyword(u: &str) -> Option<Vec<Decl>> {
         "pointer-events-auto" => Decl::Set(
             K::PointerEvents,
             PropertyValue::PointerEvents(Some(PointerEvents::Auto)),
+        ),
+        // NSH's React Native value, for the view alone (not inherited).
+        "pointer-events-box-none" => Decl::Set(
+            K::PointerEvents,
+            PropertyValue::PointerEvents(Some(PointerEvents::BoxNone)),
         ),
         // `user-select` of a text that says `auto` is its parent's: the
         // classes of the views around it reach it (`Core::rebuild_text`).
@@ -2167,10 +2256,7 @@ fn shadow_layers(
     if let Some(found) = sized(sizes, v, with_alpha) {
         return Some(found);
     }
-    let (base, modifier) = match v.find(']') {
-        Some(end) if v.starts_with('[') => (&v[..=end], v[end + 1..].strip_prefix('/')),
-        _ => return None,
-    };
+    let (base, modifier) = bracketed_with_modifier(v)?;
     let layers = css::box_shadows(&arbitrary(base)?)?
         .into_iter()
         .map(|s| BoxShadow {
@@ -2347,11 +2433,14 @@ static PREFIXES: &[(&str, Handler)] = &[
         let r = match t.aspect.get(v) {
             Some(r) => *r,
             None => match arbitrary(v) {
-                Some(a) => fraction(&a.replace(' ', "")).or_else(|| arbitrary_num(&a))?,
+                Some(a) => arbitrary_ratio(&a).or_else(|| arbitrary_num(&a))?,
                 None => fraction(v)?,
             },
         };
-        one(setn(K::AspectRatio, r))
+        one(Decl::Set(
+            K::AspectRatio,
+            K::AspectRatio.number_value(r).ok()?,
+        ))
     }),
     // Flex and grid.
     ("flex", |t, v, _| {
@@ -2478,6 +2567,10 @@ static PREFIXES: &[(&str, Handler)] = &[
     ("auto-cols", |_, v, n| auto_tracks(K::GridAutoColumns, v, n)),
     ("auto-rows", |_, v, n| auto_tracks(K::GridAutoRows, v, n)),
     // Typography.
+    ("font-features", |_, v, _| {
+        let a = arbitrary(v)?;
+        one(arb(K::FontFeatureSettings, &a)?)
+    }),
     ("font", |t, v, _| {
         if let Some(w) = t.weights.get(v) {
             return one(setn(K::FontWeight, *w as f32));
@@ -2489,12 +2582,20 @@ static PREFIXES: &[(&str, Handler)] = &[
             });
         }
         let a = arbitrary(v)?;
-        if let Some(family) = arbitrary_hinted(&a, "family-name") {
-            return one(sets(K::FontFamily, family.trim_matches(['"', '\''])));
+        if let Some(family) =
+            arbitrary_hinted(&a, "family-name").or_else(|| arbitrary_hinted(&a, "generic-name"))
+        {
+            if family.trim().is_empty() {
+                return None;
+            }
+            return one(sets(K::FontFamily, unquote_single_family(family)));
+        }
+        if let Some(weight) = arbitrary_hinted(&a, "number") {
+            return one(setn(K::FontWeight, arbitrary_num(weight)?));
         }
         match arbitrary_num(&a) {
             Some(w) => one(setn(K::FontWeight, w)),
-            None => one(sets(K::FontFamily, a.trim_matches(['"', '\'']))),
+            None => one(sets(K::FontFamily, unquote_single_family(&a))),
         }
     }),
     ("text-shadow", |t, v, _| {
@@ -2513,18 +2614,33 @@ static PREFIXES: &[(&str, Handler)] = &[
     }),
     ("text", text),
     ("tracking", |t, v, n| {
-        let em = match t.tracking.get(v) {
-            Some(em) => *em,
-            None => {
-                let a = arbitrary(v)?;
-                return one(arb(K::LetterSpacing, &a)?);
+        // Normalize `-0.0` to `0.0` so negated zero tracking hashes identically
+        // to positive zero in text layout keys.
+        let negate = |x: f32| if x == 0.0 { 0.0 } else { -x };
+        if let Some(&em) = t.tracking.get(v) {
+            let em = if n { negate(em) } else { em };
+            return one(Decl::Set(
+                K::LetterSpacing,
+                PropertyValue::LetterSpacing(None, Some(ordered_float::OrderedFloat(em))),
+            ));
+        }
+        let a = arbitrary(v)?;
+        let decl = arb(K::LetterSpacing, &a)?;
+        if !n {
+            return one(decl);
+        }
+        // Tailwind v4 negates arbitrary tracking via `calc(<value> * -1)`,
+        // which is only valid for lengths, never keywords like `normal`.
+        let value = match decl {
+            Decl::Set(K::LetterSpacing, PropertyValue::LetterSpacing(Some(p), None)) => {
+                PropertyValue::LetterSpacing(Some(px(negate(p.0))), None)
             }
+            Decl::Set(K::LetterSpacing, PropertyValue::LetterSpacing(None, Some(e))) => {
+                PropertyValue::LetterSpacing(None, Some(ordered_float::OrderedFloat(negate(e.0))))
+            }
+            _ => return None,
         };
-        let em = if n { -em } else { em };
-        one(Decl::Set(
-            K::LetterSpacing,
-            PropertyValue::LetterSpacing(None, Some(ordered_float::OrderedFloat(em))),
-        ))
+        one(Decl::Set(K::LetterSpacing, value))
     }),
     ("leading", |t, v, _| one(line_height(t, v)?)),
     ("indent", |t, v, n| {
@@ -2543,6 +2659,14 @@ static PREFIXES: &[(&str, Handler)] = &[
         one(spacing(K::TextIndent, t, v, false, false)?)
     }),
     ("line-clamp", |_, v, _| one(clamp(int(v)? as u32))),
+    // `align-[4px]`, `align-[-20%]`: a baseline shift (`verticalAlign`'s
+    // lengths); the keywords are classes of their own.
+    ("align", |_, v, n| {
+        if n {
+            return None;
+        }
+        one(arb(K::VerticalAlign, &arbitrary(v)?)?)
+    }),
     ("decoration", |t, v, _| {
         if let Some(n) = int(v) {
             return one(setn(K::TextDecorationThickness, n));
@@ -2576,7 +2700,10 @@ static PREFIXES: &[(&str, Handler)] = &[
         let a = arbitrary_hinted(&a, "length")
             .or_else(|| arbitrary_hinted(&a, "number"))
             .unwrap_or(&a);
-        one(setn(K::StrokeWidth, css::length(a).filter(|n| *n >= 0.0)?))
+        one(setn(
+            K::StrokeWidth,
+            theme_length(t, a).filter(|n| *n >= 0.0)?,
+        ))
     }),
     ("caret", |t, v, _| {
         if let Some(a) = current(v) {
@@ -2818,13 +2945,13 @@ static PREFIXES: &[(&str, Handler)] = &[
     }),
     ("backdrop-blur", |t, v, _| blur(t, v, true)),
     ("backdrop-brightness", |_, v, _| {
-        one(filter(true, 1, Filter::Brightness(percent_factor(v)?)))
+        one(filter(true, 1, Filter::Brightness(non_negative_factor(v)?)))
     }),
     ("backdrop-contrast", |_, v, _| {
-        one(filter(true, 2, Filter::Contrast(percent_factor(v)?)))
+        one(filter(true, 2, Filter::Contrast(non_negative_factor(v)?)))
     }),
     ("backdrop-grayscale", |_, v, _| {
-        one(filter(true, 3, Filter::Grayscale(percent_factor(v)?)))
+        one(filter(true, 3, Filter::Grayscale(unit_factor(v)?)))
     }),
     ("backdrop-hue-rotate", |_, v, n| {
         one(filter(
@@ -2834,26 +2961,30 @@ static PREFIXES: &[(&str, Handler)] = &[
         ))
     }),
     ("backdrop-invert", |_, v, _| {
-        one(filter(true, 5, Filter::Invert(percent_factor(v)?)))
+        one(filter(true, 5, Filter::Invert(unit_factor(v)?)))
     }),
     ("backdrop-opacity", |_, v, _| {
-        one(filter(true, 6, Filter::Opacity(opacity_factor(v)?)))
+        one(filter(true, 6, Filter::Opacity(filter_opacity_factor(v)?)))
     }),
     ("backdrop-saturate", |_, v, _| {
-        one(filter(true, 7, Filter::Saturate(percent_factor(v)?)))
+        one(filter(true, 7, Filter::Saturate(non_negative_factor(v)?)))
     }),
     ("backdrop-sepia", |_, v, _| {
-        one(filter(true, 8, Filter::Sepia(percent_factor(v)?)))
+        one(filter(true, 8, Filter::Sepia(unit_factor(v)?)))
     }),
     ("blur", |t, v, _| blur(t, v, false)),
     ("brightness", |_, v, _| {
-        one(filter(false, 1, Filter::Brightness(percent_factor(v)?)))
+        one(filter(
+            false,
+            1,
+            Filter::Brightness(non_negative_factor(v)?),
+        ))
     }),
     ("contrast", |_, v, _| {
-        one(filter(false, 2, Filter::Contrast(percent_factor(v)?)))
+        one(filter(false, 2, Filter::Contrast(non_negative_factor(v)?)))
     }),
     ("grayscale", |_, v, _| {
-        one(filter(false, 3, Filter::Grayscale(percent_factor(v)?)))
+        one(filter(false, 3, Filter::Grayscale(unit_factor(v)?)))
     }),
     ("hue-rotate", |_, v, n| {
         one(filter(
@@ -2863,13 +2994,13 @@ static PREFIXES: &[(&str, Handler)] = &[
         ))
     }),
     ("invert", |_, v, _| {
-        one(filter(false, 5, Filter::Invert(percent_factor(v)?)))
+        one(filter(false, 5, Filter::Invert(unit_factor(v)?)))
     }),
     ("saturate", |_, v, _| {
-        one(filter(false, 6, Filter::Saturate(percent_factor(v)?)))
+        one(filter(false, 6, Filter::Saturate(non_negative_factor(v)?)))
     }),
     ("sepia", |_, v, _| {
-        one(filter(false, 7, Filter::Sepia(percent_factor(v)?)))
+        one(filter(false, 7, Filter::Sepia(unit_factor(v)?)))
     }),
     ("drop-shadow", |t, v, _| {
         if v == "none" && !t.drop_shadows.contains_key("none") {
@@ -2958,6 +3089,18 @@ static PREFIXES: &[(&str, Handler)] = &[
         one(sets(K::TransformOrigin, o))
     }),
     // Transitions.
+    ("transition", |_, v, neg| {
+        if neg {
+            return None;
+        }
+        let a = arbitrary(v)?;
+        let props = crate::style::transition_properties(&a)?;
+        if props.0 == 0 {
+            part(Part::TransitionNone)
+        } else {
+            part(Part::TransitionProps(props.0))
+        }
+    }),
     ("duration", |_, v, _| part(Part::Duration(millis(v)?))),
     ("delay", |_, v, _| part(Part::Delay(millis(v)?))),
     ("ease", |t, v, _| {
@@ -2975,15 +3118,7 @@ static PREFIXES: &[(&str, Handler)] = &[
                 };
                 return part(Part::Spring(crate::style::spring_of(physics)?));
             }
-            None => {
-                let a = arbitrary(v)?;
-                let args = a.strip_prefix("cubic-bezier(")?.strip_suffix(')')?;
-                let n: Vec<f32> = args.split(',').filter_map(css::number).collect();
-                let [a, b, c, d] = n.as_slice() else {
-                    return None;
-                };
-                [*a, *b, *c, *d]
-            }
+            None => crate::style::cubic_bezier_function(&arbitrary(v)?)?,
         };
         part(Part::Ease(e))
     }),
@@ -3017,7 +3152,12 @@ static PREFIXES: &[(&str, Handler)] = &[
         };
         one(sets(K::ObjectPosition, p))
     }),
-    ("tint", |t, v, _| one(setc(K::TintColor, color(t, v)?))),
+    ("tint", |t, v, _| {
+        if let Some(a) = current(v) {
+            return one(Decl::SetCurrentColor(K::TintColor, a));
+        }
+        one(setc(K::TintColor, color(t, v)?))
+    }),
     ("accent", |t, v, _| one(setc(K::AccentColor, color(t, v)?))),
 ];
 
@@ -3198,11 +3338,51 @@ fn radius(theme: &Theme, v: &str, keys: &[StyleKey]) -> Option<Vec<Decl>> {
         "none" => 0.0,
         "full" => 9999.0,
         v => match theme.radius.get(v) {
-            Some(r) => *r,
+            Some(r) => theme.tokens().step("radius", v).unwrap_or(*r),
             None => class_length(theme, &arbitrary(v)?)?,
         },
     };
     Some(keys.iter().map(|k| setn(*k, r)).collect())
+}
+
+/// The sides and corners of `rounded-<side>-<step>`.
+const RADIUS_SIDES: [&str; 14] = [
+    "t", "r", "b", "l", "s", "e", "tl", "tr", "br", "bl", "ss", "se", "ee", "es",
+];
+
+/// Whether `utility` (parsed) is a named step whose value a design token
+/// gives (`rounded-md`, `rounded-t-md` and `rounded`, which is `sm`, by
+/// `radius-<step>`; `text-sm` by `text-sm` or `text-sm--line-height`,
+/// `text-sm/6` by `text-sm`): its rule depends on the tokens, as one naming
+/// them does.
+pub(crate) fn reads_token(theme: &Theme, utility: &str) -> bool {
+    let tokens = theme.tokens();
+    if !tokens.has_steps() {
+        return false;
+    }
+    if let Some(v) = utility.strip_prefix("text-") {
+        // `text-sm/6`'s line height is its own: only the size reads one.
+        let (base, line) = v.split_once('/').map_or((v, None), |(b, l)| (b, Some(l)));
+        return theme.text.contains_key(base)
+            && (tokens.step("text", base).is_some()
+                || line.is_none() && tokens.step_line_height(base).is_some());
+    }
+    let step = if utility == "rounded" {
+        "sm"
+    } else if let Some(rest) = utility.strip_prefix("rounded-") {
+        match rest.split_once('-') {
+            _ if RADIUS_SIDES.contains(&rest) => "sm",
+            Some((side, step))
+                if RADIUS_SIDES.contains(&side) && theme.radius.contains_key(step) =>
+            {
+                step
+            }
+            _ => rest,
+        }
+    } else {
+        return false;
+    };
+    theme.radius.contains_key(step) && tokens.step("radius", step).is_some()
 }
 
 fn border(theme: &Theme, v: &str, widths: &[StyleKey], colors: &[StyleKey]) -> Option<Vec<Decl>> {
@@ -3247,6 +3427,10 @@ fn blur(theme: &Theme, v: &str, backdrop: bool) -> Option<Vec<Decl>> {
             None => class_length(theme, &arbitrary(v)?)?,
         },
     };
+    // CSS Filter Effects 1 §5 forbids negative blur radii.
+    if !r.is_finite() || r < 0.0 {
+        return None;
+    }
     one(filter(backdrop, 0, Filter::Blur(px(r))))
 }
 
@@ -3269,11 +3453,8 @@ fn translate(theme: &Theme, v: &str, neg: bool) -> Option<Len> {
 /// arbitrary sizes or colors.
 fn text(theme: &Theme, v: &str, _neg: bool) -> Option<Vec<Decl>> {
     let (base, line) = if v.starts_with('[') {
-        match v.find(']') {
-            Some(end) if !v[..=end].contains('#') => match v[end + 1..].strip_prefix('/') {
-                Some(l) => (&v[..=end], Some(l)),
-                None => (v, None),
-            },
+        match bracketed_with_modifier(v)? {
+            (b, Some(l)) if !b.contains('#') => (b, Some(l)),
             _ => (v, None),
         }
     } else {
@@ -3284,17 +3465,22 @@ fn text(theme: &Theme, v: &str, _neg: bool) -> Option<Vec<Decl>> {
     };
     let line_height = || line_height(theme, line?);
     if let Some(&(size, multiple)) = theme.text.get(base) {
+        // The `text-<step>` token is the size, `text-<step>--line-height`
+        // the line height; either left out is the step's, as in CSS when
+        // only `--text-sm` is set (its line height a multiple of the size).
+        let tokens = theme.tokens();
+        let size = tokens.step("text", base).unwrap_or(size);
         let mut out = vec![setn(K::FontSize, size)];
         match line {
             Some(_) => out.push(line_height()?),
             // `line-height: var(--tw-leading, var(--text-lg--line-height))`:
             // any `leading-*` wins, wherever it is and whatever its variant.
             None => {
-                if let Some(m) = multiple {
-                    out.push(Decl::Default(
-                        K::LineHeight,
-                        PropertyValue::LineHeight(LineHeight::Multiple(m)),
-                    ));
+                let step = tokens
+                    .step_line_height(base)
+                    .or(multiple.map(LineHeight::Multiple));
+                if let Some(l) = step {
+                    out.push(Decl::Default(K::LineHeight, PropertyValue::LineHeight(l)));
                 }
             }
         }
@@ -3398,6 +3584,21 @@ fn preset(keyframes: Keyframes) -> KeyframeAnimation {
 mod tests {
     use super::*;
 
+    #[test]
+    fn arbitrary_rem_lengths_use_the_theme_rem_in_any_case() {
+        let mut theme = Theme::default();
+        theme.rem = 10.0;
+        assert_eq!(class_length_literal(&theme, "1.5rem"), Some(15.0));
+        assert_eq!(class_length_literal(&theme, "1.5REM"), Some(15.0));
+    }
+
+    #[test]
+    fn arbitrary_durations_read_their_unit_in_any_case() {
+        assert_eq!(millis("[300ms]"), Some(300.0));
+        assert_eq!(millis("[300MS]"), Some(300.0));
+        assert_eq!(millis("[0.3S]"), Some(300.0));
+    }
+
     /// The linear prefix scan the bucketed dispatch replaces.
     fn reference(theme: &Theme, utility: &str) -> Option<Vec<Decl>> {
         if theme.rem != REM_SIZE.0 && utility.contains('[') && utility.contains("rem") {
@@ -3464,6 +3665,402 @@ mod tests {
                 reference(&theme, &utility),
                 "{utility}"
             );
+        }
+    }
+
+    #[test]
+    fn transform_utilities_preserve_untouched_perspective() {
+        let theme = Theme::default();
+        let group = |_: &str| 0;
+        let context = super::super::Context {
+            env: super::super::ClassEnvironment::default(),
+            window: crate::geometry::size_pt(390.0, 844.0),
+            rtl: false,
+            states: 0,
+            position: 0,
+            group: &group,
+        };
+        let apply = |classes: &str, inline_perspective: Option<f32>| {
+            let list = super::super::parse(&theme, classes);
+            assert!(
+                list.unknown().is_empty(),
+                "unknown classes: {:?}",
+                list.unknown()
+            );
+            let mut style = Style::default();
+            let mut props = ClassProps::default();
+            list.apply(&context, &theme, &mut style, &mut props, |s| {
+                if let Some(p) = inline_perspective {
+                    s.perspective = Some(px(p));
+                }
+            });
+            style
+        };
+
+        // An important transform utility must not wipe inline `perspective`.
+        let s = apply("!scale-110", Some(800.0));
+        assert_eq!(s.perspective, Some(px(800.0)));
+        assert_eq!(s.view.transform.ops().len(), 1);
+
+        // A non-important `perspective-*` must not overwrite inline `perspective`
+        // when a separate important transform utility runs in the second pass.
+        let s = apply("perspective-near !scale-110", Some(800.0));
+        assert_eq!(s.perspective, Some(px(800.0)));
+
+        // Non-important transform utility keeps inline `perspective`.
+        let s = apply("scale-110", Some(800.0));
+        assert_eq!(s.perspective, Some(px(800.0)));
+
+        // Important `perspective-*` and `!perspective-none` still override inline `perspective`.
+        assert_eq!(
+            apply("perspective-near !perspective-distant", Some(800.0)).perspective,
+            Some(px(1200.0))
+        );
+        assert_eq!(
+            apply("perspective-near !perspective-none", Some(800.0)).perspective,
+            None
+        );
+    }
+
+    #[test]
+    fn rejects_trailing_text_after_bracketed_color_and_shadow_values() {
+        let theme = Theme::default();
+        for utility in [
+            // Bracketed colors with trailing text after `]`.
+            "bg-[#fff]junk",
+            "bg-[#fff]foo/50",
+            "bg-[#fff]junk]",
+            "bg-[rgb(1,2,3)]foo",
+            "bg-[rgb(0_0_0/0.5)]junk",
+            "bg-[color:#fff]junk",
+            "text-[#fff]junk",
+            "text-[rgb(1_2_3)]foo",
+            "text-[color:red]foo",
+            "border-[#123]bar",
+            "outline-[#123]bar",
+            "ring-[#123]bar",
+            "from-[#fff]junk",
+            "shadow-[#fff]junk",
+            "inset-shadow-[#fff]junk",
+            "drop-shadow-[#fff]junk",
+            "text-shadow-[#fff]junk",
+            // Bracketed shadows with trailing text after `]`.
+            "shadow-[0_4px_8px_red]junk",
+            "shadow-[0_4px_8px_red]foo/20",
+            "shadow-[0_4px_8px_red]junk]",
+            "inset-shadow-[0_2px_4px_red]junk",
+            "drop-shadow-[0_4px_8px_red]junk",
+            // Empty `/` modifier or trailing text after bracketed modifier / value.
+            "bg-[#fff]/",
+            "bg-[#fff]/[0.5]junk",
+            "shadow-[0_4px_8px_red]/",
+            "shadow-[0_4px_8px_red]/[0.2]junk",
+            "text-[14px]junk",
+            "bg-[currentColor]junk",
+        ] {
+            assert_eq!(parse(&theme, utility), None, "{utility}");
+        }
+
+        assert!(!legacy_color("[#fff]junk"));
+        assert!(legacy_color("[#fff]"));
+        assert!(legacy_color("[#fff]/50"));
+    }
+
+    #[test]
+    fn accepts_valid_bracketed_color_and_shadow_values_with_modifiers() {
+        let theme = Theme::default();
+
+        assert_eq!(
+            parse(&theme, "bg-[#fff]"),
+            Some(vec![setc(K::BackgroundColor, Color(0xffff_ffff))])
+        );
+        assert_eq!(
+            parse(&theme, "bg-[#fff]/50"),
+            Some(vec![setc(
+                K::BackgroundColor,
+                mixed(Color(0xffff_ffff), 0.5)
+            )])
+        );
+        assert_eq!(
+            parse(&theme, "bg-[#fff]/[0.5]"),
+            Some(vec![setc(
+                K::BackgroundColor,
+                mixed(Color(0xffff_ffff), 0.5)
+            )])
+        );
+        assert_eq!(
+            parse(&theme, "bg-[rgb(0_0_0/0.5)]"),
+            Some(vec![setc(K::BackgroundColor, Color(0x0000_0080))])
+        );
+        assert_eq!(
+            parse(&theme, "bg-[rgb(0_0_0/0.5)]/50"),
+            Some(vec![setc(
+                K::BackgroundColor,
+                mixed(Color(0x0000_0080), 0.5)
+            )])
+        );
+        assert_eq!(
+            parse(&theme, "text-[rgb(1_2_3)]"),
+            Some(vec![setc(K::Color, Color::rgba(1, 2, 3, 255))])
+        );
+        assert_eq!(
+            parse(&theme, "text-[rgb(1_2_3)]/50"),
+            Some(vec![setc(K::Color, mixed(Color::rgba(1, 2, 3, 255), 0.5))])
+        );
+        assert_eq!(
+            parse(&theme, "text-[#fff]/50"),
+            Some(vec![setc(K::Color, mixed(Color(0xffff_ffff), 0.5))])
+        );
+        assert_eq!(
+            parse(&theme, "text-[14px]/6"),
+            Some(vec![
+                setn(K::FontSize, 14.0),
+                set(K::LineHeight, px(24.0).into()),
+            ])
+        );
+        assert_eq!(
+            parse(&theme, "border-[#123]/50"),
+            Some(vec![setc(K::BorderColor, mixed(Color(0x1122_33ff), 0.5))])
+        );
+
+        let red = Color(0xff00_00ff);
+        let shadow = |color: Color, inset: bool| BoxShadow {
+            offset_x: px(0.0),
+            offset_y: px(4.0),
+            blur: px(8.0),
+            spread: px(0.0),
+            color,
+            inset,
+        };
+        assert_eq!(
+            parse(&theme, "shadow-[0_4px_8px_red]"),
+            Some(vec![Decl::Part(Part::Shadow(Arc::from([shadow(
+                red, false
+            )])))])
+        );
+        assert_eq!(
+            parse(&theme, "shadow-[0_4px_8px_red]/20"),
+            Some(vec![
+                Decl::Part(Part::Shadow(Arc::from([shadow(alpha_of(red, 0.2), false)]))),
+                Decl::Part(Part::ShadowAlpha(0.2)),
+            ])
+        );
+        assert_eq!(
+            parse(&theme, "shadow-[0_4px_8px_red]/[0.2]"),
+            Some(vec![
+                Decl::Part(Part::Shadow(Arc::from([shadow(alpha_of(red, 0.2), false)]))),
+                Decl::Part(Part::ShadowAlpha(0.2)),
+            ])
+        );
+        assert_eq!(
+            parse(&theme, "shadow-[0_4px_8px_rgb(0_0_0/0.5)]"),
+            Some(vec![Decl::Part(Part::Shadow(Arc::from([shadow(
+                Color(0x0000_0080),
+                false
+            )])))])
+        );
+        assert_eq!(
+            parse(&theme, "shadow-[0_4px_8px_rgb(0_0_0/0.5)]/20"),
+            Some(vec![
+                Decl::Part(Part::Shadow(Arc::from([shadow(
+                    alpha_of(Color(0x0000_0080), 0.2),
+                    false
+                )]))),
+                Decl::Part(Part::ShadowAlpha(0.2)),
+            ])
+        );
+        assert_eq!(
+            parse(&theme, "inset-shadow-[0_4px_8px_red]/20"),
+            Some(vec![
+                Decl::Part(Part::InsetShadow(Arc::from([shadow(
+                    alpha_of(red, 0.2),
+                    true
+                )]))),
+                Decl::Part(Part::InsetShadowAlpha(0.2)),
+            ])
+        );
+        assert_eq!(
+            parse(&theme, "drop-shadow-[0_4px_8px_red]/20"),
+            Some(vec![
+                Decl::Part(Part::DropShadows(Arc::from([Filter::DropShadow {
+                    offset_x: px(0.0),
+                    offset_y: px(4.0),
+                    blur: px(8.0),
+                    color: alpha_of(red, 0.2),
+                }]))),
+                Decl::Part(Part::DropShadowAlpha(0.2)),
+            ])
+        );
+        assert_eq!(
+            parse(&theme, "bg-[currentColor]"),
+            Some(vec![Decl::SetCurrentColor(K::BackgroundColor, 1.0)])
+        );
+        assert_eq!(
+            parse(&theme, "bg-[currentColor]/50"),
+            Some(vec![Decl::SetCurrentColor(K::BackgroundColor, 0.5)])
+        );
+    }
+
+    #[test]
+    fn rejects_negative_and_non_finite_filter_values() {
+        let theme = Theme::default();
+        for utility in [
+            "blur-[-4px]",
+            "blur-[-1rem]",
+            "blur-[calc(2px-6px)]",
+            "blur-[1e38rem]",
+            "blur-[NaNpx]",
+            "blur-[Infinitypx]",
+            "backdrop-blur-[-4px]",
+            "backdrop-blur-[-1rem]",
+            "backdrop-blur-[calc(2px-6px)]",
+            "backdrop-blur-[1e38rem]",
+            "brightness-[-50%]",
+            "brightness-[-1]",
+            "brightness-[NaN]",
+            "brightness-[Infinity]",
+            "backdrop-brightness-[-50%]",
+            "backdrop-brightness-[-1]",
+            "contrast-[-50%]",
+            "contrast-[-1]",
+            "backdrop-contrast-[-50%]",
+            "backdrop-contrast-[-1]",
+            "grayscale-[-50%]",
+            "grayscale-[-1]",
+            "backdrop-grayscale-[-50%]",
+            "backdrop-grayscale-[-1]",
+            "invert-[-50%]",
+            "invert-[-1]",
+            "backdrop-invert-[-50%]",
+            "backdrop-invert-[-1]",
+            "saturate-[-50%]",
+            "saturate-[-1]",
+            "backdrop-saturate-[-50%]",
+            "backdrop-saturate-[-1]",
+            "sepia-[-50%]",
+            "sepia-[-1]",
+            "backdrop-sepia-[-50%]",
+            "backdrop-sepia-[-1]",
+            "backdrop-opacity-[-50%]",
+            "backdrop-opacity-[-0.5]",
+            "backdrop-opacity-[NaN]",
+            "backdrop-opacity-[Infinity]",
+            "backdrop-opacity-1000000000000000000000000000000000000000",
+            "-blur-sm",
+            "-backdrop-blur-md",
+            "-brightness-50",
+            "-backdrop-brightness-50",
+            "-contrast-50",
+            "-backdrop-contrast-50",
+            "-grayscale-50",
+            "-backdrop-grayscale-50",
+            "-invert-50",
+            "-backdrop-invert-50",
+            "-saturate-50",
+            "-backdrop-saturate-50",
+            "-sepia-50",
+            "-backdrop-sepia-50",
+            "-backdrop-opacity-50",
+        ] {
+            assert_eq!(parse(&theme, utility), None, "{utility}");
+        }
+
+        let custom = Theme::from_json(r#"{ "blur": { "bad": -4, "": -2 } }"#).unwrap();
+        for utility in ["blur-bad", "backdrop-blur-bad", "blur", "backdrop-blur"] {
+            assert_eq!(parse(&custom, utility), None, "{utility}");
+        }
+    }
+
+    #[test]
+    fn clamps_unit_interval_filters_and_preserves_valid_filters() {
+        let theme = Theme::default();
+
+        // Unit-interval filters clamp values above 100% / 1.0 to 1.0.
+        for (utility, expected) in [
+            ("grayscale-150", filter(false, 3, Filter::Grayscale(1.0))),
+            ("grayscale-[200%]", filter(false, 3, Filter::Grayscale(1.0))),
+            ("grayscale-[1.5]", filter(false, 3, Filter::Grayscale(1.0))),
+            (
+                "backdrop-grayscale-150",
+                filter(true, 3, Filter::Grayscale(1.0)),
+            ),
+            (
+                "backdrop-grayscale-[200%]",
+                filter(true, 3, Filter::Grayscale(1.0)),
+            ),
+            ("invert-200", filter(false, 5, Filter::Invert(1.0))),
+            ("invert-[150%]", filter(false, 5, Filter::Invert(1.0))),
+            ("invert-[1.5]", filter(false, 5, Filter::Invert(1.0))),
+            ("backdrop-invert-200", filter(true, 5, Filter::Invert(1.0))),
+            (
+                "backdrop-invert-[150%]",
+                filter(true, 5, Filter::Invert(1.0)),
+            ),
+            ("sepia-150", filter(false, 7, Filter::Sepia(1.0))),
+            ("sepia-[200%]", filter(false, 7, Filter::Sepia(1.0))),
+            ("sepia-[1.5]", filter(false, 7, Filter::Sepia(1.0))),
+            ("backdrop-sepia-150", filter(true, 8, Filter::Sepia(1.0))),
+            ("backdrop-sepia-[200%]", filter(true, 8, Filter::Sepia(1.0))),
+            (
+                "backdrop-opacity-150",
+                filter(true, 6, Filter::Opacity(1.0)),
+            ),
+            (
+                "backdrop-opacity-[200%]",
+                filter(true, 6, Filter::Opacity(1.0)),
+            ),
+            (
+                "backdrop-opacity-[1.5]",
+                filter(true, 6, Filter::Opacity(1.0)),
+            ),
+            // Valid in-range unit-interval filters (including fractional backdrop-opacity).
+            ("grayscale-0", filter(false, 3, Filter::Grayscale(0.0))),
+            ("grayscale-50", filter(false, 3, Filter::Grayscale(0.5))),
+            ("invert-50", filter(false, 5, Filter::Invert(0.5))),
+            ("sepia-100", filter(false, 7, Filter::Sepia(1.0))),
+            (
+                "backdrop-opacity-2.5",
+                filter(true, 6, Filter::Opacity(0.025)),
+            ),
+            ("backdrop-opacity-50", filter(true, 6, Filter::Opacity(0.5))),
+            // Negative hue-rotate, >100% unbounded filters, and blur-none stay intact.
+            (
+                "-hue-rotate-45",
+                filter(false, 4, Filter::HueRotate(deg(-45.0))),
+            ),
+            (
+                "hue-rotate-[-45deg]",
+                filter(false, 4, Filter::HueRotate(deg(-45.0))),
+            ),
+            (
+                "-backdrop-hue-rotate-30",
+                filter(true, 4, Filter::HueRotate(deg(-30.0))),
+            ),
+            (
+                "backdrop-hue-rotate-[-90deg]",
+                filter(true, 4, Filter::HueRotate(deg(-90.0))),
+            ),
+            ("brightness-150", filter(false, 1, Filter::Brightness(1.5))),
+            (
+                "backdrop-brightness-150",
+                filter(true, 1, Filter::Brightness(1.5)),
+            ),
+            ("contrast-200", filter(false, 2, Filter::Contrast(2.0))),
+            (
+                "backdrop-contrast-200",
+                filter(true, 2, Filter::Contrast(2.0)),
+            ),
+            ("saturate-200", filter(false, 6, Filter::Saturate(2.0))),
+            (
+                "backdrop-saturate-200",
+                filter(true, 7, Filter::Saturate(2.0)),
+            ),
+            ("blur-none", filter(false, 0, Filter::Blur(px(0.0)))),
+            ("backdrop-blur-none", filter(true, 0, Filter::Blur(px(0.0)))),
+            ("blur-[0px]", filter(false, 0, Filter::Blur(px(0.0)))),
+            ("backdrop-blur-[0]", filter(true, 0, Filter::Blur(px(0.0)))),
+        ] {
+            assert_eq!(parse(&theme, utility), Some(vec![expected]), "{utility}");
         }
     }
 }

@@ -1,6 +1,8 @@
-//! The system's pickers (`nsh/picker`'s `Picker.pickImages` and
+//! The system's pickers (`nsh`'s `Picker.pickImages` and
 //! `Picker.pickFiles`): the user picks photos or files of any type, which
-//! reach the app as `File`s whose bytes stay native.
+//! reach the app as `File`s whose bytes stay native. Folders are picked by
+//! path with [`crate::file_dialog::FileDialog`] (`nsh/desktop`'s
+//! `FileDialog.openFolder`) and read with the file system APIs.
 //!
 //! A pick is a [`Command::PickImages`](crate::Command::PickImages) on the
 //! root with a [`PickRequest`]; the platform shows its picker (iOS
@@ -230,19 +232,23 @@ impl FilePickRequest {
         self
     }
 
-    /// Whether the user may pick several.
+    /// Whether the user may pick several files.
     pub fn multiple(&self) -> bool {
         self.limit > 1
     }
 
     /// The open dialog that shows this request on a desktop.
     pub fn dialog(&self) -> OpenDialog {
-        self.filters
-            .iter()
-            .cloned()
-            .fold(OpenDialog::files().multiple(self.multiple()), |d, f| {
-                d.filter(f)
-            })
+        OpenDialog {
+            multiple: self.multiple(),
+            filters: self
+                .filters
+                .iter()
+                .filter(|f| !f.extensions.is_empty())
+                .cloned()
+                .collect(),
+            ..OpenDialog::default()
+        }
     }
 }
 
@@ -362,28 +368,17 @@ impl PickedFile {
 /// The size in pixels the header of an image's bytes says (before any
 /// orientation), `None` when they are no image it knows.
 pub fn image_size(bytes: &[u8]) -> Option<Size<DevicePixels>> {
-    let size = imagesize::blob_size(bytes).ok()?;
+    let (width, height) = crate::image::header::blob_size(bytes)?;
     Some(Size::new(
-        DevicePixels(size.width as i32),
-        DevicePixels(size.height as i32),
+        DevicePixels(width as i32),
+        DevicePixels(height as i32),
     ))
 }
 
 /// The media type an image's bytes start with, if they are a format it
 /// knows.
 pub fn sniff(bytes: &[u8]) -> Option<&'static str> {
-    use imagesize::ImageType;
-    Some(match imagesize::image_type(bytes).ok()? {
-        ImageType::Jpeg => "image/jpeg",
-        ImageType::Png => "image/png",
-        ImageType::Gif => "image/gif",
-        ImageType::Webp => "image/webp",
-        ImageType::Heif(imagesize::Compression::Av1) => "image/avif",
-        ImageType::Heif(_) => "image/heic",
-        ImageType::Tiff => "image/tiff",
-        ImageType::Bmp => "image/bmp",
-        _ => return None,
-    })
+    crate::image::header::image_mime(bytes)
 }
 
 /// The media type a file's name says (its extension), if it is an image's.
@@ -722,6 +717,7 @@ fn read_paths(
         .iter()
         .take(request.limit.max(1) as usize)
         .filter_map(|path| {
+            let path = path.as_path();
             let metadata = std::fs::metadata(path)
                 .inspect_err(|e| log::warn!("cannot read the picked {}: {e}", path.display()))
                 .ok()?;
@@ -924,7 +920,7 @@ mod tests {
         let request = FilePickRequest::new(true, 2).filter(FileFilter::new("Docs", ["pdf", ".MD"]));
         assert!(request.multiple());
         let dialog = request.dialog();
-        assert!(dialog.multiple && dialog.picks_files() && !dialog.picks_folders());
+        assert!(dialog.multiple && dialog.kind == crate::file_dialog::OpenDialogKind::Files);
         assert_eq!(dialog.filters[0].extensions, ["pdf", "md"]);
         assert!(FilePickRequest::new(false, 0).dialog().filters.is_empty());
     }

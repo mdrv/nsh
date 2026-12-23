@@ -34,9 +34,10 @@
 //! tie). A point is clamped into the chosen text's frame before
 //! [`SelectionTexts::offset_at`].
 //!
-//! Words are runs of letters, digits, `_` and combining marks, runs of
-//! spaces, or single other characters: punctuation, an emoji, each CJK
-//! ideograph or kana (scripts written without spaces between words). A long
+//! Words are runs of letters, digits, `_` and combining marks, with the
+//! apostrophes inside them (`don't`), runs of spaces, or single other
+//! characters: punctuation, an emoji, each CJK ideograph or kana (scripts
+//! written without spaces between words). A long
 //! press on a touch screen selects a token, as the phones' own text views keep
 //! a link or an address whole: the punctuation of a hostname, URL, path or id
 //! between two words joins them into one (`demo-app.pages.dev`,
@@ -47,10 +48,15 @@
 use std::{ops::Range, sync::Arc};
 
 use crate::{
-    AttributedText,
-    geometry::{Bounds, Point, Points, point, size},
+    AttributedText, Color,
+    geometry::{Bounds, Percentage, Point, Points, point, size},
     text::escape_html,
 };
+
+mod document;
+
+#[doc(hidden)]
+pub use document::{DocumentLine, SelectionDocument};
 
 /// A place in the texts of an area: a text (its index in document order)
 /// and a UTF-16 offset in it.
@@ -143,6 +149,26 @@ pub trait SelectionTexts {
     /// copied list keeps its markers as a browser's copy does. `None` by
     /// default.
     fn marker(&self, i: usize) -> Option<&str> {
+        let _ = i;
+        None
+    }
+
+    /// Every line of the area, when it mounts only those in view (the
+    /// area's [`ViewProps::selection_document`](crate::ViewProps::selection_document)):
+    /// Select All, a copy, and an end that scrolled out of view then cover
+    /// the lines no text shows. `None` by default: the texts are all there
+    /// is. Hidden: only components set it so far.
+    #[doc(hidden)]
+    fn document(&self) -> Option<SelectionDocument> {
+        None
+    }
+
+    /// The line of [`Self::document`] text `i` shows, by its
+    /// [`DocumentLine::id`] (the text's
+    /// [`ViewProps::document_line`](crate::ViewProps::document_line)); the
+    /// parts of a wrapped line all name it.
+    #[doc(hidden)]
+    fn document_line(&self, i: usize) -> Option<u32> {
         let _ = i;
         None
     }
@@ -251,12 +277,19 @@ pub struct SelectionModel {
     /// The keys of the texts of the anchor, the focus and the anchor unit's
     /// ends ([`SelectionTexts::key`]), as of the last change.
     keys: [Option<u64>; 4],
+    /// The anchor's and the focus's text up to them, as of the last change:
+    /// what tells other text put in their place from text that grew.
+    before: [String; 2],
     /// The x (area coordinates) a run of [`Movement::Line`] keeps to.
     goal_x: Option<f32>,
     /// The focus is at the end of a line rather than at the start of the
     /// next, which is the same offset where a line wraps: where
     /// [`Movement::LineEdge`] forward put it.
     upstream: bool,
+    /// The selection in the area's whole document, when it has one
+    /// ([`SelectionTexts::document`]): the ends above are then where it
+    /// meets the mounted texts.
+    whole: Option<Box<document::Whole>>,
 }
 
 impl SelectionModel {
@@ -267,6 +300,9 @@ impl SelectionModel {
 
     /// Nothing is selected (no range, or an empty one).
     pub fn is_empty(&self) -> bool {
+        if let Some(whole) = &self.whole {
+            return whole.is_empty();
+        }
         self.bounds().is_none_or(|(start, end)| start == end)
     }
 
@@ -281,11 +317,30 @@ impl SelectionModel {
         clicks: u32,
         extend: bool,
     ) -> bool {
-        let before = self.bounds();
         let Some(pos) = hit(texts, point) else {
             return self.clear();
         };
         self.forget_keys();
+        if let Some(document) = texts.document() {
+            let Some(at) = Self::document_position(texts, &document, pos) else {
+                return self.clear();
+            };
+            return self.change_document(texts, &document, Some(pos), |model, lines| {
+                model.press_at(lines, at, clicks, extend);
+            });
+        }
+        self.press_at(texts, pos, clicks, extend)
+    }
+
+    /// [`Self::press`] at position `pos`.
+    fn press_at(
+        &mut self,
+        texts: &impl SelectionTexts,
+        pos: TextPosition,
+        clicks: u32,
+        extend: bool,
+    ) -> bool {
+        let before = self.bounds();
         if extend && self.anchor.is_some() {
             self.extend_to(texts, pos);
             self.remember(texts);
@@ -305,7 +360,7 @@ impl SelectionModel {
     /// the press's granularity (from text to text: above the first text is
     /// its start, below the last its end, between two the nearer edge).
     pub fn drag(&mut self, texts: &impl SelectionTexts, point: Point<Points>) -> bool {
-        if self.anchor.is_none() {
+        if self.anchor.is_none() && self.whole.is_none() {
             return false;
         }
         let Some(pos) = hit(texts, point) else {
@@ -313,6 +368,16 @@ impl SelectionModel {
         };
         let before = self.bounds();
         self.forget_keys();
+        if let Some(document) = texts.document() {
+            let Some(at) = Self::document_position(texts, &document, pos) else {
+                return false;
+            };
+            return self.change_document(texts, &document, Some(pos), |model, lines| {
+                if model.anchor.is_some() {
+                    model.extend_to(lines, at);
+                }
+            });
+        }
         self.extend_to(texts, pos);
         self.remember(texts);
         self.bounds() != before
@@ -326,6 +391,14 @@ impl SelectionModel {
             return self.clear();
         };
         self.forget_keys();
+        if let Some(document) = texts.document() {
+            let Some(at) = Self::document_position(texts, &document, pos) else {
+                return self.clear();
+            };
+            return self.change_document(texts, &document, None, |model, lines| {
+                model.select_unit(lines, at, Unit::Token);
+            });
+        }
         self.select_unit(texts, pos, Unit::Token);
         self.remember(texts);
         self.bounds() != before
@@ -339,10 +412,29 @@ impl SelectionModel {
         handle: Handle,
         point: Point<Points>,
     ) -> bool {
-        let Some((start, end)) = self.bounds() else {
+        let Some(pos) = hit(texts, point) else {
             return false;
         };
-        let Some(pos) = hit(texts, point) else {
+        if let Some(document) = texts.document() {
+            let Some(at) = Self::document_position(texts, &document, pos) else {
+                return false;
+            };
+            self.forget_keys();
+            return self.change_document(texts, &document, Some(pos), |model, lines| {
+                model.move_handle_to(lines, handle, at);
+            });
+        }
+        self.move_handle_to(texts, handle, pos)
+    }
+
+    /// [`Self::move_handle`] to position `pos`.
+    fn move_handle_to(
+        &mut self,
+        texts: &impl SelectionTexts,
+        handle: Handle,
+        pos: TextPosition,
+    ) -> bool {
+        let Some((start, end)) = self.bounds() else {
             return false;
         };
         // The end that stays becomes the anchor: from here on the selection
@@ -372,6 +464,16 @@ impl SelectionModel {
         if start.text >= texts.len() || end.text >= texts.len() {
             return self.clear();
         }
+        if let Some(document) = texts.document() {
+            let at = |pos| Self::document_position(texts, &document, clamp_position(texts, pos));
+            let Some((start, end)) = at(start).zip(at(end)) else {
+                return self.clear();
+            };
+            self.forget_keys();
+            return self.change_document(texts, &document, None, |model, lines| {
+                model.select_range(lines, start, end);
+            });
+        }
         let before = self.bounds();
         self.anchor = Some(clamp_position(texts, start));
         self.focus = Some(clamp_position(texts, end));
@@ -382,8 +484,14 @@ impl SelectionModel {
         self.bounds() != before
     }
 
-    /// Selects every text of the area.
+    /// Selects every text of the area, and every line of its document.
     pub fn select_all(&mut self, texts: &impl SelectionTexts) -> bool {
+        if let Some(document) = texts.document() {
+            self.forget_keys();
+            return self.change_document(texts, &document, None, |model, lines| {
+                model.select_all(lines);
+            });
+        }
         if texts.is_empty() {
             return self.clear();
         }
@@ -397,7 +505,7 @@ impl SelectionModel {
 
     /// Clears the selection.
     pub fn clear(&mut self) -> bool {
-        let had = self.anchor.is_some();
+        let had = self.anchor.is_some() || self.whole.is_some();
         *self = Self::default();
         had
     }
@@ -414,38 +522,26 @@ impl SelectionModel {
         movement: Movement,
         direction: Direction,
     ) -> bool {
-        let (Some(anchor), Some(focus)) = (self.anchor, self.focus) else {
+        if let Some(document) = texts.document() {
+            return self.extend_document(texts, &document, movement, direction);
+        }
+        let Some((anchor, focus)) = self.directed(direction) else {
             return false;
         };
         if anchor.text >= texts.len() || focus.text >= texts.len() {
             return false;
         }
         let before = self.bounds();
-        let (anchor, focus) = if self.granularity == Unit::Character {
-            (anchor, focus)
-        } else {
-            let (start, end) = (anchor.min(focus), anchor.max(focus));
-            match direction {
-                Direction::Backward => (end, start),
-                Direction::Forward => (start, end),
-            }
-        };
         let forward = direction == Direction::Forward;
         let mut goal_x = None;
         let mut upstream = false;
         let to = match movement {
             Movement::Character => step(texts, focus, forward),
             Movement::Word => word_step(texts, focus, forward),
-            Movement::Line => {
-                let caret = caret(texts, focus, self.upstream);
-                let x = self.goal_x.unwrap_or(caret.left().0);
-                goal_x = Some(x);
-                line_step(texts, focus, caret, x, forward)
-            }
-            Movement::LineEdge => {
-                let caret = caret(texts, focus, self.upstream);
-                upstream = forward;
-                line_edge(texts, focus, caret, forward)
+            Movement::Line | Movement::LineEdge => {
+                let to;
+                (to, goal_x, upstream) = self.line_move(texts, focus, movement, forward);
+                to
             }
             Movement::Paragraph => paragraph_step(texts, focus, forward),
             Movement::Document => document_edge(texts, forward),
@@ -458,6 +554,38 @@ impl SelectionModel {
         self.upstream = upstream;
         self.remember(texts);
         self.bounds() != before
+    }
+
+    /// The anchor and the focus a key towards `direction` extends: as they
+    /// are, or a selection of words' or paragraphs' ends so that the one
+    /// `direction` points to moves. `None` without an anchor.
+    fn directed(&self, direction: Direction) -> Option<(TextPosition, TextPosition)> {
+        let (anchor, focus) = (self.anchor?, self.focus?);
+        if self.granularity == Unit::Character {
+            return Some((anchor, focus));
+        }
+        let (start, end) = (anchor.min(focus), anchor.max(focus));
+        Some(match direction {
+            Direction::Backward => (end, start),
+            Direction::Forward => (start, end),
+        })
+    }
+
+    /// Where [`Movement::Line`] or [`Movement::LineEdge`] takes `focus`,
+    /// with the x and the line end the next key goes on from.
+    fn line_move(
+        &self,
+        texts: &impl SelectionTexts,
+        focus: TextPosition,
+        movement: Movement,
+        forward: bool,
+    ) -> (TextPosition, Option<f32>, bool) {
+        let caret = caret(texts, focus, self.upstream);
+        if movement == Movement::LineEdge {
+            return (line_edge(texts, focus, caret, forward), None, forward);
+        }
+        let x = self.goal_x.unwrap_or(caret.left().0);
+        (line_step(texts, focus, caret, x, forward), Some(x), false)
     }
 
     /// The caret at the selection's focus (a box of no width, line high, in
@@ -477,9 +605,19 @@ impl SelectionModel {
     }
 
     /// The texts changed (new content, texts added or gone): positions are
-    /// clamped to what is there, and a selection whose texts are gone is
-    /// cleared. `texts` is the new list.
+    /// clamped to what is there, and a selection whose texts are gone, or
+    /// say something else up to its ends (another message in the same
+    /// view), is cleared. `texts` is the new list.
     pub fn texts_changed(&mut self, texts: &impl SelectionTexts) -> bool {
+        match texts.document() {
+            Some(document) if self.whole.is_some() => {
+                return self.change_document(texts, &document, None, |_, _| {});
+            }
+            // It got its document, or lost it, under the selection.
+            Some(_) => return self.clear(),
+            None if self.whole.is_some() => return self.clear(),
+            None => {}
+        }
         let (Some(mut anchor), Some(mut focus)) = (self.anchor, self.focus) else {
             return false;
         };
@@ -498,6 +636,13 @@ impl SelectionModel {
         ) else {
             return self.clear();
         };
+        let replaced = |i: usize, before: &str| {
+            let now = texts.content(i);
+            !now.starts_with(before) && !before.starts_with(now)
+        };
+        if replaced(a, &self.before[0]) || replaced(f, &self.before[1]) {
+            return self.clear();
+        }
         let moved = a != anchor.text || f != focus.text;
         anchor.text = a;
         focus.text = f;
@@ -526,7 +671,8 @@ impl SelectionModel {
         moved || self.bounds() != before
     }
 
-    /// Records the keys of the texts the selection is in.
+    /// Records the keys of the texts the selection is in, and what they say
+    /// up to its ends.
     fn remember(&mut self, texts: &impl SelectionTexts) {
         let key = |p: Option<TextPosition>| {
             p.filter(|p| p.text < texts.len())
@@ -538,6 +684,13 @@ impl SelectionModel {
             key(self.anchor_unit.map(|u| u.0)),
             key(self.anchor_unit.map(|u| u.1)),
         ];
+        for (before, end) in self.before.iter_mut().zip([self.anchor, self.focus]) {
+            before.clear();
+            if let Some(end) = end.filter(|p| p.text < texts.len()) {
+                let content = texts.content(end.text);
+                before.push_str(&content[..byte_offset(content, end.offset)]);
+            }
+        }
     }
 
     /// Where the selection goes: the end a drag moves (`None` without a
@@ -593,7 +746,13 @@ impl SelectionModel {
     /// paragraphs, two messages; a table's rows stay a line apart); a text taken from its start gets its marker
     /// ([`SelectionTexts::marker`]) before it. An empty text inside the
     /// selection counts as a text, so a blank line stays in the copy.
+    ///
+    /// In a [document](SelectionTexts::document), the lines between the
+    /// ends, mounted or not, a line break between two.
     pub fn text(&self, texts: &impl SelectionTexts) -> String {
+        if let Some(text) = self.document_text(texts) {
+            return text;
+        }
         let rows = self.rows(texts, |i, range, marker| {
             let mut part = String::new();
             if let Some(marker) = marker {
@@ -623,10 +782,14 @@ impl SelectionModel {
     /// in `<p>`s of their own and the others a `<br>` apart. `None` when
     /// nothing selected is bold, italic or a link (a plain copy stays
     /// plain text), or no selected text has runs
-    /// ([`SelectionTexts::attributed`]). Hidden: only the platforms' copy
-    /// reads it so far.
+    /// ([`SelectionTexts::attributed`]), or part of the selection is in
+    /// lines of a [document](SelectionTexts::document) that are not
+    /// mounted. Hidden: only the platforms' copy reads it so far.
     #[doc(hidden)]
     pub fn html(&self, texts: &impl SelectionTexts) -> Option<String> {
+        if !self.shows_all(texts) {
+            return None;
+        }
         let mut formatted = false;
         let rows = self.rows(texts, |i, range, marker| {
             let mut part = String::new();
@@ -732,6 +895,9 @@ impl SelectionModel {
     /// [`Self::text`] gives once everything is selected), in UTF-16 code
     /// units: what maps it back to the document the texts show.
     pub fn start_offset(&self, texts: &impl SelectionTexts) -> u32 {
+        if let Some(start) = self.document_start(texts) {
+            return start;
+        }
         self.bounds()
             .map_or(0, |(start, _)| copy_offset(texts, start))
     }
@@ -1225,6 +1391,44 @@ impl KeptRows {
     }
 }
 
+/// The color a selection's highlight is drawn in, from `selectionColor`
+/// (or the platform's accent where it sets none). A color with an alpha of
+/// its own, any alpha below 1, is the highlight as the app wrote it
+/// (`selection:bg-primary/20`, as CSS's `::selection` draws it); only a
+/// fully opaque one is a tint, drawn at `tint` (each platform's system
+/// highlight: about 30% on the desktops), so an accent that also colors the
+/// handles and the caret keeps the text behind it readable. The line is
+/// exact, as WebKit draws `::selection`: a threshold would turn an alpha the
+/// app chose into another. Every platform that draws the highlight itself
+/// follows this, so one color looks the same everywhere; apps do not call
+/// it.
+#[doc(hidden)]
+pub fn highlight_color(color: Color, tint: Percentage) -> Color {
+    if color.0 & 0xff == 0xff {
+        color.with_alpha(tint.0)
+    } else {
+        color
+    }
+}
+
+/// The color a selection's handles (on the phones) are drawn in, from
+/// `selectionColor` (or the platform's accent): the color made opaque.
+/// A translucent color is the highlight as written ([`highlight_color`]),
+/// but a handle is a control the finger has to find, as solid as the
+/// system's own, so `selection:bg-primary/20` gives primary handles. A
+/// transparent color stays transparent: apps set one to show no selection
+/// of the platform's (a code field that draws its own), and the handles
+/// go with the highlight. Every platform that colors the handles follows
+/// this; apps do not call it.
+#[doc(hidden)]
+pub fn handle_color(color: Color) -> Color {
+    if color.0 & 0xff == 0 {
+        color
+    } else {
+        Color(color.0 | 0xff)
+    }
+}
+
 /// How far a selection drag scrolls a scroll view per 16 ms tick (points,
 /// negative toward its start) with the pointer `at` along the view's axis
 /// (its coordinates; `extent` long), 0 away from the edges. It starts
@@ -1271,7 +1475,20 @@ fn hit(texts: &impl SelectionTexts, point: Point<Points>) -> Option<TextPosition
             point.x.clamp(frame.left(), frame.right().max(frame.left())),
             point.y.clamp(frame.top(), frame.bottom().max(frame.top())),
         );
-        clamp_position(texts, TextPosition::new(i, texts.offset_at(i, clamped)))
+        let pos = clamp_position(texts, TextPosition::new(i, texts.offset_at(i, clamped)));
+        // A text the next one continues (a long line's wrapped part) ends in
+        // the whitespace it wrapped at, which the platforms leave out of its
+        // box (it hangs past the edge, as a browser's does): past the box's
+        // end that whitespace is taken too, as on any line, so the selection
+        // runs up to the next part with nothing left out between them.
+        if point.x > frame.right() && continues(texts, i + 1) {
+            let content = texts.content(i);
+            let rest = &content[byte_offset(content, pos.offset)..];
+            if !rest.is_empty() && rest.chars().all(|c| c.is_whitespace() && c != '\n') {
+                return TextPosition::new(i, utf16_len(content));
+            }
+        }
+        pos
     };
     let end_of = |i: usize| TextPosition::new(i, utf16_len(texts.content(i)));
     let start_of = |i: usize| TextPosition::new(i, 0);
@@ -1768,6 +1985,9 @@ fn step(texts: &impl SelectionTexts, pos: TextPosition, forward: bool) -> TextPo
 /// The character after `pos` (`forward`) or before it, and the position on
 /// its other side: a line break between two texts unless the second
 /// continues the first. `None` at the end or the start of the texts.
+/// [`word_step`]'s walk before it carried its byte index; the tests
+/// check the walk against it.
+#[cfg(test)]
 fn char_beside(
     texts: &impl SelectionTexts,
     pos: TextPosition,
@@ -1813,26 +2033,93 @@ fn char_beside(
 /// one before it, over the spaces, punctuation and line breaks between: a
 /// run of letters, digits and `_`, or one ideograph or kana.
 fn word_step(texts: &impl SelectionTexts, pos: TextPosition, forward: bool) -> TextPosition {
-    let is_word = |c: char| CharKind::of(c) == CharKind::Word;
-    let mut at = pos;
-    while let Some((c, next)) = char_beside(texts, at, forward) {
-        if is_word(c) || is_spaceless_script(c) {
+    let is_letter = |c: char| CharKind::of(c) == CharKind::Word;
+    // `c`, passed from `at` to `next`, is part of a word.
+    let is_word = |at: Walk, c: char, next: Walk| {
+        is_letter(c)
+            || is_apostrophe(c)
+                && at
+                    .beside(texts, !forward)
+                    .is_some_and(|(c, _)| is_letter(c))
+                && next
+                    .beside(texts, forward)
+                    .is_some_and(|(c, _)| is_letter(c))
+    };
+    // The walk carries its byte index along, so each step costs the
+    // character it passes, not a scan of the text from its start.
+    let mut at = Walk::new(texts, pos);
+    while let Some((c, next)) = at.beside(texts, forward) {
+        if is_word(at, c, next) || is_spaceless_script(c) {
             break;
         }
         at = next;
     }
-    if let Some((c, next)) = char_beside(texts, at, forward)
+    if let Some((c, next)) = at.beside(texts, forward)
         && is_spaceless_script(c)
     {
-        return next;
+        return next.pos;
     }
-    while let Some((c, next)) = char_beside(texts, at, forward) {
-        if !is_word(c) {
+    while let Some((c, next)) = at.beside(texts, forward) {
+        if !is_word(at, c, next) {
             break;
         }
         at = next;
     }
-    at
+    at.pos
+}
+
+/// A position with its text's UTF-8 index, for walking character by
+/// character: [`char_beside`] without finding the index again each step.
+#[derive(Clone, Copy)]
+struct Walk {
+    pos: TextPosition,
+    byte: usize,
+}
+
+impl Walk {
+    fn new(texts: &impl SelectionTexts, pos: TextPosition) -> Self {
+        let byte = byte_offset(texts.content(pos.text), pos.offset);
+        Walk { pos, byte }
+    }
+
+    /// As [`char_beside`].
+    fn beside(self, texts: &impl SelectionTexts, forward: bool) -> Option<(char, Walk)> {
+        let content = texts.content(self.pos.text);
+        let c = if forward {
+            content[self.byte..].chars().next()
+        } else {
+            content[..self.byte].chars().next_back()
+        };
+        if let Some(c) = c {
+            let width = c.len_utf16() as u32;
+            let (offset, byte) = if forward {
+                (self.pos.offset + width, self.byte + c.len_utf8())
+            } else {
+                (self.pos.offset - width, self.byte - c.len_utf8())
+            };
+            let pos = TextPosition::new(self.pos.text, offset);
+            return Some((c, Walk { pos, byte }));
+        }
+        let to = if forward {
+            (self.pos.text + 1 < texts.len()).then(|| Walk {
+                pos: TextPosition::new(self.pos.text + 1, 0),
+                byte: 0,
+            })?
+        } else {
+            let i = self.pos.text.checked_sub(1)?;
+            let content = texts.content(i);
+            Walk {
+                pos: TextPosition::new(i, utf16_len(content)),
+                byte: content.len(),
+            }
+        };
+        let joined = continues(texts, if forward { to.pos.text } else { self.pos.text });
+        if joined {
+            to.beside(texts, forward)
+        } else {
+            Some(('\n', to))
+        }
+    }
 }
 
 /// The caret at `pos` (a box of no width, line high, in the texts'
@@ -1984,7 +2271,8 @@ enum CharKind {
     /// Spaces and tabs: a run is one unit.
     Space,
     /// A line break, punctuation, an emoji, a CJK ideograph or kana: each
-    /// is a unit of its own.
+    /// is a unit of its own (CJK: unless the platform's segmenter finds a
+    /// word, `crate::words`).
     Single,
 }
 
@@ -2004,18 +2292,28 @@ impl CharKind {
     }
 }
 
+/// An apostrophe, typed or typographic: part of the word between two of its
+/// characters (`don't`, `l’eau`), a quotation mark elsewhere.
+fn is_apostrophe(c: char) -> bool {
+    matches!(c, '\'' | '\u{2019}')
+}
+
+/// The kind of character `i` of `chars`: [`CharKind::of`] it, but an
+/// apostrophe inside a word is of the word.
+fn kind_at(chars: &[(u32, char)], i: usize) -> CharKind {
+    let letter = |c: Option<&(u32, char)>| c.is_some_and(|c| CharKind::of(c.1) == CharKind::Word);
+    if is_apostrophe(chars[i].1) && i > 0 && letter(chars.get(i - 1)) && letter(chars.get(i + 1)) {
+        CharKind::Word
+    } else {
+        CharKind::of(chars[i].1)
+    }
+}
+
 /// Characters of scripts written without spaces between words (CJK
-/// ideographs, kana): each one is a word.
+/// ideographs, kana): each one is a word, unless the platform's segmenter
+/// finds a longer one (`crate::words`).
 fn is_spaceless_script(c: char) -> bool {
-    matches!(c,
-        '\u{3040}'..='\u{30FF}'     // Hiragana, Katakana
-        | '\u{31F0}'..='\u{31FF}'   // Katakana phonetic extensions
-        | '\u{3400}'..='\u{4DBF}'   // CJK extension A
-        | '\u{4E00}'..='\u{9FFF}'   // CJK unified ideographs
-        | '\u{F900}'..='\u{FAFF}'   // CJK compatibility ideographs
-        | '\u{FF66}'..='\u{FF9F}'   // Half-width Katakana
-        | '\u{20000}'..='\u{3FFFF}' // CJK extensions B and on
-    )
+    crate::words::is_spaceless(c)
 }
 
 /// Combining marks that belong to the word before them (accents written
@@ -2064,18 +2362,34 @@ fn word_range(text: &str, offset: u32, tokens: bool) -> Range<u32> {
         let end = chars[last].0 + chars[last].1.len_utf16() as u32;
         return chars[first].0..end;
     }
-    let kind = CharKind::of(chars[index].1);
+    // Chinese or Japanese: the platform's dictionary word there, if any.
+    if is_spaceless_script(chars[index].1) {
+        let at = text.char_indices().nth(index).map_or(0, |(i, _)| i);
+        if let Some(word) = crate::words::spaceless_word_at(text, at) {
+            let start = utf16_len(&text[..word.start]);
+            return start..start + utf16_len(&text[word]);
+        }
+    }
+    let kind = kind_at(&chars, index);
     let (mut first, mut last) = (index, index);
     if kind != CharKind::Single {
-        while first > 0 && CharKind::of(chars[first - 1].1) == kind {
+        while first > 0 && kind_at(&chars, first - 1) == kind {
             first -= 1;
         }
-        while last + 1 < chars.len() && CharKind::of(chars[last + 1].1) == kind {
+        while last + 1 < chars.len() && kind_at(&chars, last + 1) == kind {
             last += 1;
         }
     }
-    let end = chars[last].0 + chars[last].1.len_utf16() as u32;
-    chars[first].0..end
+    let (start, end) = (
+        chars[first].0,
+        chars[last].0 + chars[last].1.len_utf16() as u32,
+    );
+    // A word never ends inside a cluster: an emoji with a skin tone, a flag
+    // or a joined family is one emoji, not its parts.
+    let stops = caret_stops(text);
+    let before = stops.partition_point(|&s| s <= start) - 1;
+    let after = stops.partition_point(|&s| s < end);
+    stops[before]..stops.get(after).copied().unwrap_or(end)
 }
 
 /// Punctuation that joins the words on both sides of it into one: a
@@ -2114,7 +2428,7 @@ fn token_at(chars: &[(u32, char)], index: usize) -> Option<(usize, usize)> {
 
 /// `token_at`'s token, with the query's punctuation joining (`query`) or not.
 fn grow_token(chars: &[(u32, char)], index: usize, query: bool) -> Option<(usize, usize)> {
-    let word = |i: usize| CharKind::of(chars[i].1) == CharKind::Word;
+    let word = |i: usize| kind_at(chars, i) == CharKind::Word;
     let joiner = |i: usize| is_joiner(chars[i].1, query);
     let n = chars.len();
     // A word of the token to grow from.
@@ -2223,6 +2537,217 @@ fn clamp_position(texts: &impl SelectionTexts, pos: TextPosition) -> TextPositio
 mod tests {
     use super::*;
     use crate::geometry::{bounds, point, px, size};
+
+    #[test]
+    fn a_translucent_selection_color_is_the_highlight_as_written() {
+        let tint = crate::geometry::percentage(0.3);
+        // `selection:bg-primary/20`: the app chose the highlight's alpha.
+        assert_eq!(
+            highlight_color(Color(0x2563_eb33), tint),
+            Color(0x2563_eb33)
+        );
+        assert_eq!(
+            highlight_color(Color(0x2563_ebfe), tint),
+            Color(0x2563_ebfe)
+        );
+        // `selection:bg-transparent` hides the highlight, as in CSS.
+        assert_eq!(
+            highlight_color(Color(0x2563_eb00), tint),
+            Color(0x2563_eb00)
+        );
+        // An opaque color (an accent, the platform's default) is a tint.
+        assert_eq!(
+            highlight_color(Color(0x2563_ebff), tint),
+            Color(0x2563_eb4d)
+        );
+        assert_eq!(
+            highlight_color(Color(0x2563_ebff), crate::geometry::percentage(0.2)),
+            Color(0x2563_eb33)
+        );
+    }
+
+    /// The handles are as solid as the system's, whatever alpha the
+    /// highlight has, but stay hidden with a transparent one.
+    #[test]
+    fn a_selections_handles_are_its_color_made_opaque() {
+        assert_eq!(handle_color(Color(0x2563_eb33)), Color(0x2563_ebff));
+        assert_eq!(handle_color(Color(0x2563_eb01)), Color(0x2563_ebff));
+        assert_eq!(handle_color(Color(0x2563_ebff)), Color(0x2563_ebff));
+        // `selection:bg-transparent` (a code field drawing its own) hides them.
+        assert_eq!(handle_color(Color(0x2563_eb00)), Color(0x2563_eb00));
+    }
+
+    /// An apostrophe between two letters is in the word, for a double click,
+    /// a long press and a step by words; one at a word's edge quotes it.
+    #[test]
+    fn an_apostrophe_inside_a_word_is_part_of_it() {
+        for text in ["I don't know", "I don\u{2019}t know"] {
+            for tokens in [false, true] {
+                for at in 2..7 {
+                    assert_eq!(word_range(text, at, tokens), 2..7, "{text} at {at}");
+                }
+            }
+            let texts = Fake(vec![(
+                text.to_owned(),
+                bounds(point(px(0.0), px(0.0)), size(px(100.0), px(20.0))),
+            )]);
+            let step = |at, forward| word_step(&texts, TextPosition::new(0, at), forward).offset;
+            for at in 1..7 {
+                assert_eq!(step(at, true), 7, "{text} from {at}");
+            }
+            for at in 3..8 {
+                assert_eq!(step(at, false), 2, "{text} back from {at}");
+            }
+        }
+        for tokens in [false, true] {
+            assert_eq!(word_range("'quoted' word", 1, tokens), 1..7);
+            assert_eq!(word_range("'quoted' word", 0, tokens), 0..1);
+            assert_eq!(word_range("'quoted' word", 7, tokens), 7..8);
+            assert_eq!(word_range("the dogs' bowl", 5, tokens), 4..8);
+            assert_eq!(word_range("''", 1, tokens), 1..2);
+        }
+        assert_eq!(word_range("rock'n'roll", 5, false), 0..11);
+        assert_eq!(word_range("mother-in-law's", 0, true), 0..15);
+    }
+
+    /// [`word_step`] as it was, finding each character from its text's
+    /// start: the reference the walk must agree with.
+    fn word_step_by_scan(
+        texts: &impl SelectionTexts,
+        pos: TextPosition,
+        forward: bool,
+    ) -> TextPosition {
+        let is_word = |c: char| CharKind::of(c) == CharKind::Word;
+        let mut at = pos;
+        while let Some((c, next)) = char_beside(texts, at, forward) {
+            if is_word(c) || is_spaceless_script(c) {
+                break;
+            }
+            at = next;
+        }
+        if let Some((c, next)) = char_beside(texts, at, forward)
+            && is_spaceless_script(c)
+        {
+            return next;
+        }
+        while let Some((c, next)) = char_beside(texts, at, forward) {
+            if !is_word(c) {
+                break;
+            }
+            at = next;
+        }
+        at
+    }
+
+    /// Mixed scripts, surrogate pairs, punctuation and line breaks over
+    /// texts that join and texts that do not.
+    fn word_texts() -> Fake {
+        let parts = [
+            "hello",
+            " ",
+            "wörld",
+            ", ",
+            "日本語",
+            "😀😀",
+            "foo_bar",
+            "\n",
+            "  ",
+            "a1",
+            "—",
+            "かな",
+            "x",
+            "\u{fffc}",
+            "end.",
+        ];
+        let mut seed = 7u32;
+        let mut texts = Vec::new();
+        for _ in 0..6 {
+            let mut text = String::new();
+            for _ in 0..40 {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                text.push_str(parts[(seed >> 16) as usize % parts.len()]);
+            }
+            texts.push(text);
+        }
+        texts.push(String::new());
+        Fake(
+            texts
+                .into_iter()
+                .map(|t| {
+                    (
+                        t,
+                        bounds(point(px(0.0), px(0.0)), size(px(100.0), px(20.0))),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    /// Word movement walks with its byte index; it lands where finding
+    /// each character from the text's start did, from every caret stop.
+    #[test]
+    fn word_steps_agree_with_scanning_each_character() {
+        let texts = word_texts();
+        for i in 0..texts.len() {
+            let content = texts.content(i);
+            let stops: Vec<u32> = std::iter::once(0)
+                .chain(content.chars().scan(0u32, |at, c| {
+                    *at += c.len_utf16() as u32;
+                    Some(*at)
+                }))
+                .collect();
+            for &offset in &stops {
+                let pos = TextPosition::new(i, offset);
+                for forward in [true, false] {
+                    assert_eq!(
+                        word_step(&texts, pos, forward),
+                        word_step_by_scan(&texts, pos, forward),
+                        "text {i} offset {offset} forward {forward}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Times a word step across a 10k-character text, the walk against
+    /// the scan: `cargo test -p nsh-core --release word_step_timing --
+    /// --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn word_step_timing() {
+        let frame = bounds(point(px(0.0), px(0.0)), size(px(100.0), px(20.0)));
+        for (name, word, gap) in [
+            ("ascii", "word", " "),
+            ("ascii punct", "w", " -- ,, .. ;; !! "),
+            ("cjk+latin", "naïve", "。 "),
+        ] {
+            let mut text = String::new();
+            while text.chars().count() < 10_000 {
+                text.push_str(word);
+                text.push_str(gap);
+            }
+            let texts = Fake(vec![(text.clone(), frame)]);
+            let len = utf16_len(&text);
+            let run = |f: &dyn Fn(TextPosition) -> TextPosition| {
+                let start = std::time::Instant::now();
+                let mut steps = 0u32;
+                let mut pos = TextPosition::new(0, 0);
+                while pos.offset < len {
+                    pos = f(pos);
+                    steps += 1;
+                }
+                (start.elapsed(), steps)
+            };
+            let (walk, steps) = run(&|p| word_step(&texts, p, true));
+            let (scan, scan_steps) = run(&|p| word_step_by_scan(&texts, p, true));
+            assert_eq!(steps, scan_steps);
+            println!(
+                "{name}: {steps} word steps over {len} units; per step walk {:?}, scan {:?}",
+                walk / steps,
+                scan / steps
+            );
+        }
+    }
 
     /// Texts set in a monospace font: each character is 8pt wide, lines
     /// break at '\n' and are 20pt high.
@@ -2765,6 +3290,35 @@ mod tests {
         assert_eq!(word_range("", 0, false), 0..0);
     }
 
+    #[test]
+    fn a_word_takes_a_whole_emoji_cluster() {
+        // A skin tone, a joined family, a flag and an emoji presentation
+        // are each one emoji: a double click takes all of it.
+        for emoji in [
+            "👍🏽",
+            "👨\u{200D}👩\u{200D}👧",
+            "🇺🇸",
+            "❤\u{FE0F}",
+            "#\u{FE0F}\u{20E3}",
+        ] {
+            let text = format!("a {emoji} b");
+            let len = utf16_len(emoji);
+            for skip in 0..len {
+                assert_eq!(
+                    word_range(&text, 2 + skip, false),
+                    2..2 + len,
+                    "{emoji:?} at {skip}"
+                );
+            }
+            // The end of the line takes the emoji before it whole.
+            let text = format!("a {emoji}");
+            assert_eq!(word_range(&text, 2 + len, false), 2..2 + len, "{emoji:?}");
+        }
+        // Two flags side by side stay two.
+        assert_eq!(word_range("🇺🇸🇬🇧", 0, false), 0..4);
+        assert_eq!(word_range("🇺🇸🇬🇧", 4, false), 4..8);
+    }
+
     /// The word `word_range` finds at each `at` of `text` (the first
     /// occurrence of `at`, then `skip` characters into it).
     fn word_at(text: &str, at: &str, skip: usize) -> String {
@@ -2820,7 +3374,7 @@ mod tests {
         assert_eq!(word_at("so -- then", "--", 0), "-");
         // Prose and CJK as before.
         assert_eq!(word_at("the quick brown fox", "quick", 2), "quick");
-        assert_eq!(word_at("it's here", "it", 0), "it");
+        assert_eq!(word_at("it's here", "it", 0), "it's");
         assert_eq!(word_at("中文demo-app.pages.dev。", "中", 0), "中");
         assert_eq!(
             word_at("中文demo-app.pages.dev。", "app", 0),
@@ -2908,6 +3462,26 @@ mod tests {
         assert!(model.texts_changed(&fewer));
         assert_eq!(model.bounds(), None);
         assert!(!model.texts_changed(&fewer));
+    }
+
+    #[test]
+    fn other_text_in_the_same_view_clears_the_selection() {
+        let select = |texts: &Fake| {
+            let mut model = SelectionModel::new();
+            model.press(texts, at(16.0, 5.0), 1, false);
+            model.drag(texts, at(48.0, 5.0));
+            assert_eq!(model.text(texts), "llo ");
+            model
+        };
+        let one = |text| Fake::new(&[(text, (0.0, 0.0, 200.0, 20.0))]);
+        let mut model = select(&one("Hello world"));
+        // Text streamed in after it, or changed there, leaves it be.
+        assert!(!model.texts_changed(&one("Hello world, and more")));
+        assert!(!model.texts_changed(&one("Hello there")));
+        assert_eq!(model.bounds(), Some((pos(0, 2), pos(0, 6))));
+        // Another message shown in the same view.
+        assert!(model.texts_changed(&one("Good morning")));
+        assert_eq!(model.bounds(), None);
     }
 
     /// Texts with keys of their own, as backends give them (their nodes).
@@ -3083,6 +3657,40 @@ mod tests {
         fn continues(&self, i: usize) -> bool {
             self.1[i]
         }
+    }
+
+    /// A wrapped part that ends in the space it wrapped at: the platforms
+    /// measure it without that space (it hangs past the box), so a drag
+    /// past the box's end takes the space too, and a copy across the wrap
+    /// keeps it (#6110).
+    #[test]
+    fn a_drag_past_a_wrapped_part_takes_the_space_it_wrapped_at() {
+        // `time zone ` is 10 characters, its box 9 wide (8pt each).
+        let texts = Wrapped(
+            Fake::new(&[
+                ("time zone ", (0.0, 0.0, 72.0, 20.0)),
+                ("DEFAULT now()", (0.0, 20.0, 104.0, 20.0)),
+            ]),
+            vec![false, true],
+        );
+        let mut model = SelectionModel::new();
+        model.press(&texts, at(8.0, 5.0), 1, false);
+        model.drag(&texts, at(150.0, 5.0));
+        assert_eq!(model.focus(), Some(pos(0, 10)));
+        assert_eq!(model.ranges(&texts), vec![(0, 1..10)]);
+        assert_eq!(model.text(&texts), "ime zone ");
+        // On into the next part: the line as written.
+        model.drag(&texts, at(56.0, 25.0));
+        assert_eq!(model.text(&texts), "ime zone DEFAULT");
+        // A text no part continues keeps its box's end.
+        let alone = Wrapped(
+            Fake::new(&[("time zone ", (0.0, 0.0, 72.0, 20.0))]),
+            vec![false],
+        );
+        let mut model = SelectionModel::new();
+        model.press(&alone, at(8.0, 5.0), 1, false);
+        model.drag(&alone, at(150.0, 5.0));
+        assert_eq!(model.focus(), Some(pos(0, 9)));
     }
 
     /// `first line` alone, then `a long li` + `ne wrapped` (one line in two

@@ -62,6 +62,16 @@ impl Wake for TaskWaker {
 
 /// What a component or a task asks of the platform, applied by the core.
 pub(crate) enum Action {
+    /// About a frame of a drag and drop (its session): `core/drag.rs`.
+    DragTick(u64),
+    /// A drop destination's JS `canDrop` answered for a drag (its
+    /// session): whether it takes the value.
+    DropAnswer {
+        session: u64,
+        target: NodeId,
+        ask: u32,
+        takes: bool,
+    },
     Command(NodeId, Command),
     /// The keyboard focus back to node `to` as `from` closes, unless the
     /// commit it goes out with moves it anywhere out of `from`
@@ -158,6 +168,8 @@ pub(crate) enum Action {
     ),
     /// A notification's request ([`crate::notifications`]).
     Notification(NotificationAction),
+    /// A media session update ([`crate::media_session`]).
+    MediaSession(MediaSessionRequest),
     /// Reads whether the app launches at login (`None`) or turns it on
     /// (`Some(true)`) or off; whether it is on after it, or why it could
     /// not be read or changed, resolves the slot.
@@ -187,6 +199,9 @@ pub(crate) enum Action {
     /// ([`crate::single_instance::SecondInstance`]) resolves the slot, those
     /// that came before first.
     NextSecondInstance(AnswerSlot<crate::single_instance::SecondInstance>),
+    /// The next text another app shared to the app ([`crate::share_text`])
+    /// resolves the slot, those that came before first.
+    NextOpenText(AnswerSlot<crate::share_text::SharedText>),
     /// The next address move the app did not make
     /// ([`crate::url_scheme::AppUrlChange`]) resolves the slot.
     NextAppUrlChange(AnswerSlot<crate::url_scheme::AppUrlChange>),
@@ -260,6 +275,9 @@ pub(crate) enum Action {
     /// Shows the app in a language whatever the user's (`None`: the
     /// user's again).
     Locale(Option<crate::platform::Locale>),
+    /// Shows the app's text at a size of its own whatever the user's
+    /// (`None`: the user's again).
+    FontScale(Option<f32>),
     /// Draws the scroll views' bars with the built-in bar the source makes
     /// of the theme, or (no theme) with the platform's indicator.
     BuiltInScrollbars(super::ScrollbarSource, Option<super::AnyValue>),
@@ -295,7 +313,7 @@ pub(crate) enum Action {
     /// Hovers what a pointer at the event's page position would inside
     /// the node, with the layout of the last commit; `None`: the pointer
     /// left.
-    HoverAt(NodeId, Option<crate::MouseEvent>),
+    HoverAt(NodeId, Option<crate::MouseEvent>, AnswerSlot<crate::Cursor>),
 }
 
 /// What a sound or a player asks of the core ([`Action::Audio`]).
@@ -336,13 +354,34 @@ pub(crate) enum NotificationAction {
     NextPress(AnswerSlot<String>),
 }
 
+/// What the app asks of the system's media controls ([`Action::MediaSession`]).
+pub(crate) enum MediaSessionRequest {
+    /// Sets or clears track metadata.
+    SetMetadata(Option<crate::media_session::MediaMetadata>),
+    /// Sets the playback state.
+    SetPlaybackState(crate::media_session::MediaSessionPlaybackState),
+    /// Sets or clears a transport action handler.
+    SetAction {
+        action: crate::media_session::MediaSessionAction,
+        id: u64,
+        handler: Option<Rc<dyn Fn()>>,
+    },
+    /// Clears `action` only when its current registration id is `id`.
+    ClearActionIf {
+        action: crate::media_session::MediaSessionAction,
+        id: u64,
+    },
+}
+
 /// A request on local paths waiting for the platform's answer
 /// ([`Action::FileRequest`]).
 pub(crate) enum FileAnswer {
-    /// The paths picked in the open dialog, none when cancelled.
-    OpenDialog(AnswerSlot<Result<Option<Vec<std::path::PathBuf>>, String>>),
-    /// The path chosen in the save dialog, none when cancelled.
-    SaveDialog(AnswerSlot<Result<Option<std::path::PathBuf>, String>>),
+    /// One path picked in a dialog (`open_file`, `open_folder`, `save_file`),
+    /// `None` when cancelled.
+    SinglePath(AnswerSlot<Result<Option<std::path::PathBuf>, String>>),
+    /// Paths picked in a multi-select open dialog (`open_files`,
+    /// `open_folders`), empty when cancelled.
+    MultiplePaths(AnswerSlot<Result<Vec<std::path::PathBuf>, String>>),
     /// The path opened or showed in the file manager, or why not.
     Done(AnswerSlot<Result<(), String>>),
     /// Where the trashed item went, or why it was not.
@@ -354,13 +393,13 @@ impl FileAnswer {
     /// `error`.
     pub(crate) fn deliver(self, mut paths: Vec<std::path::PathBuf>, error: Option<String>) {
         match self {
-            FileAnswer::OpenDialog(slot) => slot.borrow_mut().deliver(match error {
-                Some(error) => Err(error),
-                None => Ok((!paths.is_empty()).then_some(paths)),
-            }),
-            FileAnswer::SaveDialog(slot) => slot.borrow_mut().deliver(match error {
+            FileAnswer::SinglePath(slot) => slot.borrow_mut().deliver(match error {
                 Some(error) => Err(error),
                 None => Ok((!paths.is_empty()).then(|| paths.swap_remove(0))),
+            }),
+            FileAnswer::MultiplePaths(slot) => slot.borrow_mut().deliver(match error {
+                Some(error) => Err(error),
+                None => Ok(paths),
             }),
             FileAnswer::Done(slot) => slot.borrow_mut().deliver(match error {
                 Some(error) => Err(error),
@@ -511,6 +550,16 @@ struct Inner {
     failures: Vec<(NodeId, String)>,
 }
 
+/// How an executor obtains its tokio runtime: unset, already initialized,
+/// or initialized lazily on first task poll or blocking call.
+#[derive(Default)]
+enum TaskRuntime {
+    #[default]
+    None,
+    Handle(Handle),
+    Lazy(Box<dyn FnOnce() -> Handle>),
+}
+
 /// The executor of one core's component tasks.
 #[derive(Default)]
 pub(crate) struct Executor {
@@ -519,7 +568,7 @@ pub(crate) struct Executor {
     /// The task being polled.
     current: std::cell::Cell<Option<u64>>,
     /// The runtime tasks are polled in the context of.
-    runtime: RefCell<Option<Handle>>,
+    runtime: RefCell<TaskRuntime>,
     /// Native animation nodes and animations made so far (their ids are
     /// odd: JS's are even).
     animation_ids: std::cell::Cell<u32>,
@@ -725,13 +774,30 @@ impl Executor {
     }
 
     pub(crate) fn set_runtime(&self, runtime: Handle) {
-        *self.runtime.borrow_mut() = Some(runtime);
+        *self.runtime.borrow_mut() = TaskRuntime::Handle(runtime);
     }
 
-    /// The runtime tasks are polled in the context of, if one is set.
-    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_lazy_runtime(&self, init: impl FnOnce() -> Handle + 'static) {
+        *self.runtime.borrow_mut() = TaskRuntime::Lazy(Box::new(init));
+    }
+
+    /// The runtime tasks are polled in the context of, initializing a lazy
+    /// runtime on first use.
     pub(crate) fn runtime(&self) -> Option<Handle> {
-        self.runtime.borrow().clone()
+        let init = {
+            let mut slot = self.runtime.borrow_mut();
+            match &*slot {
+                TaskRuntime::None => return None,
+                TaskRuntime::Handle(handle) => return Some(handle.clone()),
+                TaskRuntime::Lazy(_) => match std::mem::replace(&mut *slot, TaskRuntime::None) {
+                    TaskRuntime::Lazy(init) => init,
+                    _ => unreachable!(),
+                },
+            }
+        };
+        let handle = init();
+        *self.runtime.borrow_mut() = TaskRuntime::Handle(handle.clone());
+        Some(handle)
     }
 
     pub(crate) fn set_notify(&self, notify: Notify) {
@@ -776,7 +842,7 @@ impl Executor {
         ids.sort_unstable();
         ids.dedup();
         // tokio's timers, IO and `spawn` find their runtime here.
-        let runtime = self.runtime.borrow().clone();
+        let runtime = self.runtime();
         let _context = runtime.as_ref().map(Handle::enter);
         for id in ids {
             let future = match self.inner.borrow_mut().tasks.get_mut(&id) {
@@ -1095,14 +1161,17 @@ pub(crate) fn act_after(
 ) -> Task<()> {
     let weak = Rc::downgrade(executor);
     let acting = weak.clone();
-    // From now, not from when the task is first polled.
-    let at = crate::time::now() + delay;
+    // From now, not from when the task is first polled. A duration no
+    // instant of this platform can hold never comes due.
+    let at = crate::time::now().checked_add(delay);
     let id = executor.spawn(
         host,
         Box::pin(async move {
-            super::timer_until(at).await;
-            if let Some(executor) = acting.upgrade() {
-                executor.act(action);
+            if let Some(at) = at {
+                super::timer_until(at).await;
+                if let Some(executor) = acting.upgrade() {
+                    executor.act(action);
+                }
             }
         }),
     );
@@ -1167,6 +1236,66 @@ impl<T> Task<T> {
         TaskHandle {
             executor: self.executor.clone(),
             id: self.id,
+        }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use super::*;
+
+    #[test]
+    fn lazy_runtime_initializes_only_when_first_needed() {
+        let executor = Rc::new(Executor::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("test runtime");
+        let handle = rt.handle().clone();
+        let calls_for_init = calls.clone();
+        executor.set_lazy_runtime(move || {
+            calls_for_init.fetch_add(1, Ordering::SeqCst);
+            handle
+        });
+
+        // Polling with no ready tasks must not construct the runtime.
+        assert!(!executor.poll_ready());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Spawning and polling a task initializes the runtime once and enters it.
+        let entered = Rc::new(std::cell::Cell::new(false));
+        let entered_task = entered.clone();
+        let _task = spawn_future(&executor, async move {
+            entered_task.set(tokio::runtime::Handle::try_current().is_ok());
+        });
+        assert!(executor.poll_ready());
+        assert!(entered.get());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Subsequent lookups reuse the cached handle.
+        assert!(executor.runtime().is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn act_after_an_unrepresentable_deadline_does_not_panic_or_fire() {
+        let executor = Rc::new(Executor::default());
+        for delay in [
+            Duration::MAX,
+            Duration::try_from_secs_f64(1e22 / 1000.0).unwrap(),
+        ] {
+            let task = act_after(&executor, 0, delay, Action::SharedSettled(1));
+            assert!(executor.poll_ready(), "delay={delay:?}");
+            assert!(executor.take_actions().is_empty(), "delay={delay:?}");
+            if delay == Duration::MAX {
+                assert_eq!(executor.next_timer(), None);
+            }
+            drop(task);
         }
     }
 }

@@ -278,7 +278,16 @@ bindings, and pushes `Op`s into a queue the core applies, exactly as JS's ops ar
    and applies the ops it queued.
 2. Events for its nodes go to the closures registered for them (the core's routing of odd ids stays); a closure writes
    signals; the graph runs the dependent bindings in one batch; their ops are applied before the commit.
-3. A prop from JS writes the prop's signal in the same way.
+3. A prop from JS writes the prop's signal in the same way. The adjacent Rust-prop ops of one node within one sync run are
+   written in one batch (`Core::apply_run`): the effects they queue run in one pass at the end, each once, with the props
+   of that batch set. A getter that creates another component between two writes splits the batch. The JS host, and the browser's (`web/browser/components.js`, ops 210 and 211), mark where an
+   update's props begin and end, so the props of two updates are never one batch, and two writes of one prop, one per
+   update, each reach the component. A prop that fails keeps its old value, and the others still apply. An effect
+   that writes a signal another effect reads runs that reader in the round after the effects the run queued, not before
+   the next prop is set, so the order of the events a component emits from such effects can differ from one prop at a
+   time. A call of the component's methods ends the run, so it acts on what the props before it wrote. A method called in
+   a `batch(fn)` of the app's own promises nothing about the writes before it: set what the method must act on as a
+   prop of the component.
 4. Releasing the host disposes the component's owner: its bindings, its tasks and timers, its back listeners and its
    child components.
 
@@ -382,7 +391,7 @@ One step per PR, each green on its own. The old API is gone at the end; there is
 2. **The Rust runtime and view layer.** `Graph<RustHost>`, signals, owners, `Reactive<T>` setters, `If` / `Each` /
    `dynamic`, the op-emitting view layer, context, environment and theme signals, tasks and services as free
    functions. The new `Component::render(props, cx)` lives beside the old trait for the length of the migration. The
-   core component tests (`core/tests.rs`, 28 components in `mod components`, `touch`, `painter`) are rewritten on it.
+   core component tests (`core/tests/`, 28 components in `mod components`, `touch`, `painter`) are rewritten on it.
 3. **`nsh-ui-mobile`.** 11 components (5 `notify`, 12 listeners). Their JS face and generated TypeScript are checked to
    be identical; the engine's `components.rs` tests (19, through the JS glue) and `rust_*.rs` tests (18) pass.
 4. **The Rust gallery.** 91 components (185 `notify`, 246 listeners), file by file. Its 56 black-box tests hold

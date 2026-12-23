@@ -12,8 +12,8 @@ use std::{
 
 use nsh_core::{
     AutoCapitalize, AutoFill, Bounds, Color, EditAction, EventKind, EventPayload, InputConfig,
-    KeyboardAppearance, KeyboardType, NodeId, PayloadValue, Points, ReturnKeyType, SubmitBehavior,
-    TextAlign,
+    KeyboardAppearance, KeyboardType, NodeId, PayloadValue, Points, ResolvedTextStyle,
+    ReturnKeyType, SubmitBehavior, TextAlign,
     element::PropEnum,
     geometry::{point, px, size},
     text_edit::clip_chars,
@@ -26,19 +26,20 @@ use objc2::{
     sel,
 };
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
-#[cfg(feature = "dev")]
-use objc2_foundation::NSDictionary;
 use objc2_foundation::{
-    NSArray, NSAttributedString, NSAttributedStringKey, NSMutableAttributedString,
-    NSMutableDictionary, NSObject, NSRange, NSSet, NSString,
+    NSArray, NSAttributedString, NSAttributedStringKey, NSDictionary, NSMutableAttributedString,
+    NSMutableDictionary, NSNumber, NSObject, NSRange, NSSet, NSString,
 };
 use objc2_ui_kit::{
-    NSFontAttributeName, NSForegroundColorAttributeName, NSObjectUIAccessibility, NSTextAlignment,
-    UIAccessibilityIdentification, UIColor, UIControl, UIControlEvents, UIEdgeInsets, UIKeyCommand,
-    UIKeyboardAppearance, UIKeyboardType, UILabel, UIPress, UIPressesEvent, UIResponder,
-    UIReturnKeyType, UITextAutocapitalizationType, UITextAutocorrectionType, UITextField,
-    UITextInlinePredictionType, UITextSmartDashesType, UITextSmartQuotesType,
-    UITextSpellCheckingType, UITextView, UIView, UIViewAutoresizing,
+    NSFontAttributeName, NSForegroundColorAttributeName, NSKernAttributeName,
+    NSMutableParagraphStyle, NSObjectUIAccessibility, NSParagraphStyle,
+    NSParagraphStyleAttributeName, NSTextAlignment, UIAccessibilityIdentification, UIColor,
+    UIControl, UIControlEvents, UIEdgeInsets, UIFont, UIKeyCommand, UIKeyboardAppearance,
+    UIKeyboardType, UILabel, UIPress, UIPressesEvent, UIResponder, UIReturnKeyType,
+    UITextAutocapitalizationType, UITextAutocorrectionType, UITextField,
+    UITextInlinePredictionType, UITextInput, UITextRange, UITextSelectionRect,
+    UITextSmartDashesType, UITextSmartQuotesType, UITextSpellCheckingType, UITextView, UIView,
+    UIViewAutoresizing,
 };
 
 use crate::{target::EventTarget, text};
@@ -101,6 +102,49 @@ pub(crate) struct InputIvars {
     /// `autoFocus` was asked for while the view had no window, where UIKit
     /// answers `false` to `becomeFirstResponder`: taken once it is in one.
     focus_when_shown: Cell<bool>,
+    /// The text area's focus as last reported ([`Area::set_focus`]).
+    /// UIKit calls the delegate's did-begin / did-end-editing only for an
+    /// editable text view, so a read-only one reports its own focus; with
+    /// `readOnly` changing while it has the focus, both paths can report
+    /// the same change, and only a change is reported.
+    focus_reported: Cell<bool>,
+    /// `readOnly` is being changed on the focused text area
+    /// ([`Input::configure`]): UIKit may resign it and the area takes the
+    /// focus back, a change of the area's own that is not reported.
+    editable_changing: Cell<bool>,
+    /// A change of the text area's width that its text is not laid out
+    /// for yet ([`Area::will_resize`]).
+    resize: Cell<Option<Resize>>,
+    /// How deep the text area's `setFrame:` / `setBounds:` calls are nested:
+    /// UIKit's `setFrame:` sets the bounds too.
+    resizing: Cell<u32>,
+    /// What a sink ([`is_sink`]) stands for to accessibility clients: its
+    /// editor's text, selection and selection's rects ([`SinkText`]).
+    sink_text: RefCell<Option<SinkText>>,
+}
+
+/// A change of a text area's width that its text is not laid out for yet,
+/// with what its viewport showed ([`Area::will_resize`]).
+#[derive(Clone, Copy)]
+struct Resize {
+    /// What the viewport showed: `None` at the top of the text.
+    anchor: Option<ScrollAnchor>,
+    /// The text's length and its selection then: an edit or a selection
+    /// since moves what the viewport shows (UIKit scrolls to the caret).
+    text: (usize, Option<(u32, u32)>),
+}
+
+/// A character of a text area's text and where its line was in the
+/// viewport, which a change of the area's width keeps
+/// ([`Area::will_resize`]).
+#[derive(Clone, Copy)]
+struct ScrollAnchor {
+    /// The character, in UTF-16 units from the start of the text.
+    index: isize,
+    /// How far below the viewport's top its line was.
+    below_top: CGFloat,
+    /// The character is at the caret, which stays in the viewport.
+    caret: bool,
 }
 
 impl Default for InputIvars {
@@ -130,6 +174,11 @@ impl Default for InputIvars {
             edit_interaction: RefCell::new(None),
             select_on_focus: Cell::new(false),
             focus_when_shown: Cell::new(false),
+            focus_reported: Cell::new(false),
+            editable_changing: Cell::new(false),
+            resize: Cell::new(None),
+            resizing: Cell::new(0),
+            sink_text: RefCell::new(None),
         }
     }
 }
@@ -171,6 +220,49 @@ define_class!(
         fn shown_caret_rect(&self, position: Option<&objc2::runtime::AnyObject>) -> CGRect {
             // SAFETY: calling the superclass implementation.
             unsafe { msg_send![super(self), caretRectForPosition: position] }
+        }
+
+        /// A sink's value is its editor's text ([`SinkText`]).
+        #[unsafe(method_id(accessibilityValue))]
+        fn sink_accessibility_value(&self) -> Option<Retained<NSString>> {
+            match &*self.ivars().sink_text.borrow() {
+                Some(t) => Some(NSString::from_str(&t.value)),
+                // SAFETY: calling the superclass implementation.
+                None => unsafe { msg_send![super(self), accessibilityValue] },
+            }
+        }
+
+        /// UIKit reads the attributed value first.
+        #[unsafe(method_id(accessibilityAttributedValue))]
+        fn sink_accessibility_attributed_value(&self) -> Option<Retained<NSAttributedString>> {
+            match &*self.ivars().sink_text.borrow() {
+                Some(t) => Some(NSAttributedString::from_nsstring(&NSString::from_str(&t.value))),
+                // SAFETY: calling the superclass implementation.
+                None => unsafe { msg_send![super(self), accessibilityAttributedValue] },
+            }
+        }
+
+        /// A sink is as large as the text box it types into.
+        #[unsafe(method(accessibilityFrame))]
+        fn sink_accessibility_frame(&self) -> CGRect {
+            if let Some(frame) = sink_frame(self.ivars()) {
+                return frame;
+            }
+            // SAFETY: calling the superclass implementation.
+            unsafe { msg_send![super(self), accessibilityFrame] }
+        }
+
+        /// Ranged reads (a range's text and bounds) go to the sink's
+        /// [`SinkMirror`], never to the sink's own `UITextInput`, which the
+        /// keyboard uses.
+        #[unsafe(method_id(accessibilityTextInputResponder))]
+        fn sink_text_input_responder(&self) -> Option<Retained<AnyObject>> {
+            self.ivars()
+                .sink_text
+                .borrow()
+                .as_ref()
+                // SAFETY: every object is an `AnyObject`.
+                .map(|t| unsafe { Retained::cast_unchecked::<AnyObject>(t.mirror.clone()) })
         }
 
         /// A sink ([`is_sink`]: an editor's, which holds the text itself)
@@ -359,6 +451,24 @@ define_class!(
 );
 
 impl Area {
+    /// Reports that the area took or lost the focus, unless that is what
+    /// was last reported: the delegate's did-begin / did-end-editing, the
+    /// area's own responder changes while read-only, and a change of
+    /// `readOnly` while it has the focus all go through here.
+    pub(crate) fn set_focus(&self, focused: bool) {
+        // Taken again once `readOnly` is applied, then reported if it
+        // changed after all.
+        if self.ivars().editable_changing.get() {
+            return;
+        }
+        if self.ivars().focus_reported.replace(focused) == focused {
+            return;
+        }
+        if let Some(target) = self.ivars().target.borrow().load() {
+            target.input_focus_changed(self.as_ref(), focused);
+        }
+    }
+
     /// Reports the scrolling through the delegate, the event target, which
     /// holds the engine's control.
     fn scroll_changed(&self) {
@@ -367,6 +477,295 @@ impl Area {
         }
         if let Some(target) = self.ivars().target.borrow().load() {
             target.input_scrolled(self.as_ref());
+        }
+    }
+
+    /// Before the view's frame or bounds change (`width_changes`: their
+    /// width). A TextKit 2 text view (UIKit's default, which NSH keeps)
+    /// scrolls back to its first line whenever its text container takes a
+    /// new width, focused or not: a text area that narrows or widens as an
+    /// app lays it out (a button showing beside it, the keyboard's layout
+    /// animation, a rotation) would leave the user at the top of a long
+    /// text. What the viewport shows is anchored first, and kept once the
+    /// container has the new width ([`Area::did_resize`],
+    /// [`Area::laid_out`]).
+    fn will_resize(&self, width_changes: bool) {
+        let ivars = self.ivars();
+        // A sink holds only part of an editor's text, which the editor
+        // scrolls itself.
+        if width_changes
+            && !ivars.sink.get()
+            && ivars.resize.get().is_none_or(|r| self.moved_since(r))
+        {
+            ivars.resize.set(Some(self.anchored()));
+        }
+        ivars.resizing.set(ivars.resizing.get() + 1);
+    }
+
+    /// After the view's frame or bounds changed (`width_changed`: their
+    /// width). The outermost call keeps what the viewport showed once the
+    /// container has the new width: UIKit's `setFrame:` sets the bounds
+    /// too, and the text view scrolls back once that inner call returned.
+    ///
+    /// When the change is part of a UIKit animation, the text view resizes
+    /// its container only as a view animation completes, and either kind's
+    /// completion scrolls to an offset of the text view's own, with no
+    /// layout after it: these calls keep the anchor too while it is held
+    /// ([`Area::laid_out`]). A scroll the user makes meanwhile, an edit or
+    /// a new selection is what the viewport shows now, and anchored again;
+    /// at the old width still while the container waits.
+    fn did_resize(&self, width_changed: bool) {
+        let ivars = self.ivars();
+        if ivars.resizing.get() == 1
+            && let Some(resize) = ivars.resize.get()
+        {
+            if self.text_fits_width() && (width_changed || !self.moved_since(resize)) {
+                if let Some(anchor) = resize.anchor {
+                    // Still nested: the scroll this makes sets the bounds
+                    // again.
+                    self.restore_scroll(anchor);
+                }
+                // A layout lets the anchor go, and none follows an
+                // animation's completion on its own.
+                self.setNeedsLayout();
+            } else if !width_changed {
+                ivars.resize.set(Some(self.anchored()));
+            }
+        }
+        ivars.resizing.set(ivars.resizing.get() - 1);
+    }
+
+    /// After the view laid out: the anchor is kept once more, and let go
+    /// unless an animation of the view's frame, whose completion scrolls
+    /// once more, is still to end. A scroll of the user's, an edit or a new
+    /// selection meanwhile is what the viewport shows now: the text view's
+    /// own (UIKit scrolls to an edit's caret), and anchored again while that
+    /// completion is to come.
+    fn laid_out(&self) {
+        let ivars = self.ivars();
+        let Some(resize) = ivars.resize.get() else {
+            return;
+        };
+        if ivars.resizing.get() > 0 || !self.text_fits_width() {
+            return;
+        }
+        let animates = self.animates_frame();
+        if self.moved_since(resize) {
+            ivars.resize.set(animates.then(|| self.anchored()));
+            return;
+        }
+        if let Some(anchor) = resize.anchor {
+            self.restore_scroll(anchor);
+        }
+        if !animates {
+            ivars.resize.set(None);
+        }
+    }
+
+    /// What the viewport shows now, as a change of width keeps it.
+    fn anchored(&self) -> Resize {
+        Resize {
+            anchor: self.scroll_anchor(),
+            text: self.text_state(),
+        }
+    }
+
+    /// Whether what the viewport shows moved since `resize` anchored it,
+    /// other than by UIKit's layout: the user scrolls, or the text or its
+    /// selection changed (an edit, which UIKit scrolls to; the app's value
+    /// or selection).
+    fn moved_since(&self, resize: Resize) -> bool {
+        self.isTracking() || self.isDecelerating() || self.text_state() != resize.text
+    }
+
+    /// The text's length and the selection.
+    fn text_state(&self) -> (usize, Option<(u32, u32)>) {
+        (self.textStorage().length(), selection(self.as_ref()))
+    }
+
+    /// Whether a UIKit animation moves or resizes the view (its layer's
+    /// geometry animations, which it keeps until their completion ran).
+    fn animates_frame(&self) -> bool {
+        self.layer().animationKeys().is_some_and(|keys| {
+            keys.iter().any(|key| {
+                let key = key.to_string();
+                key.starts_with("bounds") || key.starts_with("position")
+            })
+        })
+    }
+
+    /// Whether the text container has the view's width, as it follows it
+    /// (`widthTracksTextView`, which NSH keeps).
+    fn text_fits_width(&self) -> bool {
+        let inset = self.textContainerInset();
+        let width = self.bounds().size.width - inset.left - inset.right;
+        (self.textContainer().size().width - width).abs() < 0.5
+    }
+
+    /// What the viewport shows: the caret if its middle is in view (a caret
+    /// UIKit scrolled to the bottom edge reaches below the text's end), else
+    /// the first character of the top line; `None` at the top of the text,
+    /// which a change of width keeps on its own.
+    fn scroll_anchor(&self) -> Option<ScrollAnchor> {
+        if self.text().length() == 0 {
+            return None;
+        }
+        let inset = self.adjustedContentInset();
+        let top = self.contentOffset().y + inset.top;
+        if top <= 0.5 {
+            return None;
+        }
+        let height = self.bounds().size.height - inset.top - inset.bottom;
+        // SAFETY: UITextView adopts UITextInput; `nshCaretRectForPosition:`
+        // is the caret's rect even when it is not drawn.
+        unsafe {
+            let begin: Retained<AnyObject> = msg_send![self, beginningOfDocument];
+            let range: Option<Retained<AnyObject>> = msg_send![self, selectedTextRange];
+            if let Some(range) = range {
+                let end: Retained<AnyObject> = msg_send![&range, end];
+                let caret: CGRect = msg_send![self, nshCaretRectForPosition: &*end];
+                let middle = caret.origin.y + caret.size.height / 2.0;
+                if middle >= top && middle <= top + height {
+                    let index: isize =
+                        msg_send![self, offsetFromPosition: &*begin, toPosition: &*end];
+                    return Some(ScrollAnchor {
+                        index,
+                        below_top: caret.origin.y - top,
+                        caret: true,
+                    });
+                }
+            }
+            let point = CGPoint::new(
+                self.textContainerInset().left + self.textContainer().lineFragmentPadding(),
+                top + 1.0,
+            );
+            let first: Option<Retained<AnyObject>> = msg_send![self, closestPositionToPoint: point];
+            let first = first?;
+            let rect: CGRect = msg_send![self, nshCaretRectForPosition: &*first];
+            let index: isize = msg_send![self, offsetFromPosition: &*begin, toPosition: &*first];
+            Some(ScrollAnchor {
+                index,
+                below_top: rect.origin.y - top,
+                caret: false,
+            })
+        }
+    }
+
+    /// Scrolls `anchor`'s line back to where it was in the viewport, within
+    /// what the text can scroll; the caret stays in view.
+    ///
+    /// After a change of width, TextKit 2 has laid out only the lines at the
+    /// top, and the content's height covers only them: a line beyond is
+    /// where TextKit 2 estimates it, and moves as the text before it is laid
+    /// out, which a scroll does a viewport at a time. The text is laid out
+    /// up to the anchor first, so its line stays where it is, and the
+    /// viewport's layout sets the content's height from it.
+    fn restore_scroll(&self, anchor: ScrollAnchor) {
+        self.lay_out_text_to(anchor.index);
+        self.lay_out_viewport();
+        let Some(offset) = self.anchor_offset(anchor) else {
+            return;
+        };
+        if (offset.y - self.contentOffset().y).abs() < 0.5 {
+            return;
+        }
+        // Not animated by a UIKit animation the resize may be part of.
+        let scroll = block2::RcBlock::new(|| self.setContentOffset_animated(offset, false));
+        UIView::performWithoutAnimation(&scroll, self.mtm());
+    }
+
+    /// The offset that shows `anchor`'s line where it was in the viewport,
+    /// within what the text can scroll; `None` once the text is shorter
+    /// than the anchor's character.
+    fn anchor_offset(&self, anchor: ScrollAnchor) -> Option<CGPoint> {
+        // SAFETY: as in `scroll_anchor`.
+        let rect: CGRect = unsafe {
+            let begin: Retained<AnyObject> = msg_send![self, beginningOfDocument];
+            let at: Option<Retained<AnyObject>> =
+                msg_send![self, positionFromPosition: &*begin, offset: anchor.index];
+            let at = at?;
+            msg_send![self, nshCaretRectForPosition: &*at]
+        };
+        let inset = self.adjustedContentInset();
+        let size = self.bounds().size;
+        let below_top = match anchor.caret {
+            true => {
+                let height = size.height - inset.top - inset.bottom;
+                anchor
+                    .below_top
+                    .clamp(0.0, (height - rect.size.height).max(0.0))
+            }
+            false => anchor.below_top,
+        };
+        let lowest = -inset.top;
+        let highest = (self.contentSize().height + inset.bottom - size.height).max(lowest);
+        Some(CGPoint::new(
+            self.contentOffset().x,
+            (rect.origin.y - below_top - inset.top).clamp(lowest, highest),
+        ))
+    }
+
+    /// Lays TextKit 2's text out from its start to the character at
+    /// `index`. A text view that went back to TextKit 1 lays its text out
+    /// whole.
+    fn lay_out_text_to(&self, index: isize) {
+        // SAFETY: `textLayoutManager` is checked for first (iOS 16), and is
+        // `nil` in TextKit 1; its content manager's
+        // `locationFromLocation:withOffset:` is `nil` beyond the text, and
+        // `NSTextRange`'s initializer `nil` for locations out of order.
+        unsafe {
+            let known: bool = msg_send![self, respondsToSelector: sel!(textLayoutManager)];
+            if !known {
+                return;
+            }
+            let manager: Option<Retained<AnyObject>> = msg_send![self, textLayoutManager];
+            let Some(manager) = manager else {
+                return;
+            };
+            let content: Option<Retained<AnyObject>> = msg_send![&manager, textContentManager];
+            let Some(content) = content else {
+                return;
+            };
+            let document: Retained<AnyObject> = msg_send![&manager, documentRange];
+            let start: Retained<AnyObject> = msg_send![&document, location];
+            let at: Option<Retained<AnyObject>> =
+                msg_send![&content, locationFromLocation: &*start, withOffset: index];
+            let Some(at) = at else {
+                return;
+            };
+            let Some(class) = AnyClass::get(c"NSTextRange") else {
+                return;
+            };
+            let range: Allocated<AnyObject> = msg_send![class, alloc];
+            let range: Option<Retained<AnyObject>> =
+                msg_send![range, initWithLocation: &*start, endLocation: &*at];
+            let Some(range) = range else {
+                return;
+            };
+            let _: () = msg_send![&manager, ensureLayoutForRange: &*range];
+        }
+    }
+
+    /// Lays the text out in the viewport where it is now, as the text
+    /// view's next layout would, which sets the content's height from it:
+    /// TextKit 2 (iOS 16), whose `textLayoutManager` is `nil` in a text view
+    /// that went back to TextKit 1, which lays its text out whole.
+    fn lay_out_viewport(&self) {
+        // SAFETY: `textLayoutManager` is checked for first (iOS 16), and is
+        // `nil` in TextKit 1; `layoutViewport` calls back the text view,
+        // its viewport layout controller's delegate, which places the
+        // fragments and sets its content size.
+        unsafe {
+            let known: bool = msg_send![self, respondsToSelector: sel!(textLayoutManager)];
+            if !known {
+                return;
+            }
+            let manager: Option<Retained<AnyObject>> = msg_send![self, textLayoutManager];
+            let Some(manager) = manager else {
+                return;
+            };
+            let viewport: Retained<AnyObject> = msg_send![&manager, textViewportLayoutController];
+            let _: () = msg_send![&viewport, layoutViewport];
         }
     }
 
@@ -493,6 +892,76 @@ define_class!(
         fn shown_caret_rect(&self, position: Option<&objc2::runtime::AnyObject>) -> CGRect {
             // SAFETY: calling the superclass implementation.
             unsafe { msg_send![super(self), caretRectForPosition: position] }
+        }
+
+        /// A sink's value is its editor's text ([`SinkText`]).
+        #[unsafe(method_id(accessibilityValue))]
+        fn sink_accessibility_value(&self) -> Option<Retained<NSString>> {
+            match &*self.ivars().sink_text.borrow() {
+                Some(t) => Some(NSString::from_str(&t.value)),
+                // SAFETY: calling the superclass implementation.
+                None => unsafe { msg_send![super(self), accessibilityValue] },
+            }
+        }
+
+        /// UIKit reads the attributed value first.
+        #[unsafe(method_id(accessibilityAttributedValue))]
+        fn sink_accessibility_attributed_value(&self) -> Option<Retained<NSAttributedString>> {
+            match &*self.ivars().sink_text.borrow() {
+                Some(t) => Some(NSAttributedString::from_nsstring(&NSString::from_str(&t.value))),
+                // SAFETY: calling the superclass implementation.
+                None => unsafe { msg_send![super(self), accessibilityAttributedValue] },
+            }
+        }
+
+        /// A sink is as large as the text box it types into.
+        #[unsafe(method(accessibilityFrame))]
+        fn sink_accessibility_frame(&self) -> CGRect {
+            if let Some(frame) = sink_frame(self.ivars()) {
+                return frame;
+            }
+            // SAFETY: calling the superclass implementation.
+            unsafe { msg_send![super(self), accessibilityFrame] }
+        }
+
+        /// Ranged reads (a range's text and bounds) go to the sink's
+        /// [`SinkMirror`], never to the sink's own `UITextInput`, which the
+        /// keyboard uses.
+        #[unsafe(method_id(accessibilityTextInputResponder))]
+        fn sink_text_input_responder(&self) -> Option<Retained<AnyObject>> {
+            self.ivars()
+                .sink_text
+                .borrow()
+                .as_ref()
+                // SAFETY: every object is an `AnyObject`.
+                .map(|t| unsafe { Retained::cast_unchecked::<AnyObject>(t.mirror.clone()) })
+        }
+
+        /// The selection clients read is the editor's. UIKit's
+        /// accessibility reads it here (not through
+        /// `accessibilityTextInputResponder`) from the view's own
+        /// `selectedRange`, which UIKit's editing uses too and so has to
+        /// stay the sink's: this one accessibility method answers instead.
+        /// Private, so only answered for a sink with its editor's text;
+        /// any other text view never reaches this override's own answer.
+        #[unsafe(method(_accessibilitySelectedTextRange))]
+        fn sink_accessibility_selected_range(&self) -> NSRange {
+            if let Some(t) = &*self.ivars().sink_text.borrow() {
+                let (a, b) = t.mirror.ivars().selection.get();
+                return NSRange::new(a as usize, (b - a) as usize);
+            }
+            use objc2::ClassType;
+            // UIKit's accessibility adds the method to UITextView when it
+            // loads; until then (nothing calls it) the view's selection.
+            if UITextView::class()
+                .instance_method(sel!(_accessibilitySelectedTextRange))
+                .is_none()
+            {
+                // SAFETY: UITextView's own getter.
+                return unsafe { msg_send![self, selectedRange] };
+            }
+            // SAFETY: calling the superclass implementation.
+            unsafe { msg_send![super(self), _accessibilitySelectedTextRange] }
         }
 
         /// A sink ([`is_sink`]: an editor's, which holds the text itself)
@@ -638,7 +1107,31 @@ define_class!(
         fn layout_subviews(&self) {
             // SAFETY: calling the superclass implementation.
             let _: () = unsafe { msg_send![super(self), layoutSubviews] };
+            self.laid_out();
             self.scroll_changed();
+        }
+
+        /// A change of width keeps what the viewport shows
+        /// ([`Area::will_resize`]); the input's autoresizing sets the frame
+        /// as its container resizes.
+        #[unsafe(method(setFrame:))]
+        fn set_frame(&self, frame: CGRect) {
+            let changes = (frame.size.width - self.frame().size.width).abs() > 0.5;
+            self.will_resize(changes);
+            // SAFETY: calling the superclass implementation.
+            let _: () = unsafe { msg_send![super(self), setFrame: frame] };
+            self.did_resize(changes);
+        }
+
+        /// Also called by every scroll: a comparison of widths only, unless
+        /// a change of width waits for the text's layout.
+        #[unsafe(method(setBounds:))]
+        fn set_bounds(&self, bounds: CGRect) {
+            let changes = (bounds.size.width - self.bounds().size.width).abs() > 0.5;
+            self.will_resize(changes);
+            // SAFETY: calling the superclass implementation.
+            let _: () = unsafe { msg_send![super(self), setBounds: bounds] };
+            self.did_resize(changes);
         }
 
         #[unsafe(method(deleteBackward))]
@@ -708,6 +1201,34 @@ define_class!(
             // SAFETY: calling the superclass implementation.
             let native: bool = unsafe { msg_send![super(self), canBecomeFocused] };
             native && !crate::keyboard::in_disabled_subtree(self.as_ref())
+        }
+
+        /// A read-only text area can take the focus (its text is still
+        /// selected and copied, and a read-only `Editor`'s sink is one,
+        /// nsh#5492), but UIKit begins no editing for it, so no delegate
+        /// reports the focus: the area does.
+        #[unsafe(method(becomeFirstResponder))]
+        fn become_first_responder(&self) -> bool {
+            let had = self.isFirstResponder();
+            // SAFETY: calling the superclass implementation.
+            let took: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
+            if took && !had && !self.isEditable() && !self.ivars().editable_changing.get() {
+                // `selectTextOnFocus`, as the delegate's did-begin-editing.
+                began_editing(self.as_ref());
+                self.set_focus(true);
+            }
+            took
+        }
+
+        #[unsafe(method(resignFirstResponder))]
+        fn resign_first_responder(&self) -> bool {
+            let had = self.isFirstResponder();
+            // SAFETY: calling the superclass implementation.
+            let resigned: bool = unsafe { msg_send![super(self), resignFirstResponder] };
+            if resigned && had {
+                self.set_focus(false);
+            }
+            resigned
         }
 
         #[unsafe(method(didMoveToWindow))]
@@ -1244,6 +1765,339 @@ fn backspace_on_empty(view: &UIView) {
     }
 }
 
+/// Explicit composition state for a focused custom view listening with
+/// `onTextInput` via its hidden [`CustomImeField`].
+#[derive(Default)]
+enum CustomImeState {
+    #[default]
+    Idle,
+    Composing(String),
+}
+
+pub(crate) struct CustomImeIvars {
+    state: RefCell<CustomImeState>,
+    detaching: Cell<bool>,
+}
+
+define_class!(
+    /// Invisible `UITextField` anchored at `(0, 0)` of a focused custom
+    /// [`crate::native_view::NshView`] that listens with `onTextInput`.
+    /// Unsubscribed views never create one, so UIKit never raises the
+    /// software keyboard or opens an input method session for them.
+    #[unsafe(super(UITextField, UIControl, UIView, UIResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = CustomImeIvars]
+    pub(crate) struct CustomImeField;
+
+    impl CustomImeField {
+        #[unsafe(method(caretRectForPosition:))]
+        fn caret_rect(&self, _position: Option<&objc2::runtime::AnyObject>) -> CGRect {
+            CGRect::new(CGPoint::ZERO, CGSize::new(0.0, 1.0))
+        }
+
+        #[unsafe(method(firstRectForRange:))]
+        fn first_rect(&self, _range: Option<&objc2::runtime::AnyObject>) -> CGRect {
+            CGRect::new(CGPoint::ZERO, CGSize::new(0.0, 1.0))
+        }
+
+        #[unsafe(method(setMarkedText:selectedRange:))]
+        fn set_marked_text(&self, text: Option<&NSString>, selected: NSRange) {
+            let owner = self
+                .owner()
+                .filter(|owner| owner.events().contains(EventKind::TextInput));
+            // Before `super`, which may call the other overrides: they see
+            // the new state.
+            let change = owner
+                .as_ref()
+                .and_then(|_| self.mark(text.map(|t| t.to_string()).unwrap_or_default()));
+            // SAFETY: UITextField implements UITextInput on the main thread.
+            let _: () = unsafe {
+                msg_send![super(self), setMarkedText: text, selectedRange: selected]
+            };
+            if let Some(owner) = owner
+                && let Some((composing, text)) = change
+            {
+                self.send_composition(&owner, composing, text);
+            }
+        }
+
+        /// The composition is finished with its text as it is: the text is
+        /// committed as if it were inserted. What cancels a composition
+        /// takes it first, so this commits nothing then.
+        #[unsafe(method(unmarkText))]
+        fn unmark_text(&self) {
+            let composed = self.take_composition();
+            // SAFETY: UITextField implements UITextInput on the main thread.
+            let _: () = unsafe { msg_send![super(self), unmarkText] };
+            self.setText(None);
+            if let Some(text) = composed {
+                self.commit(text, true);
+            }
+        }
+
+        #[unsafe(method(insertText:))]
+        fn insert_text(&self, text: &NSString) {
+            let was_composing = self.take_composition().is_some();
+            self.setText(None);
+            self.commit(text.to_string(), was_composing);
+        }
+
+        #[unsafe(method(deleteBackward))]
+        fn delete_backward(&self) {
+            if self.is_composing_state() {
+                // SAFETY: UITextField implements UIKeyInput on the main thread.
+                let _: () = unsafe { msg_send![super(self), deleteBackward] };
+                // It edits the marked text without `setMarkedText`.
+                if let Some((composing, text)) = self.mark(self.marked_text())
+                    && let Some(owner) = self.owner()
+                {
+                    self.send_composition(&owner, composing, text);
+                }
+            }
+        }
+
+        #[unsafe(method(becomeFirstResponder))]
+        fn become_first_responder(&self) -> bool {
+            let was = self.isFirstResponder();
+            // SAFETY: calling UIResponder's superclass implementation.
+            let accepted: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
+            if accepted
+                && !was
+                && let Some(owner) = self.owner()
+            {
+                owner.ime_field_focused();
+            }
+            accepted
+        }
+
+        #[unsafe(method(resignFirstResponder))]
+        fn resign_first_responder(&self) -> bool {
+            // Before `super`, whose `unmarkText` would commit the text.
+            self.cancel_composition();
+            let owner = self.owner();
+            if let Some(owner) = &owner {
+                owner.set_ime_leaving(true);
+            }
+            // SAFETY: calling UIResponder's superclass implementation.
+            let resigned: bool = unsafe { msg_send![super(self), resignFirstResponder] };
+            if let Some(owner) = &owner {
+                owner.set_ime_leaving(false);
+            }
+            if resigned
+                && !self.ivars().detaching.get()
+                && let Some(owner) = owner
+            {
+                owner.focus_changed_from_ime(false);
+            }
+            resigned
+        }
+
+        #[unsafe(method(pressesBegan:withEvent:))]
+        fn presses_began(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
+            if self.is_composing_state() {
+                // SAFETY: IME owns every hardware key while composing.
+                let _: () =
+                    unsafe { msg_send![super(self), pressesBegan: presses, withEvent: event] };
+                return;
+            }
+            if let Some(owner) = self.owner()
+                && crate::keyboard::custom_ime_began(&owner, presses)
+            {
+                return;
+            }
+            // SAFETY: calling superclass implementation for typing keys.
+            let _: () = unsafe { msg_send![super(self), pressesBegan: presses, withEvent: event] };
+        }
+
+        #[unsafe(method(pressesEnded:withEvent:))]
+        fn presses_ended(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
+            if self.is_composing_state() {
+                // SAFETY: IME owns every hardware key while composing.
+                let _: () =
+                    unsafe { msg_send![super(self), pressesEnded: presses, withEvent: event] };
+                return;
+            }
+            if let Some(owner) = self.owner()
+                && crate::keyboard::reported_ended(&owner, presses)
+            {
+                return;
+            }
+            // SAFETY: calling superclass implementation.
+            let _: () = unsafe { msg_send![super(self), pressesEnded: presses, withEvent: event] };
+        }
+
+        #[unsafe(method(pressesCancelled:withEvent:))]
+        fn presses_cancelled(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
+            if let Some(owner) = self.owner()
+                && crate::keyboard::reported_cancelled(&owner, presses)
+            {
+                return;
+            }
+            // SAFETY: calling superclass implementation.
+            let _: () =
+                unsafe { msg_send![super(self), pressesCancelled: presses, withEvent: event] };
+        }
+    }
+);
+
+impl CustomImeField {
+    pub(crate) fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(CustomImeIvars {
+            state: RefCell::new(CustomImeState::Idle),
+            detaching: Cell::new(false),
+        });
+        let frame = CGRect::new(CGPoint::ZERO, CGSize::new(1.0, 1.0));
+        // SAFETY: UITextField designated initializer on the main thread.
+        let field: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        // Transparent, so touches pass it. Not `userInteractionEnabled`: with
+        // it off, a text field cannot become the first responder.
+        field.setAlpha(0.0);
+        field.setIsAccessibilityElement(false, mtm);
+        field.setAccessibilityElementsHidden(true, mtm);
+        // SAFETY: UITextField adopts UITextInputTraits; each setter takes
+        // the NSInteger-backed enum passed here.
+        unsafe {
+            send(
+                &field,
+                sel!(setAutocorrectionType:),
+                UITextAutocorrectionType::No.0,
+            );
+            send(
+                &field,
+                sel!(setAutocapitalizationType:),
+                UITextAutocapitalizationType::None.0,
+            );
+            send(
+                &field,
+                sel!(setSpellCheckingType:),
+                UITextSpellCheckingType::No.0,
+            );
+        }
+        field
+    }
+
+    pub(crate) fn is_composing_state(&self) -> bool {
+        matches!(*self.ivars().state.borrow(), CustomImeState::Composing(_))
+    }
+
+    fn owner(&self) -> Option<Retained<crate::native_view::NshView>> {
+        self.superview()
+            .and_then(|v| v.downcast::<crate::native_view::NshView>().ok())
+    }
+
+    /// The composed text is now `text`: updates the state and returns what
+    /// `onCompositionChange` reports of it, if it changed.
+    fn mark(&self, text: String) -> Option<(bool, String)> {
+        let mut state = self.ivars().state.borrow_mut();
+        let previous = match &*state {
+            CustomImeState::Idle => "",
+            CustomImeState::Composing(text) => text,
+        };
+        if previous == text {
+            return None;
+        }
+        *state = if text.is_empty() {
+            CustomImeState::Idle
+        } else {
+            CustomImeState::Composing(text.clone())
+        };
+        Some((!text.is_empty(), text))
+    }
+
+    /// The text UIKit has marked in the field.
+    fn marked_text(&self) -> String {
+        // SAFETY: UITextInput's methods on the main thread, with a range of
+        // this field's own.
+        unsafe {
+            let range: Option<Retained<AnyObject>> = msg_send![self, markedTextRange];
+            range
+                .and_then(|range| -> Option<Retained<NSString>> {
+                    msg_send![self, textInRange: &*range]
+                })
+                .map(|text| text.to_string())
+                .unwrap_or_default()
+        }
+    }
+
+    /// Ends the composition in the state and returns its text; what it means
+    /// to the app is the caller's to report.
+    fn take_composition(&self) -> Option<String> {
+        match self.ivars().state.take() {
+            CustomImeState::Idle => None,
+            CustomImeState::Composing(text) => Some(text),
+        }
+    }
+
+    /// Reports `text` as `onTextInput`, then the end of the composition it
+    /// came from, if any.
+    fn commit(&self, text: String, was_composing: bool) {
+        let Some(owner) = self.owner() else {
+            return;
+        };
+        if !text.is_empty()
+            && owner.events().contains(EventKind::TextInput)
+            && let Some(target) = owner.keyboard_target()
+        {
+            target.dispatch(
+                owner.id(),
+                EventKind::TextInput,
+                EventPayload::Map(vec![("text", nsh_core::PayloadValue::Str(text))]),
+            );
+        }
+        if was_composing {
+            self.send_composition(&owner, false, String::new());
+        }
+    }
+
+    fn send_composition(&self, owner: &crate::native_view::NshView, composing: bool, text: String) {
+        if owner.events().contains(EventKind::CompositionChange)
+            && let Some(target) = owner.keyboard_target()
+        {
+            target.dispatch(
+                owner.id(),
+                EventKind::CompositionChange,
+                EventPayload::Map(vec![
+                    ("composing", nsh_core::PayloadValue::Bool(composing)),
+                    ("text", nsh_core::PayloadValue::Str(text)),
+                ]),
+            );
+        }
+    }
+
+    /// Cancels an active composition exactly once and clears UIKit's marked
+    /// text session.
+    pub(crate) fn cancel_composition(&self) {
+        if self.take_composition().is_some() {
+            // SAFETY: UITextField implements UITextInput on the main thread.
+            let _: () = unsafe { msg_send![super(self), unmarkText] };
+            self.setText(None);
+            if let Some(owner) = self.owner() {
+                self.send_composition(&owner, false, String::new());
+            }
+        }
+    }
+
+    /// Detaches the proxy from its owner without firing a spurious blur on
+    /// `resignFirstResponder`.
+    pub(crate) fn detach(&self) {
+        self.cancel_composition();
+        self.ivars().detaching.set(true);
+        if self.isFirstResponder() {
+            let _ = self.resignFirstResponder();
+        }
+        self.removeFromSuperview();
+        self.ivars().detaching.set(false);
+    }
+}
+
+/// Whether an input method is composing in `view` (it adopts `UITextInput`
+/// and has non-empty marked text).
+pub(crate) fn is_composing(view: &UIView) -> bool {
+    // SAFETY: `respondsToSelector:` on a UIView on the main thread.
+    let adopts: bool = unsafe { msg_send![view, respondsToSelector: sel!(markedTextRange)] };
+    adopts && marked_text(view).is_some()
+}
+
 /// The text an input method is composing in an input view (its marked
 /// text), or `None` while no composition is in progress.
 pub(crate) fn marked_text(view: &UIView) -> Option<String> {
@@ -1312,6 +2166,16 @@ pub(crate) fn target_of(view: &UIView) -> Option<Retained<EventTarget>> {
     ivars.target.borrow().load()
 }
 
+/// Text view `view` began or ended editing (its delegate's callbacks): a
+/// text area reports it through [`Area::set_focus`], which also reports
+/// its focus while read-only.
+pub(crate) fn text_view_focused(target: &EventTarget, view: &UITextView, focused: bool) {
+    match view.downcast_ref::<Area>() {
+        Some(area) => area.set_focus(focused),
+        None => target.input_focus_changed(view.as_ref(), focused),
+    }
+}
+
 /// Input `view` took the focus (its delegate's did-begin-editing): with
 /// `selectTextOnFocus` its whole text is selected, however the focus came.
 ///
@@ -1320,7 +2184,8 @@ pub(crate) fn target_of(view: &UIView) -> Option<Retained<EventTarget>> {
 /// next main-queue turn. A selection the focusing gesture made by then (a
 /// drag, a Shift-click) is the user's and stays.
 pub(crate) fn began_editing(view: &UIView) {
-    if !ivars_of(view).is_some_and(|i| i.select_on_focus.get()) {
+    // Not when the focus is only taken back after a change of `readOnly`.
+    if !ivars_of(view).is_some_and(|i| i.select_on_focus.get() && !i.editable_changing.get()) {
         return;
     }
     let began = selection(view);
@@ -1472,6 +2337,27 @@ enum Editor {
     },
 }
 
+impl Editor {
+    fn typing_attributes(
+        &self,
+    ) -> Option<Retained<NSDictionary<NSAttributedStringKey, AnyObject>>> {
+        match self {
+            Self::Line(field) => field.typingAttributes(),
+            Self::Area { view, .. } => Some(view.typingAttributes()),
+        }
+    }
+
+    fn set_typing_attributes(&self, attributes: &NSDictionary<NSAttributedStringKey, AnyObject>) {
+        // SAFETY: callers provide UIKit attributes with valid value types.
+        unsafe {
+            match self {
+                Self::Line(field) => field.setTypingAttributes(Some(attributes)),
+                Self::Area { view, .. } => view.setTypingAttributes(attributes),
+            }
+        }
+    }
+}
+
 /// The native side of an `<input>`.
 pub(crate) struct Input {
     container: Retained<UIView>,
@@ -1490,11 +2376,16 @@ pub(crate) struct Input {
     /// progress: setting it then would end the input method's session and
     /// commit what it composes, so it waits for the composition to end.
     pending: Option<(String, u32)>,
-    /// Last locale applied to the active editor (`None` until applied once).
-    applied_locale: Option<Option<nsh_core::platform::Locale>>,
-    /// A locale update arrived during an IME composition and waits until the
+    /// Last locale, explicit kerning setting and text area lines applied to
+    /// the active editor.
+    applied_attributes: Option<(Option<nsh_core::platform::Locale>, bool, AreaLines)>,
+    /// How the text area lays out its lines (a field: unused).
+    lines: AreaLines,
+    /// An attribute update arrived during an IME composition and waits until the
     /// composition ends before touching editor attributes or text storage.
-    pending_locale: bool,
+    pending_attributes: bool,
+    /// A feature-bearing font (or its reset) must not replace marked text.
+    pending_font: bool,
     /// The focused input's keyboard traits changed during an IME
     /// composition: the keyboard shows them once it ends
     /// ([`Self::reload_keyboard`]).
@@ -1520,8 +2411,10 @@ impl Input {
             known: String::new(),
             composition: None,
             pending: None,
-            applied_locale: None,
-            pending_locale: false,
+            applied_attributes: None,
+            lines: AreaLines::default(),
+            pending_attributes: false,
+            pending_font: false,
             pending_reload: false,
             config: None,
             content: Bounds::default(),
@@ -1682,6 +2575,9 @@ impl Input {
             let focused = self.editor_view().isFirstResponder();
             let label = self.editor_view().accessibilityLabel(mtm);
             let identifier = self.editor_view().accessibilityIdentifier();
+            // What a sink stands for to accessibility clients, which can
+            // arrive (with the view's props) before this configuration.
+            let sink_text = ivars_of(self.editor_view()).and_then(|i| i.sink_text.take());
             self.editor_view().removeFromSuperview();
             self.editor = if config.multiline {
                 Editor::Area {
@@ -1691,13 +2587,17 @@ impl Input {
             } else {
                 Editor::Line(Field::new(mtm))
             };
-            self.applied_locale = None;
-            self.pending_locale = false;
+            self.applied_attributes = None;
+            self.pending_attributes = false;
+            self.pending_font = false;
             self.attach(target);
             self.editor_view()
                 .setAccessibilityLabel(label.as_deref(), mtm);
             self.editor_view()
                 .setAccessibilityIdentifier(identifier.as_deref());
+            if let Some(ivars) = ivars_of(self.editor_view()) {
+                ivars.sink_text.replace(sink_text);
+            }
             self.set_text(&text);
             self.set_content(self.content);
             if focused {
@@ -1705,41 +2605,83 @@ impl Input {
             }
         }
         let font = text::ui_font(&config.style);
-        let color = ui_color(config.style.color);
-        let align = match config.align {
-            // Natural follows the editor's (mirrored) direction.
-            TextAlign::Auto => NSTextAlignment::Natural,
-            TextAlign::Left | TextAlign::Justify => NSTextAlignment::Left,
-            TextAlign::Center => NSTextAlignment::Center,
-            TextAlign::Right => NSTextAlignment::Right,
+        let lines = match &self.config {
+            _ if !config.multiline => AreaLines::default(),
+            Some(old) if old.multiline && old.style == config.style => self.lines,
+            _ => AreaLines::new(&config.style, &font),
         };
+        let has_settings = |s: &nsh_core::ResolvedTextStyle| {
+            s.font_feature_settings != Default::default()
+                || s.font_variation_settings != Default::default()
+        };
+        let feature_font = self.pending_font
+            || has_settings(&config.style)
+            || self
+                .config
+                .as_ref()
+                .is_some_and(|old| has_settings(&old.style));
+        self.pending_font = feature_font
+            && (self.composition.is_some() || marked_text(self.editor_view()).is_some());
+        let color = ui_color(config.style.color);
+        let align = text_alignment(config.align);
         // UIKit tints the caret and the selection with one color. It also
         // draws an input method's marked range and a caret of its own in
         // the tint while composing, whatever `caretRectForPosition:` says:
         // on a sink they would show over the editor's own drawing.
         let tint = match is_sink(&config) {
             true => Some(UIColor::clearColor()),
-            false => config.caret_color.or(config.selection_color).map(ui_color),
+            // The handles are drawn in it too: a selection color made
+            // opaque, as the other phones' handles (`handle_color`).
+            false => config
+                .caret_color
+                .or(config
+                    .selection_color
+                    .map(nsh_core::selection::handle_color))
+                .map(ui_color),
         };
         match &self.editor {
             Editor::Line(field) => {
-                field.setFont(Some(&font));
+                if !self.pending_font {
+                    field.setFont(Some(&font));
+                }
                 field.setTextColor(Some(&color));
                 field.setTextAlignment(align);
                 field.setEnabled(config.editable);
                 // SAFETY: a plain setter; `None` restores the default.
                 unsafe { field.setTintColor(tint.as_deref()) };
-                field.setAttributedPlaceholder(Some(&placeholder_attributed(&config, &font)));
+                field.setAttributedPlaceholder(Some(&placeholder_attributed(&config, &font, None)));
                 traits(field.as_ref(), &config);
                 field.ivars().max_length.set(config.max_length);
                 field.ivars().caret_hidden.set(config.caret_hidden);
                 field.ivars().sink.set(is_sink(&config));
             }
             Editor::Area { view, placeholder } => {
-                view.setFont(Some(&font));
+                if !self.pending_font {
+                    view.setFont(Some(&font));
+                }
                 view.setTextColor(Some(&color));
                 view.setTextAlignment(align);
-                view.setEditable(config.editable);
+                // UIKit resigns a focused text view whose `editable`
+                // changes (nsh#5499: a focused read-only `Editor` turned
+                // editable lost the focus): the area takes it back, with
+                // the editing and the keyboard of its new state, and the
+                // app sees no blur or focus for it. UIKit resigns it inside
+                // `setEditable`, so the flag covers it.
+                let focused = view.isFirstResponder();
+                if view.isEditable() != config.editable {
+                    view.ivars().editable_changing.set(true);
+                    view.setEditable(config.editable);
+                    if focused && !view.isFirstResponder() {
+                        view.becomeFirstResponder();
+                    }
+                    view.ivars().editable_changing.set(false);
+                }
+                // Turning read-only ends UIKit's editing (and the
+                // delegate's focus) while the area keeps the focus; only a
+                // focus that could not be taken back is reported.
+                if focused || view.isFirstResponder() {
+                    view.set_focus(view.isFirstResponder());
+                }
                 // SAFETY: plain setters (`None` restores the default tint).
                 unsafe {
                     view.setTintColor(tint.as_deref());
@@ -1752,8 +2694,13 @@ impl Input {
                     ));
                 }
                 placeholder.setNumberOfLines(0);
-                placeholder.setAttributedText(Some(&placeholder_attributed(&config, &font)));
-                placeholder.setTextAlignment(align);
+                // At the text's lines, as its words would be laid out (the
+                // paragraph style carries the alignment).
+                placeholder.setAttributedText(Some(&placeholder_attributed(
+                    &config,
+                    &font,
+                    Some(&paragraph(lines, align)),
+                )));
                 traits(view.as_ref(), &config);
                 view.ivars().max_length.set(config.max_length);
                 view.ivars().caret_hidden.set(config.caret_hidden);
@@ -1782,7 +2729,14 @@ impl Input {
         let auto_focus = config.auto_focus;
         let reports = config.report_scroll;
         self.config = Some(config);
-        self.sync_locale(false);
+        if lines != self.lines {
+            self.lines = lines;
+            // The text container's insets.
+            self.set_content(self.content);
+        }
+        // Font setters may reset attributes even when the settings stayed
+        // the same. Reapply them to opted-in inputs.
+        self.sync_text_attributes(feature_font);
         self.layout_placeholder();
         self.update_placeholder();
         if reload {
@@ -1809,7 +2763,14 @@ impl Input {
             view.contentOffset().x,
             (y.0 as CGFloat).clamp(-inset.top, max),
         );
+        // A change of width the text is not laid out for yet keeps where
+        // the app scrolls to; an animated scroll goes through offsets it
+        // would take back.
+        let resizing = view.ivars().resize.take().is_some();
         view.setContentOffset_animated(offset, animated);
+        if resizing && !animated {
+            view.ivars().resize.set(Some(view.anchored()));
+        }
     }
 
     /// The input accessory view this input names, if mounted.
@@ -1868,6 +2829,9 @@ impl Input {
     /// every edit (a commit that changed the text was reported first).
     pub(crate) fn compose(&mut self, marked: Option<String>) -> Option<(bool, String)> {
         if self.composition == marked {
+            if marked.is_none() {
+                self.finish_attributes();
+            }
             return None;
         }
         self.composition.clone_from(&marked);
@@ -1879,9 +2843,7 @@ impl Input {
         {
             self.apply_value(&text, count);
         }
-        if self.pending_locale {
-            self.sync_locale(true);
-        }
+        self.finish_attributes();
         if self.pending_reload {
             self.reload_keyboard();
         }
@@ -1903,27 +2865,72 @@ impl Input {
         }
     }
 
-    /// Applies `config.locale` to the active editor when it changed (or when
+    /// Applies locale and explicit kerning to the active editor when changed (or when
     /// `force` is set after replacing text / ending composition). Defers
     /// without mutating attributes or storage while IME marked text is active.
-    fn sync_locale(&mut self, force: bool) {
+    fn sync_text_attributes(&mut self, force: bool) {
         let Some(config) = self.config.as_ref() else {
             return;
         };
-        if !force && self.applied_locale == Some(config.locale) {
-            self.pending_locale = false;
+        let kern_off = input_kern_off(config);
+        let attributes = (config.locale, kern_off, self.lines);
+        if !force && !self.pending_font && self.applied_attributes == Some(attributes) {
+            self.pending_attributes = false;
             return;
         }
         if self.composition.is_some() || marked_text(self.editor_view()).is_some() {
-            self.pending_locale = true;
+            self.pending_attributes = true;
             return;
         }
-        match &self.editor {
-            Editor::Line(field) => apply_field_locale(field, config),
-            Editor::Area { view, .. } => apply_text_view_locale(view, config.locale),
+        if self.pending_font {
+            let selected = selection(self.editor_view());
+            let font = text::ui_font(&config.style);
+            match &self.editor {
+                Editor::Line(field) => field.setFont(Some(&font)),
+                Editor::Area { view, .. } => view.setFont(Some(&font)),
+            }
+            self.pending_font = false;
+            if let Some((start, end)) = selected
+                && selection(self.editor_view()) != selected
+            {
+                self.select(start, end);
+            }
         }
-        self.applied_locale = Some(config.locale);
-        self.pending_locale = false;
+        let kern = (kern_off || self.applied_attributes.is_some_and(|(_, off, _)| off))
+            .then_some(kern_off);
+        match &self.editor {
+            Editor::Line(field) => apply_field_attributes(field, config, kern),
+            Editor::Area { view, .. } => apply_text_view_attributes(
+                view,
+                config.locale,
+                kern,
+                &paragraph(self.lines, text_alignment(config.align)),
+            ),
+        }
+        self.applied_attributes = Some(attributes);
+        self.pending_attributes = false;
+    }
+
+    /// Flushes deferred attributes or repairs explicit kerning in typing
+    /// attributes, which UIKit can reset on selection changes.
+    fn finish_attributes(&mut self) {
+        if self.pending_attributes || self.pending_font {
+            self.sync_text_attributes(true);
+            return;
+        }
+        if !self.config.as_ref().is_some_and(input_kern_off)
+            || self.composition.is_some()
+            || marked_text(self.editor_view()).is_some()
+        {
+            return;
+        }
+        if let Some(typing) = self.editor.typing_attributes()
+            && !typing_matches_kern(&typing, true)
+        {
+            let updated = NSMutableDictionary::dictionaryWithDictionary(&typing);
+            set_kern_attribute(&updated, true);
+            self.editor.set_typing_attributes(&updated);
+        }
     }
 
     fn set_text(&mut self, text: &str) {
@@ -1933,7 +2940,7 @@ impl Input {
             Editor::Line(field) => field.setText(Some(&text)),
             Editor::Area { view, .. } => view.setText(Some(&text)),
         }
-        self.sync_locale(true);
+        self.sync_text_attributes(true);
         self.update_placeholder();
     }
 
@@ -1966,10 +2973,12 @@ impl Input {
                         content.size.height.0 as CGFloat,
                     ),
                 ));
+                // [`AreaLines`]' space above the first line and below the
+                // last.
                 view.setTextContainerInset(UIEdgeInsets {
-                    top: 0.0,
+                    top: self.lines.top,
                     left: 0.0,
-                    bottom: 0.0,
+                    bottom: self.lines.bottom,
                     right: 0.0,
                 });
             }
@@ -1994,7 +3003,7 @@ impl Input {
         placeholder.sizeToFit();
         let size = placeholder.frame().size;
         placeholder.setFrame(CGRect::new(
-            CGPoint::new(0.0, 0.0),
+            CGPoint::new(0.0, self.lines.top),
             CGSize::new(width, size.height),
         ));
     }
@@ -2177,6 +3186,13 @@ fn language_attr_key() -> Retained<NSAttributedStringKey> {
     NSString::from_str("NSLanguage")
 }
 
+// UIKit inputs do not currently apply letterSpacing. Preserve that behavior;
+// only add the explicit disable-kerning attribute at zero spacing.
+fn input_kern_off(config: &InputConfig) -> bool {
+    config.style.letter_spacing == Points::ZERO
+        && config.style.font_feature_settings.get(*b"kern") == Some(0)
+}
+
 /// Whether every character in `attr` already carries `NSLanguage` matching
 /// `wanted` (`None` meaning absent).
 fn attributed_matches_language(
@@ -2184,20 +3200,25 @@ fn attributed_matches_language(
     key: &NSAttributedStringKey,
     wanted: Option<&NSString>,
 ) -> bool {
+    attributed_matches(attr, key, |current| match (current, wanted) {
+        (None, None) => true,
+        (Some(found), Some(expected)) => found.downcast_ref::<NSString>() == Some(expected),
+        _ => false,
+    })
+}
+
+fn attributed_matches(
+    attr: &NSAttributedString,
+    key: &NSAttributedStringKey,
+    matches: impl Fn(Option<&AnyObject>) -> bool,
+) -> bool {
     let len = attr.length();
     let mut index = 0;
     while index < len {
         let mut effective = NSRange::new(0, 0);
         // SAFETY: `index < len` and `effective` is a valid writable out-pointer.
         let current = unsafe { attr.attribute_atIndex_effectiveRange(key, index, &mut effective) };
-        let matches = match (current, wanted) {
-            (None, None) => true,
-            (Some(found), Some(expected)) => found
-                .downcast_ref::<NSString>()
-                .is_some_and(|s| s == expected),
-            _ => false,
-        };
-        if !matches {
+        if !matches(current.as_deref()) {
             return false;
         }
         index = effective
@@ -2208,10 +3229,27 @@ fn attributed_matches_language(
     true
 }
 
-/// Applies `config.locale` to a single-line `UITextField`. Caller must ensure
+fn attributed_matches_kern(attr: &NSAttributedString, off: bool) -> bool {
+    // SAFETY: immutable UIKit attribute key.
+    attributed_matches(attr, unsafe { NSKernAttributeName }, |current| {
+        kern_matches(current, off)
+    })
+}
+
+fn kern_matches(current: Option<&AnyObject>, off: bool) -> bool {
+    if off {
+        current
+            .and_then(|v| v.downcast_ref::<NSNumber>())
+            .is_some_and(|v| v.doubleValue() == 0.0)
+    } else {
+        current.is_none()
+    }
+}
+
+/// Applies locale and explicit kerning to a single-line `UITextField`. Caller must ensure
 /// no IME marked text is active (`setDefaultTextAttributes:` updates existing
 /// text as well as subsequent typing).
-fn apply_field_locale(field: &UITextField, config: &InputConfig) {
+fn apply_field_attributes(field: &UITextField, config: &InputConfig, kern: Option<bool>) {
     let key = language_attr_key();
     let wanted = config.locale.map(|l| NSString::from_str(l.as_str()));
     let sel = selection(field.as_ref());
@@ -2222,23 +3260,16 @@ fn apply_field_locale(field: &UITextField, config: &InputConfig) {
             Some(value) => defaults.insert(&*key, &**value),
             None => defaults.removeObjectForKey(&*key),
         }
-        field.setDefaultTextAttributes(&defaults);
-    }
-    if let Some(typing) = field.typingAttributes() {
-        let updated = NSMutableDictionary::dictionaryWithDictionary(&typing);
-        // SAFETY: same valid key/value types as above.
-        unsafe {
-            match &wanted {
-                Some(value) => updated.insert(&*key, &**value),
-                None => updated.removeObjectForKey(&*key),
-            }
-            field.setTypingAttributes(Some(&updated));
+        if let Some(off) = kern {
+            set_kern_attribute(&defaults, off);
         }
+        field.setDefaultTextAttributes(&defaults);
     }
     if !config.secure
         && let Some(current) = field.attributedText()
         && current.length() > 0
-        && !attributed_matches_language(&current, &key, wanted.as_deref())
+        && (!attributed_matches_language(&current, &key, wanted.as_deref())
+            || kern.is_some_and(|off| !attributed_matches_kern(&current, off)))
     {
         let mutable = NSMutableAttributedString::initWithAttributedString(
             NSMutableAttributedString::alloc(),
@@ -2252,29 +3283,154 @@ fn apply_field_locale(field: &UITextField, config: &InputConfig) {
                 None => mutable.removeAttribute_range(&key, range),
             }
         }
+        if let Some(off) = kern {
+            set_storage_kern(&mutable, range, off);
+        }
         field.setAttributedText(Some(&mutable));
     }
     if let Some((a, b)) = sel {
         set_selection(field.as_ref(), a, b);
     }
+    // Restoring selection can reset typing attributes.
+    if let Some(typing) = field.typingAttributes() {
+        let updated = NSMutableDictionary::dictionaryWithDictionary(&typing);
+        // SAFETY: same valid key/value types as above.
+        unsafe {
+            match &wanted {
+                Some(value) => updated.insert(&*key, &**value),
+                None => updated.removeObjectForKey(&*key),
+            }
+            if let Some(off) = kern {
+                set_kern_attribute(&updated, off);
+            }
+            field.setTypingAttributes(Some(&updated));
+        }
+    }
 }
 
-/// Applies `locale` to a multiline `UITextView`'s typing attributes and
-/// existing `textStorage`. Caller must ensure no IME marked text is active.
-fn apply_text_view_locale(view: &UITextView, locale: Option<nsh_core::platform::Locale>) {
+/// How a text area lays out its lines: as tall as the core measures the
+/// input (its first line, then each next one a pitch below), which sizes an
+/// input as tall as its text. TextKit's own lines are the font's unrounded
+/// line height (19.09 pt for the 16 pt system font, where CoreText's is 19)
+/// and never take `lineHeight`: the text outgrew such a box by a point at
+/// one line, so it scrolled and bounced under a swipe, and a taller
+/// `lineHeight` left the text packed at the top of its box.
+///
+/// Each line is as tall as the core's first: a fragment of the paragraph's
+/// minimum and maximum line height, and the font's leading that TextKit
+/// adds below it, taken off rounded up so that the line is never taller
+/// than the core's (the text view rounds its content size up). At a
+/// `lineHeight`, the core steps the lines after the first of a font with a
+/// leading (Times New Roman) that much further apart; TextKit's lines stay
+/// that much closer, as spacing between them would also go under an empty
+/// text view's line and make it outgrow its box.
+///
+/// TextKit sets the glyphs on the bottom of their fragment, where the core
+/// centers them in their line: the text container's `top` (negative) lifts
+/// them by half the line's space over the font's (the text view's content
+/// size leaves a negative inset out), and `bottom` is what the core's first
+/// line has over its pitch. A `lineHeight` below the font's clips the
+/// glyphs at the top, as AppKit's text view does, where the core centers
+/// them.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+struct AreaLines {
+    /// A line fragment's height.
+    fragment: CGFloat,
+    /// The text container's inset above the first line.
+    top: CGFloat,
+    /// The text container's inset below the last line.
+    bottom: CGFloat,
+}
+
+impl AreaLines {
+    /// Lines of `style`, whose font is `font`.
+    fn new(style: &ResolvedTextStyle, font: &UIFont) -> AreaLines {
+        use nsh_core::{AttributedText, TextEngine as _};
+
+        // Measured as the core measures the input, so that they agree for
+        // any font: CoreText steps the lines of some (Helvetica: 20 pt at
+        // 16 pt) further apart than their ascender and descender.
+        let engine = text::CoreTextEngine::default();
+        let height = |value: &str, style: ResolvedTextStyle| {
+            let mut text = AttributedText::default();
+            text.push(value, style);
+            engine.measure(&engine.prepare(&text), None).height.0 as CGFloat
+        };
+        let first = height("A", *style);
+        let pitch = height("A\nA", *style) - first;
+        let natural = height(
+            "A",
+            ResolvedTextStyle {
+                line_height: Points::ZERO,
+                line_height_multiple: 0.0,
+                ..*style
+            },
+        );
+        let line = first.min(pitch);
+        let lift = ((line - natural) / 2.0).max(0.0);
+        // SAFETY: a plain getter of a valid font.
+        let leading = unsafe { font.leading() }.ceil();
+        AreaLines {
+            fragment: line - leading,
+            top: -lift,
+            bottom: first - line,
+        }
+    }
+}
+
+/// A text area's paragraph style: its alignment and [`AreaLines`].
+fn paragraph(lines: AreaLines, align: NSTextAlignment) -> Retained<NSParagraphStyle> {
+    let style = NSMutableParagraphStyle::new();
+    style.setAlignment(align);
+    style.setMinimumLineHeight(lines.fragment);
+    style.setMaximumLineHeight(lines.fragment);
+    Retained::into_super(style)
+}
+
+fn text_alignment(align: TextAlign) -> NSTextAlignment {
+    match align {
+        // Natural follows the editor's (mirrored) direction.
+        TextAlign::Auto => NSTextAlignment::Natural,
+        TextAlign::Left | TextAlign::Justify => NSTextAlignment::Left,
+        TextAlign::Center => NSTextAlignment::Center,
+        TextAlign::Right => NSTextAlignment::Right,
+    }
+}
+
+/// Applies locale, explicit kerning and `paragraph` to a multiline
+/// `UITextView`'s typing attributes and existing `textStorage`. Caller must
+/// ensure no IME marked text is active.
+fn apply_text_view_attributes(
+    view: &UITextView,
+    locale: Option<nsh_core::platform::Locale>,
+    kern: Option<bool>,
+    paragraph: &NSParagraphStyle,
+) {
     let key = language_attr_key();
     let wanted = locale.map(|l| NSString::from_str(l.as_str()));
-    let typing = NSMutableDictionary::dictionaryWithDictionary(&view.typingAttributes());
-    // SAFETY: `NSLanguage` is a valid CoreText/UIKit attribute key taking an `NSString`.
-    unsafe {
-        match &wanted {
-            Some(value) => typing.insert(&*key, &**value),
-            None => typing.removeObjectForKey(&*key),
-        }
-        view.setTypingAttributes(&typing);
-    }
     let storage = view.textStorage();
     let len = storage.length();
+    if len > 0 {
+        let range = NSRange::new(0, len);
+        let mut effective = NSRange::new(0, 0);
+        // SAFETY: `range` is within storage bounds; the paragraph style
+        // attribute takes an `NSParagraphStyle`.
+        unsafe {
+            let current = storage.attribute_atIndex_longestEffectiveRange_inRange(
+                NSParagraphStyleAttributeName,
+                0,
+                &mut effective,
+                range,
+            );
+            let same = current
+                .as_deref()
+                .and_then(|current| current.downcast_ref::<NSParagraphStyle>())
+                .is_some_and(|current| current == paragraph);
+            if effective != range || !same {
+                storage.addAttribute_value_range(NSParagraphStyleAttributeName, paragraph, range);
+            }
+        }
+    }
     if len > 0 && !attributed_matches_language(&storage, &key, wanted.as_deref()) {
         let range = NSRange::new(0, len);
         // SAFETY: `range` is within storage bounds; `key` is `NSLanguage`.
@@ -2285,11 +3441,66 @@ fn apply_text_view_locale(view: &UITextView, locale: Option<nsh_core::platform::
             }
         }
     }
+    if let Some(off) = kern
+        && len > 0
+        && !attributed_matches_kern(&storage, off)
+    {
+        set_storage_kern(&storage, NSRange::new(0, len), off);
+    }
+    let typing = NSMutableDictionary::dictionaryWithDictionary(&view.typingAttributes());
+    // SAFETY: `NSLanguage` is a valid CoreText/UIKit attribute key taking an `NSString`.
+    unsafe {
+        match &wanted {
+            Some(value) => typing.insert(&*key, &**value),
+            None => typing.removeObjectForKey(&*key),
+        }
+        if let Some(off) = kern {
+            set_kern_attribute(&typing, off);
+        }
+        typing.insert(NSParagraphStyleAttributeName, paragraph);
+        view.setTypingAttributes(&typing);
+    }
+}
+
+fn typing_matches_kern(typing: &NSDictionary<NSAttributedStringKey, AnyObject>, off: bool) -> bool {
+    // SAFETY: immutable UIKit attribute key.
+    kern_matches(
+        typing
+            .objectForKey(unsafe { NSKernAttributeName })
+            .as_deref(),
+        off,
+    )
+}
+
+fn set_kern_attribute(
+    attributes: &NSMutableDictionary<NSAttributedStringKey, AnyObject>,
+    off: bool,
+) {
+    // SAFETY: NSKernAttributeName takes an NSNumber.
+    unsafe {
+        if off {
+            attributes.insert(NSKernAttributeName, &*NSNumber::new_f64(0.0));
+        } else {
+            attributes.removeObjectForKey(NSKernAttributeName);
+        }
+    }
+}
+
+fn set_storage_kern(storage: &NSMutableAttributedString, range: NSRange, off: bool) {
+    // SAFETY: callers pass a range covering storage; NSKernAttributeName takes an NSNumber.
+    unsafe {
+        if off {
+            storage.addAttribute_value_range(NSKernAttributeName, &NSNumber::new_f64(0.0), range);
+        } else {
+            storage.removeAttribute_range(NSKernAttributeName, range);
+        }
+    }
 }
 
 fn placeholder_attributed(
     config: &InputConfig,
     font: &objc2_ui_kit::UIFont,
+    paragraph: Option<&NSParagraphStyle>,
 ) -> Retained<NSAttributedString> {
     let color = config
         .placeholder_color
@@ -2301,6 +3512,12 @@ fn placeholder_attributed(
     unsafe {
         attributes.insert(NSFontAttributeName, font);
         attributes.insert(NSForegroundColorAttributeName, &color);
+        if let Some(paragraph) = paragraph {
+            attributes.insert(NSParagraphStyleAttributeName, paragraph);
+        }
+        if input_kern_off(config) {
+            set_kern_attribute(&attributes, true);
+        }
         if let Some(locale) = config.locale {
             let key = language_attr_key();
             let value = NSString::from_str(locale.as_str());
@@ -2320,6 +3537,176 @@ fn placeholder_attributed(
 fn ui_color(color: Color) -> Retained<UIColor> {
     let (r, g, b, a) = color.to_f64();
     UIColor::colorWithRed_green_blue_alpha(r, g, b, a)
+}
+
+/// The text a sink ([`is_sink`]) stands for, as its editor gives it in the
+/// input's accessibility value ([`nsh_core::AccessibilityValue::text_selection`],
+/// nsh#5292): accessibility clients read the sink as the text box its
+/// parent is, with the editor's text, selection and selection's rects. The
+/// sink's own text and `UITextInput` stay the keyboard's.
+pub(crate) struct SinkText {
+    /// The editor's text.
+    value: std::sync::Arc<str>,
+    /// What answers clients' ranged reads ([`SinkMirror`]).
+    mirror: Retained<SinkMirror>,
+}
+
+/// A text view that is never shown nor focused, holding a sink's editor
+/// text and selection: the sink's `accessibilityTextInputResponder`, which
+/// UIKit's accessibility reads a range's text and bounds through
+/// (`_accessibilityBoundsForRange:` asks it for `selectionRectsForRange:`,
+/// converted from its `textInputView`). The keyboard keeps the sink's own
+/// `UITextInput`, whose text is only the context before the caret.
+pub(crate) struct SinkMirrorIvars {
+    /// The input's outer view: the selection's rects are relative to it.
+    input: RefCell<Weak<UIView>>,
+    /// The selection, UTF-16 offsets into the text.
+    selection: Cell<(u32, u32)>,
+    /// The selection's rects, in the input's coordinates.
+    rects: RefCell<Vec<CGRect>>,
+}
+
+define_class!(
+    /// See [`SinkMirrorIvars`].
+    #[unsafe(super(UITextView, UIView, UIResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = SinkMirrorIvars]
+    pub(crate) struct SinkMirror;
+
+    impl SinkMirror {
+        /// Rects are given in the input's coordinates.
+        #[unsafe(method_id(textInputView))]
+        fn text_input_view(&self) -> Retained<UIView> {
+            match self.ivars().input.borrow().load() {
+                Some(input) => input,
+                // SAFETY: calling the superclass implementation.
+                None => unsafe { msg_send![super(self), textInputView] },
+            }
+        }
+
+        #[unsafe(method_id(selectionRectsForRange:))]
+        fn selection_rects(&self, range: &UITextRange) -> Retained<NSArray<UITextSelectionRect>> {
+            // SAFETY: a main-thread-only class: UIKit calls it there.
+            let mtm = unsafe { MainThreadMarker::new_unchecked() };
+            let rects = self.rects_for(range);
+            let last = rects.len().saturating_sub(1);
+            let rects: Vec<_> = rects
+                .into_iter()
+                .enumerate()
+                .map(|(i, r)| crate::text_selection::SelectionRect::line(mtm, r, i == 0, i == last))
+                .collect();
+            NSArray::from_retained_slice(&rects)
+        }
+
+        #[unsafe(method(firstRectForRange:))]
+        fn first_rect(&self, range: &UITextRange) -> CGRect {
+            self.rects_for(range).first().copied().unwrap_or(NULL_RECT)
+        }
+    }
+);
+
+impl SinkMirror {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(SinkMirrorIvars {
+            input: RefCell::default(),
+            selection: Cell::new((0, 0)),
+            rects: RefCell::default(),
+        });
+        // SAFETY: UITextView's designated initializer.
+        unsafe {
+            msg_send![super(this), initWithFrame: CGRect::ZERO, textContainer: Option::<&AnyObject>::None]
+        }
+    }
+
+    /// The selection's rects for the selection itself or an empty range at
+    /// either of its ends (what a client asks to draw by the caret), else
+    /// none: the editor gives no rects for other text.
+    fn rects_for(&self, range: &UITextRange) -> Vec<CGRect> {
+        let start = self.beginningOfDocument();
+        let from = self.offsetFromPosition_toPosition(&start, &range.start());
+        let to = self.offsetFromPosition_toPosition(&start, &range.end());
+        let (a, b) = self.ivars().selection.get();
+        let (a, b) = (a as isize, b as isize);
+        let at = (from == a && to == b) || (from == to && (from == a || from == b));
+        if at {
+            self.ivars().rects.borrow().clone()
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+/// A sink's frame for accessibility clients: the text box it types into,
+/// its outer view's parent, on screen.
+fn sink_frame(ivars: &InputIvars) -> Option<CGRect> {
+    let text = ivars.sink_text.borrow();
+    let input = text.as_ref()?.mirror.ivars().input.borrow().load()?;
+    let parent = input.superview()?;
+    Some(objc2_ui_kit::UIAccessibilityConvertFrameToScreenCoordinates(parent.bounds(), &parent))
+}
+
+impl Input {
+    /// What the sink stands for to accessibility clients, from the input's
+    /// accessibility value ([`SinkText`]); `None` for any other input.
+    pub(crate) fn set_accessibility_value(
+        &self,
+        mtm: MainThreadMarker,
+        value: Option<&nsh_core::AccessibilityValue>,
+    ) {
+        let Some(ivars) = ivars_of(self.editor_view()) else {
+            return;
+        };
+        let given = value.and_then(|v| {
+            Some((
+                v.text.clone()?,
+                v.text_selection?,
+                v.text_selection_rects.clone(),
+            ))
+        });
+        let Some((text, selection, rects)) = given else {
+            ivars.sink_text.replace(None);
+            return;
+        };
+        // Updated outside the borrow: UIKit's accessibility may read the
+        // sink while the mirror changes.
+        let current = ivars.sink_text.borrow_mut().take();
+        let mirror = match current {
+            Some(t) => t.mirror,
+            None => SinkMirror::new(mtm),
+        };
+        mirror
+            .ivars()
+            .input
+            .replace(Weak::from_retained(&self.container));
+        if mirror.text().to_string() != *text {
+            mirror.setText(Some(&NSString::from_str(&text)));
+        }
+        // Within the text: UIKit raises for a range past its end.
+        let len = text.encode_utf16().count() as u32;
+        let (a, b) = (
+            selection.0.min(selection.1).min(len),
+            selection.0.max(selection.1).min(len),
+        );
+        mirror.ivars().selection.set((a, b));
+        // Deprecated for `selectedRanges` (iOS 26), which older systems lack.
+        #[allow(deprecated)]
+        mirror.setSelectedRange(NSRange::new(a as usize, (b - a) as usize));
+        mirror.ivars().rects.replace(
+            rects
+                .iter()
+                .map(|r| {
+                    CGRect::new(
+                        CGPoint::new(r.origin.x.0 as CGFloat, r.origin.y.0 as CGFloat),
+                        CGSize::new(r.size.width.0 as CGFloat, r.size.height.0 as CGFloat),
+                    )
+                })
+                .collect(),
+        );
+        ivars.sink_text.replace(Some(SinkText {
+            value: text,
+            mirror,
+        }));
+    }
 }
 
 /// Whether an input draws no caret and no text: another view's sink for
@@ -2560,7 +3947,7 @@ mod tests {
     #[test]
     #[ignore = "requires a UIKit main-thread harness"]
     #[allow(clippy::field_reassign_with_default)]
-    fn locale_updates_apply_to_existing_text_and_defer_during_composition() {
+    fn attribute_updates_apply_to_existing_text_and_defer_during_composition() {
         use std::{cell::RefCell, sync::Arc};
 
         use dispatch2::MainThreadBound;
@@ -2598,6 +3985,7 @@ mod tests {
         );
 
         let key = language_attr_key();
+        let kern_off = nsh_core::FontFeatureSettings::new(&[(*b"kern", 0)]).unwrap();
         let zh = nsh_core::platform::Locale::parse("zh-CN").unwrap();
         let ja = nsh_core::platform::Locale::parse("ja").unwrap();
         let hk = nsh_core::platform::Locale::parse("zh-HK").unwrap();
@@ -2620,13 +4008,15 @@ mod tests {
             input.configure(cfg.clone(), &target, mtm);
             input.set_value("直骨", 0);
 
-            let check_lang = |input: &Input, expected: &NSString| match &input.editor {
+            let check_lang = |input: &Input, expected: &NSString, off| match &input.editor {
                 Editor::Line(field) => {
                     let attr = field.attributedText().expect("field attributedText");
                     assert!(
                         attributed_matches_language(&attr, &key, Some(expected)),
                         "field attributedText did not carry {expected}"
                     );
+                    assert!(attributed_matches_kern(&attr, off));
+                    assert!(typing_matches_kern(&field.defaultTextAttributes(), off));
                 }
                 Editor::Area { view, .. } => {
                     let storage = view.textStorage();
@@ -2634,9 +4024,21 @@ mod tests {
                         attributed_matches_language(&storage, &key, Some(expected)),
                         "textStorage did not carry {expected}"
                     );
+                    assert!(attributed_matches_kern(&storage, off));
+                    assert!(typing_matches_kern(&view.typingAttributes(), off));
                 }
             };
-            check_lang(&input, &zh_ns);
+            check_lang(&input, &zh_ns, false);
+
+            // A feature-only change must not be skipped by the locale cache.
+            cfg.style.font_feature_settings = kern_off;
+            input.configure(cfg.clone(), &target, mtm);
+            check_lang(&input, &zh_ns, true);
+            input.configure(cfg.clone(), &target, mtm);
+            check_lang(&input, &zh_ns, true);
+            cfg.style.font_feature_settings = Default::default();
+            input.configure(cfg.clone(), &target, mtm);
+            check_lang(&input, &zh_ns, false);
 
             // Start a real UIKit marked-text composition through UITextInput
             // and reconfigure with a new locale while the marked range is live.
@@ -2662,10 +4064,15 @@ mod tests {
             input.compose(marked_text(input.editor_view()));
 
             cfg.locale = Some(ja);
+            cfg.style.font_feature_settings = kern_off;
             input.configure(cfg.clone(), &target, mtm);
             assert!(
-                input.pending_locale,
+                input.pending_attributes,
                 "locale update should defer during marked text (multiline={multiline})"
+            );
+            assert!(
+                input.pending_font,
+                "font update must defer during marked text"
             );
             assert_eq!(
                 marked_text(input.editor_view()).as_deref(),
@@ -2684,13 +4091,35 @@ mod tests {
             let _: () = unsafe { msg_send![input.editor_view(), unmarkText] };
             assert_eq!(marked_text(input.editor_view()), None);
             input.compose(None);
-            assert!(!input.pending_locale);
-            check_lang(&input, &ja_ns);
+            assert!(!input.pending_attributes);
+            assert!(!input.pending_font);
+            check_lang(&input, &ja_ns, true);
+
+            // The selection callback must restore typing attributes even when
+            // neither the text nor the composition changed.
+            input.select(0, 0);
+            let typing = input
+                .editor
+                .typing_attributes()
+                .expect("focused editor typing attributes");
+            let typing = NSMutableDictionary::dictionaryWithDictionary(&typing);
+            set_kern_attribute(&typing, false);
+            input.editor.set_typing_attributes(&typing);
+            input.compose(None);
+            let typing = input
+                .editor
+                .typing_attributes()
+                .expect("focused editor typing attributes");
+            assert!(
+                typing_matches_kern(&typing, true),
+                "selection callback lost explicit kerning"
+            );
 
             // Subsequent locale switch outside composition applies immediately.
             cfg.locale = Some(hk);
+            cfg.style.font_feature_settings = Default::default();
             input.configure(cfg, &target, mtm);
-            check_lang(&input, &hk_ns);
+            check_lang(&input, &hk_ns, false);
 
             input.editor_view().resignFirstResponder();
             input.container.removeFromSuperview();
@@ -2794,5 +4223,141 @@ mod tests {
             wrapped.size.height > content_first.size.height,
             "{wrapped:?}"
         );
+    }
+
+    /// A text area's text is as tall as the core measures it, which is the
+    /// box an input as tall as its text gets, in fonts whose lines CoreText
+    /// steps by their ascender and descender (the system font: TextKit's own
+    /// unrounded pitch made one line a point taller, so it scrolled and
+    /// bounced under a swipe), by more (Helvetica) and with a leading (Times
+    /// New Roman), empty, and at a `lineHeight`, which TextKit did not take.
+    /// Never taller: where the core steps the lines after the first further
+    /// apart (Times New Roman at a `lineHeight`), they stay as tall as the
+    /// first.
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn a_text_area_lays_its_lines_out_as_the_core_measures_them() {
+        use std::{cell::RefCell, sync::Arc};
+
+        use dispatch2::MainThreadBound;
+        use nsh_core::{
+            AttributedText, FontFamily, MountBatch, TextEngine,
+            prelude::{IntoElement, component, view},
+        };
+
+        struct NoopSink;
+        impl nsh_engine::MountSink for NoopSink {
+            fn submit(&self, _batch: MountBatch) {}
+        }
+
+        #[component]
+        fn EmptyApp() -> impl IntoElement {
+            view()
+        }
+
+        // SAFETY: the input and its views are made, used and dropped on this
+        // test thread alone, never in a UIWindow.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let engine = nsh_engine::Engine::start(
+            nsh_engine::EngineConfig::new(
+                nsh_engine::App::Rust(nsh_engine::Root::of::<EmptyApp>()),
+            ),
+            crate::text::CoreTextEngine::default,
+            NoopSink,
+        )
+        .expect("engine starts");
+        let shared = Arc::new(MainThreadBound::new(RefCell::new(None), mtm));
+        let target = EventTarget::new(
+            mtm,
+            engine.control(),
+            shared.clone(),
+            crate::scroll_watch::SurfaceScrolls::default(),
+        );
+        let text_engine = crate::text::CoreTextEngine::default();
+        let width = 240.0;
+
+        let mut laid = Vec::new();
+        for family in [None, Some("Helvetica"), Some("Times New Roman")] {
+            for line_height in [0.0, 28.0] {
+                for value in ["", "Ask anything", "One\nTwo\nThree"] {
+                    let style = ResolvedTextStyle {
+                        font_size: Points(16.0),
+                        line_height: Points(line_height),
+                        font_family: family.map(FontFamily::new),
+                        ..Default::default()
+                    };
+                    laid.push((family, line_height, value, style));
+                }
+            }
+        }
+        let laid: Vec<_> = laid
+            .into_iter()
+            .map(|(family, line_height, value, style)| {
+                let mut text = AttributedText::default();
+                // An empty input measures as a line (`mount.rs`).
+                text.push(if value.is_empty() { " " } else { value }, style);
+                let measure = |text: &AttributedText| {
+                    text_engine
+                        .measure(&text_engine.prepare(text), Some(Points(width)))
+                        .height
+                        .0 as CGFloat
+                };
+                let measured = measure(&text);
+                let mut line = AttributedText::default();
+                line.push(" ", style);
+                // Lines as tall as the core's first, never further apart
+                // than the core's.
+                let lines = value.split('\n').count() as CGFloat;
+                let expected = measured.min(lines * measure(&line));
+
+                let mut config = InputConfig::default();
+                config.multiline = true;
+                config.style = style;
+                let mut input = Input::new(mtm, 6, &target);
+                input.configure(config, &target, mtm);
+                let Editor::Area { view, .. } = &input.editor else {
+                    panic!("a multiline input has a text area");
+                };
+                let view = view.clone();
+                // Its selection callbacks reach for the main thread's
+                // mounter, which this test has none of.
+                // SAFETY: `None` clears the delegate.
+                unsafe { view.setDelegate(None) };
+                // Replacing other text, as an input cleared after a send:
+                // an empty text view's line is its typing attributes'.
+                input.set_value("Earlier\ntext", 0);
+                input.set_value(value, 0);
+                input.set_content(Bounds::new(
+                    point(px(0.0), px(0.0)),
+                    size(px(width), px(measured as f32)),
+                ));
+                view.layoutIfNeeded();
+                let content = view.contentSize().height;
+                drop(input);
+                (family, line_height, value, measured, expected, content)
+            })
+            .collect();
+
+        // Taken apart before the checks: a `MainThreadBound` dropped off the
+        // main thread waits for it, which a failed check would leave waiting.
+        drop(target);
+        drop(engine);
+        if let Ok(bound) = Arc::try_unwrap(shared) {
+            let _ = bound.into_inner(mtm);
+        }
+
+        let off: Vec<_> = laid
+            .iter()
+            .filter(|(.., expected, content)| (content - expected).abs() >= 0.5)
+            .map(
+                |(family, line_height, value, measured, expected, content)| {
+                    format!(
+                        "{value:?} in {family:?} at lineHeight {line_height}: the text view's \
+                     text is {content} tall, not {expected} (the core measured {measured})"
+                    )
+                },
+            )
+            .collect();
+        assert!(off.is_empty(), "{off:#?}");
     }
 }

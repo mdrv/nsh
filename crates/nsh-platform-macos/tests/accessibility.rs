@@ -7,11 +7,32 @@
 #[path = "accessibility/actions.rs"]
 mod actions;
 #[cfg(target_os = "macos")]
+#[path = "accessibility/editor.rs"]
+mod editor;
+#[cfg(target_os = "macos")]
+#[path = "accessibility/initial_disabled.rs"]
+mod initial_disabled;
+#[cfg(target_os = "macos")]
 #[path = "accessibility/input_confirm.rs"]
 mod input_confirm;
 #[cfg(target_os = "macos")]
 #[path = "accessibility/leaf_frames.rs"]
 mod leaf_frames;
+#[cfg(target_os = "macos")]
+#[path = "accessibility/other_thread.rs"]
+mod other_thread;
+#[cfg(target_os = "macos")]
+#[path = "accessibility/overlap.rs"]
+mod overlap;
+#[cfg(target_os = "macos")]
+#[path = "accessibility/rich_editor.rs"]
+mod rich_editor;
+#[cfg(target_os = "macos")]
+#[path = "accessibility/ruled_rows.rs"]
+mod ruled_rows;
+#[cfg(target_os = "macos")]
+#[path = "accessibility/sink_text.rs"]
+mod sink_text;
 #[cfg(target_os = "macos")]
 #[path = "accessibility/table.rs"]
 mod table;
@@ -23,6 +44,13 @@ fn main() {
     input_confirm::run();
     actions::run();
     leaf_frames::run();
+    overlap::run();
+    ruled_rows::run();
+    sink_text::run();
+    rich_editor::run();
+    editor::run();
+    other_thread::run();
+    initial_disabled::run();
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -101,6 +129,16 @@ mod macos {
                     .test_id("button")
                     .on_press(|| {})
                     .child(name("Save", "Save all")),
+            )
+            // A plain row with a rule in the button is no element of its
+            // own: the button reads the text in it once (#2066).
+            .child(
+                view().test_id("ruled-button").on_press(|| {}).child(
+                    view()
+                        .border_b_1()
+                        .border_color(rgba(0x22c55eff))
+                        .child(name("Send", "Send all")),
+                ),
             )
             .child(inline_links())
             .child(geometry())
@@ -438,14 +476,23 @@ mod macos {
             )
     }
 
+    fn native_field(view: &NSView) -> Option<Retained<NSTextField>> {
+        view.retain()
+            .downcast::<NSTextField>()
+            .ok()
+            .or_else(|| view.subviews().iter().find_map(|c| native_field(&c)))
+    }
+
+    fn ax_linked(source: &AnyObject) -> Vec<Retained<AnyObject>> {
+        // SAFETY: NSAccessibility getter on live AppKit element.
+        let arr: Option<Retained<NSArray>> =
+            unsafe { msg_send![source, accessibilityLinkedUIElements] };
+        arr.map_or_else(Vec::new, |a| {
+            (0..a.count()).map(|i| a.objectAtIndex(i)).collect()
+        })
+    }
+
     fn check_input_roles(app: &AppView, root: &NSView) {
-        fn native_field(view: &NSView) -> Option<Retained<NSTextField>> {
-            view.retain().downcast::<NSTextField>().ok().or_else(|| {
-                view.subviews()
-                    .iter()
-                    .find_map(|child| native_field(&child))
-            })
-        }
         app.load(Root::of::<InputRoles>().into());
         until("input roles mount", || find(root, "choice").is_some());
         for (id, role) in [
@@ -507,6 +554,84 @@ mod macos {
         }
         check_labelled_inputs(root);
         println!("input accessibility: text fields and editable combobox relations ok");
+    }
+
+    #[component]
+    fn ControlTargets() -> impl IntoElement {
+        use AccessibilityRole as R;
+        let [design, docs, api] = std::array::from_fn(|_| element_ref());
+        let open = signal(true);
+        let tagged = |id, role, r| view().element_ref(&r).test_id(id).role(role);
+        view()
+            .flex_1()
+            .child(
+                view()
+                    .test_id("Projects")
+                    .role(R::Button)
+                    .accessibility_controls(vec![design, docs])
+                    .on_press(move || open.set(!open.get())),
+            )
+            .child(
+                nsh_base::input()
+                    .test_id("multi-combo")
+                    .role(R::Combobox)
+                    .label("Jump")
+                    .default_value("Jump")
+                    .w(px(200.0))
+                    .h(px(30.0))
+                    .accessibility_controls(vec![design, docs]),
+            )
+            .child(when(open, move || {
+                view()
+                    .child(tagged("Design", R::Row, design))
+                    .child(tagged("Docs", R::Row, docs).accessibility_controls(Some(api)))
+                    .child(tagged("API", R::Row, api))
+            }))
+    }
+
+    fn check_control_targets(app: &AppView, root: &NSView) {
+        app.load(Root::of::<ControlTargets>().into());
+        until("control targets mount", || {
+            ["Projects", "Design", "Docs", "API"]
+                .iter()
+                .all(|n| view_with_id(root, n).is_some())
+                && view_with_id(root, "multi-combo")
+                    .and_then(|v| native_field(&v))
+                    .is_some()
+        });
+        NSRunLoop::currentRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.05));
+
+        let id = |name| view_with_id(root, name).unwrap();
+        let assert_ptrs = |src: &AnyObject, want: &[&AnyObject]| {
+            let got = ax_linked(src);
+            assert_eq!(got.len(), want.len());
+            for (obj, expected) in got.iter().zip(want) {
+                assert!(std::ptr::eq(&**obj, *expected));
+            }
+        };
+
+        let projects = id("Projects");
+        let combo = native_field(&id("multi-combo")).unwrap();
+        let combo_cell = combo.cell().unwrap();
+        assert_ptrs(&projects, &[id("Design").as_ref(), id("Docs").as_ref()]);
+        assert_ptrs(&id("Docs"), &[id("API").as_ref()]);
+        assert_ptrs(&combo, &[id("Design").as_ref(), id("Docs").as_ref()]);
+        assert_ptrs(&combo_cell, &[id("Design").as_ref(), id("Docs").as_ref()]);
+
+        assert!(projects.accessibilityPerformPress());
+        until("disclosure collapses", || {
+            view_with_id(root, "Docs").is_none()
+        });
+        assert_ptrs(&projects, &[]);
+        assert_ptrs(&combo, &[]);
+        assert_ptrs(&combo_cell, &[]);
+
+        assert!(projects.accessibilityPerformPress());
+        until("disclosure reopens", || view_with_id(root, "API").is_some());
+        assert_ptrs(&projects, &[id("Design").as_ref(), id("Docs").as_ref()]);
+        assert_ptrs(&id("Docs"), &[id("API").as_ref()]);
+        assert_ptrs(&combo, &[id("Design").as_ref(), id("Docs").as_ref()]);
+        assert_ptrs(&combo_cell, &[id("Design").as_ref(), id("Docs").as_ref()]);
     }
 
     /// A labelled input is one element, its editor, which has the input's
@@ -710,6 +835,7 @@ mod macos {
         assert_eq!(read(&root, "labelled"), (None, Some("Fixed".into()), 0));
         // A button reads its name as its label.
         assert_eq!(read(&root, "button"), (Some("Save".into()), None, 0));
+        assert_eq!(read(&root, "ruled-button"), (Some("Send".into()), None, 0));
 
         check_inline_links(&root);
 
@@ -724,6 +850,10 @@ mod macos {
         );
         assert_eq!(read(&root, "labelled"), (None, Some("Fixed".into()), 0));
         assert_eq!(read(&root, "button"), (Some("Save all".into()), None, 0));
+        assert_eq!(
+            read(&root, "ruled-button"),
+            (Some("Send all".into()), None, 0)
+        );
 
         // A scroll view's content is read in the order it is on screen,
         // not the order its views were made in; elsewhere the tree's order
@@ -825,6 +955,7 @@ mod macos {
         assert_eq!(read(&dialog, "save"), (Some("Save".into()), None, 0));
 
         check_input_roles(&app, &root);
+        check_control_targets(&app, &root);
 
         app.stop();
         window.close();

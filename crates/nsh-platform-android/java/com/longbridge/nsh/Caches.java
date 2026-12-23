@@ -7,10 +7,10 @@ import android.util.Log;
 
 /**
  * Lets go of what the process keeps only to draw faster when the system runs short of memory or the app goes to
- * the background ({@link MemoryTrim} says when): decoded and prefetched images ({@link Images}), baked shadows
- * ({@link Decor}), menu icons ({@link SystemMenus}) and the decoded images and drawings of the Rust side
- * ({@link Native#trimCaches}). What a view shows stays: it holds its own reference, and the caches are filled again
- * as views ask.
+ * the background ({@link MemoryTrim} says when): prefetched bytes ({@link Images}), baked shadows ({@link Decor}),
+ * canvas shadow masks ({@link CanvasShadows}), menu icons ({@link SystemMenus}), and bitmaps and drawings in the
+ * shared Rust budget ({@link Native#trimCaches}). A view holds a lease while it shows a cached bitmap, and the caches
+ * are filled again as views ask.
  *
  * <p>One callback per process, registered on the application's context by the first view created, so it serves a
  * packaged app and an app embedding NSH alike, whichever activities show the views. The system calls it on the UI
@@ -54,6 +54,7 @@ final class Caches {
     private static void clear(int level) {
         Images.clearCaches();
         Decor.clearCaches();
+        CanvasShadows.clearCaches();
         SystemMenus.clearCaches();
         Native.trimCaches();
         Log.i(TAG, (level < 0 ? "low memory" : "memory trim (level " + level + ")")

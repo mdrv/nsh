@@ -9,10 +9,10 @@
 //! and the response head have deadlines, so long-lived bodies (event
 //! streams, large downloads) are not cut off.
 //!
-//! HTTP error statuses are responses, not failures. `cancel` shuts the
-//! request's socket down, so a read or write blocked on it (the response
-//! head, a body chunk, the TLS handshake, a proxy's `CONNECT`) returns at
-//! once and the server sees the connection close. A cancel during DNS or
+//! HTTP error statuses are responses, not failures. Dropping the task or
+//! calling `cancel` shuts its socket down, so a blocked read or write (the
+//! response head, a body chunk, the TLS handshake, a proxy's `CONNECT`)
+//! returns at once and the server sees it close. A cancel during DNS or
 //! the TCP connect takes effect when the socket exists. A connection that
 //! went back to the pool is no longer the request's, so a late cancel
 //! leaves it to the next request. `pause` interrupts nothing: a paused
@@ -23,6 +23,7 @@ use std::{
     io::Read,
     sync::{
         Arc, Condvar, Mutex, OnceLock, Weak,
+        atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, Sender, channel},
     },
     time::Duration,
@@ -132,12 +133,17 @@ impl Network for UreqNetwork {
 struct Control {
     state: Mutex<ControlState>,
     changed: Condvar,
+    /// Set once by `cancel`, under `state`'s lock, so that `proceed` (waiting
+    /// on `changed`) and `attach` see it in order with the rest of the state;
+    /// read without the lock elsewhere. Relaxed: the flag publishes nothing
+    /// else, and where order matters the lock or the body channel (`cancel`
+    /// sets it before waking `BodyReader`) provides it.
+    cancelled: AtomicBool,
 }
 
 #[derive(Default)]
 struct ControlState {
     paused: bool,
-    cancelled: bool,
     /// The socket the request is using now, shut down by `cancel`.
     socket: Option<Weak<dyn ShutdownHandle>>,
 }
@@ -146,21 +152,21 @@ impl Control {
     /// Waits while paused; false once cancelled.
     fn proceed(&self) -> bool {
         let mut s = self.state.lock().expect("control");
-        while s.paused && !s.cancelled {
+        while s.paused && !self.cancelled() {
             s = self.changed.wait(s).expect("control");
         }
-        !s.cancelled
+        !self.cancelled()
     }
 
     fn cancelled(&self) -> bool {
-        self.state.lock().expect("control").cancelled
+        self.cancelled.load(Ordering::Relaxed)
     }
 
     /// The request is using `socket` now: a cancel shuts it down (at once
     /// when it came first).
     fn attach(&self, socket: &Weak<dyn ShutdownHandle>) {
         let mut s = self.state.lock().expect("control");
-        if s.cancelled {
+        if self.cancelled() {
             if let Some(socket) = socket.upgrade() {
                 socket.shutdown();
             }
@@ -184,7 +190,7 @@ impl std::fmt::Debug for Control {
     }
 }
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     /// The request of this thread (one thread per request).
     static REQUEST: RefCell<Option<Arc<Control>>> = const { RefCell::new(None) };
 }
@@ -246,13 +252,26 @@ struct Tracked {
 }
 
 impl Tracked {
+    /// Registers the socket with this thread's request, so that its cancel
+    /// shuts the socket down. Only the first read or write since the
+    /// connection became the request's registers it: it stays registered
+    /// until `is_open` gives the connection back (ureq asks before pooling
+    /// it and before reusing it, and a request uses one connection at a
+    /// time), or until a cancel shuts it down.
     fn attach(&mut self) {
-        if let Some(socket) = &self.socket {
-            let control = REQUEST.with(|r| r.borrow().clone());
-            if let Some(control) = control {
-                control.attach(socket);
-                self.owner = Some(control);
-            }
+        let Some(socket) = &self.socket else { return };
+        let control = REQUEST.with(|r| {
+            let r = r.borrow();
+            let control = r.as_ref()?;
+            let attached = self
+                .owner
+                .as_ref()
+                .is_some_and(|owner| Arc::ptr_eq(owner, control));
+            (!attached).then(|| control.clone())
+        });
+        if let Some(control) = control {
+            control.attach(socket);
+            self.owner = Some(control);
         }
     }
 }
@@ -316,10 +335,14 @@ impl FetchTask for Task {
         self.control.changed.notify_all();
     }
 
-    fn cancel(self: Box<Self>) {
+    fn cancel(self: Box<Self>) {}
+}
+
+impl Drop for Task {
+    fn drop(&mut self) {
         {
             let mut s = self.control.state.lock().expect("control");
-            s.cancelled = true;
+            self.control.cancelled.store(true, Ordering::Relaxed);
             // Under the lock, so that the connection cannot go back to the
             // pool in between (`Tracked::is_open` detaches under it).
             if let Some(socket) = s.socket.take().and_then(|s| s.upgrade()) {
@@ -328,9 +351,7 @@ impl FetchTask for Task {
         }
         self.control.changed.notify_all();
         // Wakes a body reader waiting for its next chunk.
-        if let Some(body) = &self.body {
-            let _ = body.send(None);
-        }
+        self.body.take();
     }
 }
 
@@ -363,7 +384,13 @@ struct BodyReader {
 
 impl Read for BodyReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        while self.at == self.current.len() {
+        loop {
+            if self.events.control.cancelled() {
+                return Err(std::io::Error::other("cancelled"));
+            }
+            if self.at < self.current.len() {
+                break;
+            }
             if self.done {
                 return Ok(0);
             }
@@ -373,13 +400,10 @@ impl Read for BodyReader {
                     self.current = chunk;
                     self.at = 0;
                 }
-                Ok(None) | Err(_) => {
+                Ok(None) => self.done = true,
+                Err(_) => {
                     self.done = true;
-                    // A cancelled upload must not end as a complete body.
-                    if self.events.control.cancelled() {
-                        return Err(std::io::Error::other("cancelled"));
-                    }
-                    return Ok(0);
+                    return Err(std::io::Error::other("cancelled"));
                 }
             }
         }
@@ -464,8 +488,11 @@ mod tests {
     use std::{
         io::{BufRead, BufReader, Write},
         net::{TcpListener, TcpStream},
-        sync::mpsc::RecvTimeoutError,
+        sync::{atomic::AtomicUsize, mpsc::RecvTimeoutError},
+        time::Instant,
     };
+
+    use ureq::unversioned::transport::LazyBuffers;
 
     use super::*;
 
@@ -789,6 +816,54 @@ mod tests {
         }
     }
 
+    fn start_stream(
+        method: &str,
+        body: HttpBody,
+    ) -> (Box<dyn FetchTask>, Receiver<FetchEvent>, TcpStream) {
+        let (tx, rx) = channel();
+        let base = serve(move |s, _, _| {
+            let _ = tx.send(s.get_ref().try_clone().expect("stream"));
+        });
+        let mut r = request(method, &base);
+        r.body = body;
+        let (task, events) = start(r);
+        let peer = rx.recv_timeout(WAIT).expect("no request");
+        peer.set_read_timeout(Some(WAIT)).expect("timeout");
+        (task, events, peer)
+    }
+
+    #[test]
+    fn dropping_a_paused_stream_closes_the_connection() {
+        let (mut task, rx, mut peer) = start_stream("GET", HttpBody::Empty);
+        task.pause(true);
+        peer.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: first\n\n",
+        )
+        .expect("response");
+        assert!(matches!(next(&rx), FetchEvent::Head(_)));
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_millis(100)),
+            Err(RecvTimeoutError::Timeout)
+        ));
+        drop(task);
+        assert!(closes(&mut peer), "the connection stayed open");
+        ends(&rx);
+    }
+
+    #[test]
+    fn dropping_a_streamed_post_aborts_the_upload() {
+        let (mut task, rx, mut peer) = start_stream("POST", HttpBody::Stream);
+        assert!(matches!(next(&rx), FetchEvent::BodyWanted));
+        task.send(b"first".to_vec());
+        assert!(matches!(next(&rx), FetchEvent::BodyWanted));
+        let mut chunk = [0; 10];
+        peer.read_exact(&mut chunk).expect("chunk");
+        assert_eq!(&chunk, b"5\r\nfirst\r\n");
+        drop(task);
+        assert!(closes(&mut peer), "expected EOF before the final chunk");
+        ends(&rx);
+    }
+
     // The servers of the three close tests below keep their end open after
     // the client closes, so the request's thread ends only because the
     // cancel woke it.
@@ -930,5 +1005,245 @@ mod tests {
             .expect("/b did not reuse /a's connection");
         a.cancel();
         assert_eq!(response(&rx_b).1, b"two");
+    }
+
+    /// A connection without I/O, for the tests of `Tracked`.
+    #[derive(Debug)]
+    struct Idle(LazyBuffers);
+
+    impl Transport for Idle {
+        fn buffers(&mut self) -> &mut dyn Buffers {
+            &mut self.0
+        }
+
+        fn transmit_output(&mut self, _: usize, _: NextTimeout) -> Result<(), ureq::Error> {
+            Ok(())
+        }
+
+        fn await_input(&mut self, _: NextTimeout) -> Result<bool, ureq::Error> {
+            Ok(false)
+        }
+
+        fn is_open(&mut self) -> bool {
+            true
+        }
+    }
+
+    /// A socket that counts its shutdowns.
+    #[derive(Default)]
+    struct Socket(AtomicUsize);
+
+    impl Socket {
+        fn shutdowns(&self) -> usize {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
+
+    impl ShutdownHandle for Socket {
+        fn shutdown(&self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn tracked(socket: &Arc<Socket>) -> Tracked {
+        let socket = Arc::downgrade(socket) as Weak<dyn ShutdownHandle>;
+        Tracked {
+            inner: Box::new(Idle(LazyBuffers::new(1, 1))),
+            socket: Some(socket),
+            owner: None,
+        }
+    }
+
+    /// The engine's handle on the request `control` controls.
+    fn handle(control: &Arc<Control>) -> Box<Task> {
+        Box::new(Task {
+            control: control.clone(),
+            body: None,
+        })
+    }
+
+    /// Runs `f` on a thread of its own whose request is `control`, as the
+    /// request's thread would.
+    fn on_request_thread(control: &Arc<Control>, f: impl FnOnce() + Send + 'static) {
+        let control = control.clone();
+        std::thread::spawn(move || {
+            REQUEST.with(|r| *r.borrow_mut() = Some(control));
+            f();
+        })
+        .join()
+        .expect("the request's thread panicked");
+    }
+
+    /// The reads and writes after the first keep the connection registered
+    /// with its request (without registering it again), so a cancel still
+    /// shuts it down.
+    #[test]
+    fn a_connection_stays_attached_to_its_request() {
+        let control = Arc::new(Control::default());
+        on_request_thread(&control, {
+            let control = control.clone();
+            move || {
+                let socket = Arc::new(Socket::default());
+                let mut connection = tracked(&socket);
+                for _ in 0..3 {
+                    connection.attach();
+                }
+                assert!(
+                    connection
+                        .owner
+                        .as_ref()
+                        .is_some_and(|owner| Arc::ptr_eq(owner, &control))
+                );
+                handle(&control).cancel();
+                assert_eq!(socket.shutdowns(), 1);
+            }
+        });
+    }
+
+    /// `is_open` gives the connection back: a cancel then spares it, and its
+    /// next use registers it again (at once shut down, the request being
+    /// cancelled).
+    #[test]
+    fn a_connection_given_back_is_attached_again_on_its_next_use() {
+        let control = Arc::new(Control::default());
+        on_request_thread(&control, {
+            let control = control.clone();
+            move || {
+                let socket = Arc::new(Socket::default());
+                let mut connection = tracked(&socket);
+                connection.attach();
+                assert!(connection.is_open());
+                assert!(connection.owner.is_none());
+                assert!(control.state.lock().expect("control").socket.is_none());
+                handle(&control).cancel();
+                assert_eq!(
+                    socket.shutdowns(),
+                    0,
+                    "a connection given back was shut down"
+                );
+                connection.attach();
+                assert_eq!(socket.shutdowns(), 1);
+            }
+        });
+    }
+
+    /// The fast path checks which request the connection is attached to, not
+    /// only that it is attached.
+    #[test]
+    fn a_connection_of_another_request_attaches_to_this_one() {
+        let control = Arc::new(Control::default());
+        on_request_thread(&control, {
+            let control = control.clone();
+            move || {
+                let socket = Arc::new(Socket::default());
+                let mut connection = tracked(&socket);
+                connection.owner = Some(Arc::new(Control::default()));
+                connection.attach();
+                assert!(
+                    connection
+                        .owner
+                        .as_ref()
+                        .is_some_and(|owner| Arc::ptr_eq(owner, &control))
+                );
+                handle(&control).cancel();
+                assert_eq!(socket.shutdowns(), 1);
+            }
+        });
+    }
+
+    /// The flag read without the lock: events fall silent at the cancel, and
+    /// a paused request waiting before its next chunk wakes and stops.
+    #[test]
+    fn a_cancel_silences_events_and_wakes_a_paused_request() {
+        let control = Arc::new(Control::default());
+        let (tx, rx) = channel();
+        let sink: FetchEvents = Box::new(move |e| {
+            let _ = tx.send(e);
+        });
+        let events = Events {
+            sink: Arc::new(Mutex::new(sink)),
+            control: control.clone(),
+        };
+        let mut task = handle(&control);
+        task.pause(true);
+        let (proceeded_tx, proceeded_rx) = channel();
+        std::thread::spawn({
+            let control = control.clone();
+            move || {
+                let _ = proceeded_tx.send(control.proceed());
+            }
+        });
+        assert!(
+            proceeded_rx
+                .recv_timeout(Duration::from_millis(100))
+                .is_err(),
+            "a paused request went on"
+        );
+        events.send(FetchEvent::BodyWanted);
+        assert!(matches!(next(&rx), FetchEvent::BodyWanted));
+        task.cancel();
+        assert!(
+            !proceeded_rx
+                .recv_timeout(WAIT)
+                .expect("the paused request still waits after the cancel")
+        );
+        events.send(FetchEvent::End);
+        assert!(rx.try_recv().is_err(), "an event after the cancel");
+        assert!(!control.proceed());
+    }
+
+    /// What a read or write of a request pays to keep its connection
+    /// registered, and an event's cancel check: before (the request's lock
+    /// each time) and now.
+    ///
+    /// `cargo test --release -p nsh-engine --features net --lib bench_connection_attach_and_cancel_check -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a measurement"]
+    fn bench_connection_attach_and_cancel_check() {
+        const N: u32 = 1_000_000;
+        let control = Arc::new(Control::default());
+        on_request_thread(&control, {
+            let control = control.clone();
+            move || {
+                let socket = Arc::new(Socket::default());
+                let mut connection = tracked(&socket);
+                // Before: every read and write registered the socket again.
+                let start = Instant::now();
+                for _ in 0..N {
+                    let connection = std::hint::black_box(&mut connection);
+                    let current = REQUEST.with(|r| r.borrow().clone());
+                    if let (Some(current), Some(socket)) = (current, &connection.socket) {
+                        current.attach(socket);
+                        connection.owner = Some(current);
+                    }
+                }
+                let attach_before = start.elapsed() / N;
+                connection.owner = None;
+                let start = Instant::now();
+                for _ in 0..N {
+                    std::hint::black_box(&mut connection).attach();
+                }
+                let attach_now = start.elapsed() / N;
+                // Before: the check took the request's lock.
+                let start = Instant::now();
+                for _ in 0..N {
+                    let s = std::hint::black_box(&control)
+                        .state
+                        .lock()
+                        .expect("control");
+                    std::hint::black_box(s.paused);
+                }
+                let check_before = start.elapsed() / N;
+                let start = Instant::now();
+                for _ in 0..N {
+                    std::hint::black_box(std::hint::black_box(&control).cancelled());
+                }
+                let check_now = start.elapsed() / N;
+                eprintln!(
+                    "attach per read/write: before {attach_before:?}, now {attach_now:?}; \
+                     cancel check per event: before {check_before:?}, now {check_now:?}"
+                );
+            }
+        });
     }
 }

@@ -1,7 +1,8 @@
 //! How a menu presents itself on a tablet: on an iPad, an Android tablet or
-//! a touch tablet's browser whose horizontal size class is regular, a popup
-//! at its trigger as on the desktops (it reports where it went); in a
-//! compact width and on a phone, the sheet (which reports no position).
+//! a touch tablet's browser whose horizontal size class is regular, and on
+//! a foldable iPhone's inner screen (regular in both classes), a popup at
+//! its trigger as on the desktops (it reports where it went); in a compact
+//! width and on a phone, the sheet (which reports no position).
 //! Resizing a tablet's window across its size class presents the next
 //! opening the other way, and an open menu stays open in its new
 //! presentation. A press outside a tablet's popup only closes it, as a
@@ -10,7 +11,7 @@
 
 use std::time::Duration;
 
-use nsh_base::{ContextMenuEvents, MenuEvent, context_menu, menu, menu_item};
+use nsh_base::{ContextMenuEvents, MenuEvent, MenuPresentation, context_menu, menu, menu_item};
 use nsh_core::{
     NodeId, ROOT_ID, Size, TouchEvent, TouchPhase, TouchPoint,
     platform::{Idiom, Os},
@@ -25,13 +26,26 @@ const GONE: Duration = Duration::from_secs(5);
 /// `os` in `idiom`, its horizontal size class `width` as the platform
 /// reports it (`None`: from the window's width).
 fn start(os: Os, idiom: Idiom, width: Option<SizeClass>) -> Headless {
+    launch(os, idiom, Size::new(px(834.0), px(1194.0)), width, None)
+}
+
+/// The menus in a `window` on `os` in `idiom`, its size classes as the
+/// platform reports them (`None`: from the window's size).
+fn launch(
+    os: Os,
+    idiom: Idiom,
+    window: Size<Points>,
+    width: Option<SizeClass>,
+    height: Option<SizeClass>,
+) -> Headless {
     let mut config = EngineConfig {
-        viewport: Size::new(px(834.0), px(1194.0)),
+        viewport: window,
         ..EngineConfig::new(nsh_testing::windowed_root::<Menus>())
     };
     config.environment.os = os;
     config.environment.idiom = idiom;
     config.environment.horizontal_size_class = width;
+    config.environment.vertical_size_class = height;
     let mut app = Headless::start(config).expect("the engine starts");
     app.first_render().unwrap();
     app
@@ -39,6 +53,18 @@ fn start(os: Os, idiom: Idiom, width: Option<SizeClass>) -> Headless {
 
 fn ipad(width: SizeClass) -> Headless {
     start(Os::Ios, Idiom::Pad, Some(width))
+}
+
+/// The menus on an iPhone whose size classes UIKit reports as `width` and
+/// `height` (the window's size stands in only for a class not reported).
+fn iphone(width: SizeClass, height: SizeClass) -> Headless {
+    launch(
+        Os::Ios,
+        Idiom::Phone,
+        Size::new(px(834.0), px(1194.0)),
+        Some(width),
+        Some(height),
+    )
 }
 
 /// A File menu at (40, 100) and a photo's context menu below it, each
@@ -124,11 +150,72 @@ fn an_android_tablet_in_a_regular_width_opens_a_popup_like_the_ipad() {
 }
 
 #[test]
+fn a_foldable_iphones_inner_screen_opens_a_popup_like_the_ipad() {
+    // The phone idiom, but UIKit reports the inner screen regular in both
+    // classes, as an iPad's window.
+    let mut app = iphone(SizeClass::Regular, SizeClass::Regular);
+    open_file(&mut app);
+    app.wait_for("Side: Some(Bottom)").unwrap();
+}
+
+#[test]
+fn a_large_iphone_in_landscape_keeps_the_sheet() {
+    // Regular in width, compact in height: still a phone.
+    let mut app = iphone(SizeClass::Regular, SizeClass::Compact);
+    open_file(&mut app);
+    assert!(app.shows("Side: None"), "a sheet, placed by no anchor");
+}
+
+#[test]
+fn folding_an_iphone_switches_the_presentation() {
+    // Its outer screen is compact in width: the sheet.
+    let mut app = iphone(SizeClass::Compact, SizeClass::Regular);
+    open_file(&mut app);
+    assert!(app.shows("Side: None"), "the outer screen: the sheet");
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("New", GONE).unwrap();
+    app.set_environment("opened out", |e| {
+        e.horizontal_size_class = Some(SizeClass::Regular)
+    })
+    .unwrap();
+    open_file(&mut app);
+    app.wait_for("Side: Some(Bottom)").unwrap();
+    // Open while the phone folds: it stays open, as the sheet.
+    app.set_environment("folded", |e| {
+        e.horizontal_size_class = Some(SizeClass::Compact)
+    })
+    .unwrap();
+    app.wait(Duration::from_millis(500)).unwrap();
+    assert!(app.shows("New"), "still open, in the sheet");
+}
+
+#[test]
+fn an_iphones_height_class_switches_the_presentation() {
+    // Regular in width but compact in height: the sheet.
+    let mut app = iphone(SizeClass::Regular, SizeClass::Compact);
+    open_file(&mut app);
+    assert!(app.shows("Side: None"), "compact in height: the sheet");
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("New", GONE).unwrap();
+    app.set_environment("regular height", |e| {
+        e.vertical_size_class = Some(SizeClass::Regular)
+    })
+    .unwrap();
+    open_file(&mut app);
+    app.wait_for("Side: Some(Bottom)").unwrap();
+    // Open while the height turns compact: it stays open, as the sheet.
+    app.set_environment("compact height", |e| {
+        e.vertical_size_class = Some(SizeClass::Compact)
+    })
+    .unwrap();
+    app.wait(Duration::from_millis(500)).unwrap();
+    assert!(app.shows("New"), "still open, in the sheet");
+}
+
+#[test]
 fn a_compact_tablet_and_a_phone_open_the_sheet() {
     for (os, idiom, width) in [
         (Os::Ios, Idiom::Pad, Some(SizeClass::Compact)),
-        // A large phone in landscape is regular in width: still a phone.
-        (Os::Ios, Idiom::Phone, Some(SizeClass::Regular)),
         // An Android phone: the 834-point window is regular in width, but
         // a phone keeps the sheet. (A narrow Android tablet window is in the
         // resizing test below.)
@@ -191,7 +278,11 @@ fn a_press_outside_an_ipads_popup_only_closes_it() {
     app.wait_for("Side: Some(Bottom)").unwrap();
     // The popup's own press outside goes on to what is under it on the
     // desktops; here it closes nothing.
-    app.press("id:other").unwrap();
+    let error = app.press("id:other").unwrap_err();
+    assert!(
+        error.starts_with("`id:other` is covered:"),
+        "the backdrop covers it: {error}"
+    );
     app.wait(Duration::from_millis(100)).unwrap();
     assert!(
         app.shows("New"),
@@ -362,4 +453,197 @@ fn an_android_window_widening_past_600_points_follows_its_idiom_arriving_after_i
     // And opens as the popup again.
     open_file(&mut app);
     app.wait_for("Side: Some(Bottom)").unwrap();
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct OverrideMenuProps {
+    presentation: MenuPresentation,
+    grabber: bool,
+    rows: usize,
+}
+
+#[component]
+fn OverrideMenu(props: OverrideMenuProps) -> impl IntoElement {
+    let side = signal(None::<Placement>);
+    let mode = signal(props.presentation);
+    let rows = props.rows;
+    let grabber = props.grabber;
+    on_key("f2", move |_| mode.set(MenuPresentation::Sheet));
+    view()
+        .pt(px(100.0))
+        .pl(px(40.0))
+        .child(
+            (0..rows).fold(
+                menu()
+                    .presentation(move || mode.get())
+                    .grabber(grabber)
+                    .grabber_style(|s| s.h(px(24.0)).w_full())
+                    .grabber_content(view().test_id("menu-grabber-pill").w(px(36.0)).h(px(5.0)))
+                    .grabber_accessibility_label("Sheet grabber")
+                    .on_position(move |e: &MenuEvent| {
+                        if let MenuEvent::Position(placement, ..) = e {
+                            side.set(Some(*placement));
+                        }
+                    })
+                    .trigger(
+                        view()
+                            .test_id("file")
+                            .w(px(80.0))
+                            .h(px(30.0))
+                            .child(text("File")),
+                    ),
+                |m, n| {
+                    m.child(
+                        menu_item().child(
+                            view()
+                                .test_id(&*format!("item-{n}").leak())
+                                .h(px(44.0))
+                                .child(text(format!("Item {n}"))),
+                        ),
+                    )
+                },
+            ),
+        )
+        .child(text(move || format!("Side: {:?}", side.get())))
+}
+
+fn start_override(
+    os: Os,
+    idiom: Idiom,
+    viewport: Size<Points>,
+    presentation: MenuPresentation,
+    grabber: bool,
+    rows: usize,
+) -> Headless {
+    let mut config = EngineConfig {
+        viewport,
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<OverrideMenu>(move || {
+            OverrideMenuProps {
+                presentation,
+                grabber,
+                rows,
+            }
+        }))
+    };
+    config.environment.os = os;
+    config.environment.idiom = idiom;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.first_render().unwrap();
+    app
+}
+
+fn node_bounds(app: &Headless, query: &str) -> Option<Bounds<Points>> {
+    let id = app.screen().id(query).ok()?;
+    app.screen()
+        .layout_nodes()
+        .iter()
+        .find(|n| n.id == id)
+        .map(|n| n.bounds)
+}
+
+#[test]
+fn presentation_sheet_forces_a_sheet_on_desktop_with_pinned_grabber() {
+    let mut app = start_override(
+        Os::MacOs,
+        Idiom::Desktop,
+        Size::new(px(420.0), px(720.0)),
+        MenuPresentation::Sheet,
+        true,
+        30,
+    );
+    app.press("id:file").unwrap();
+    app.wait_for("Item 0").unwrap();
+    app.wait(Duration::from_millis(500)).unwrap();
+    // Sheet presentation reports no anchored popup position and shows the grabber.
+    assert!(app.shows("Side: None"), "forced sheet has no popup side");
+    let before = node_bounds(&app, "id:menu-grabber-pill")
+        .expect("grabber pill is mounted in sheet presentation");
+    let item0 = node_bounds(&app, "id:item-0").unwrap();
+    assert!(
+        before.origin.y < item0.origin.y,
+        "grabber sits above the scrolling items: grabber={before:?} item0={item0:?}"
+    );
+    // Scrolling a long menu leaves the grabber pinned at the top of the sheet.
+    swipe(&mut app, "id:item-6", -300.0);
+    app.wait(Duration::from_millis(300)).unwrap();
+    let after =
+        node_bounds(&app, "id:menu-grabber-pill").expect("grabber pill stays mounted after scroll");
+    assert_eq!(
+        before.origin.y, after.origin.y,
+        "grabber stays pinned while items scroll"
+    );
+}
+
+#[test]
+fn presentation_popover_forces_a_popup_on_a_phone_and_omits_grabber() {
+    let mut app = start_override(
+        Os::Ios,
+        Idiom::Phone,
+        Size::new(px(390.0), px(844.0)),
+        MenuPresentation::Popover,
+        true,
+        3,
+    );
+    app.press("id:file").unwrap();
+    app.wait_for("Item 0").unwrap();
+    app.wait_for("Side: Some(Bottom)").unwrap();
+    assert!(
+        node_bounds(&app, "id:menu-grabber-pill").is_none(),
+        "grabber is ignored in popup presentation"
+    );
+}
+
+#[test]
+fn presentation_change_while_open_switches_between_popover_and_sheet() {
+    let mut app = start_override(
+        Os::MacOs,
+        Idiom::Desktop,
+        Size::new(px(420.0), px(720.0)),
+        MenuPresentation::Popover,
+        true,
+        3,
+    );
+    app.press("id:file").unwrap();
+    app.wait_for("Item 0").unwrap();
+    app.wait_for("Side: Some(Bottom)").unwrap();
+    assert!(node_bounds(&app, "id:menu-grabber-pill").is_none());
+
+    app.press_key("f2").unwrap();
+    app.wait(Duration::from_millis(500)).unwrap();
+    assert!(
+        app.shows("Item 0"),
+        "menu stays open after switching to sheet"
+    );
+    assert!(
+        node_bounds(&app, "id:menu-grabber-pill").is_some(),
+        "grabber appears once switched to sheet presentation"
+    );
+}
+
+#[test]
+fn menu_presentation_and_grabber_are_declared_for_menu_and_context_menu() {
+    let declarations = nsh_core::element::declarations(&nsh_base::registry(), &[]);
+    assert!(
+        declarations.contains("export type MenuPresentation = \"auto\" | \"popover\" | \"sheet\";"),
+        "{declarations}"
+    );
+    assert!(
+        declarations
+            .matches("presentation?: MenuPresentation;")
+            .count()
+            >= 2,
+        "declared on both MenuProps and ContextMenuProps"
+    );
+    assert!(
+        declarations.contains("grabber?: boolean;"),
+        "{declarations}"
+    );
+    assert!(
+        declarations.contains("grabberContent?: JSX.Element;"),
+        "{declarations}"
+    );
+    assert!(
+        declarations.contains("grabberAccessibilityLabel?: string | null;"),
+        "{declarations}"
+    );
 }

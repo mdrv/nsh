@@ -113,7 +113,10 @@ pub use self::host::{modal, screen, stack};
 #[cfg(test)]
 pub(crate) use self::system::{listener_task, started_task};
 #[doc(hidden)]
-pub use self::tokens::resolve_color_vars;
+pub use self::tokens::{
+    MAX_EXPR_DEPTH, NumberKind, TokenNumber, find_var_open, parse_var_call, resolve_color_vars,
+    resolve_number_vars,
+};
 #[allow(deprecated)]
 pub(crate) use self::{
     ambient::act,
@@ -124,15 +127,15 @@ pub(crate) use self::{
     system::take_listens,
     task::{
         Action, AfterAnswer, AnswerSlot, AudioAction, ClipboardRead, Executor, FileAnswer,
-        NotificationAction,
+        MediaSessionRequest, NotificationAction,
     },
 };
 pub use self::{
     ambient::*,
     animated::{
-        Animated, AnimatedNode, AnimatedValue, Animation, AnimationEnd, AnimationOperand,
-        DiffClamp, Interpolation, Motion, Spring, Timing, sample_decay, sample_decay_within,
-        sample_spring,
+        Animated, AnimatedNode, AnimatedRef, AnimatedValue, Animation, AnimationEnd,
+        AnimationOperand, DiffClamp, Interpolation, Motion, Spring, Timing, sample_decay,
+        sample_decay_within, sample_spring,
     },
     asset::{AssetFile, AssetKind, FileAsset, FontAsset, ImageAsset, ImageSrc},
     audio::{
@@ -161,11 +164,11 @@ pub use self::{
     component::{
         Api, BuiltInScrollbar, Component, ComponentError, ComponentSpec, Event, EventSpec,
         HOST_PROPS, Method, MethodSpec, Methods, NoEvent, Param, PropDecode, PropKind, PropSpec,
-        Props, Registry, Root, ScrollbarSource, ScrollbarThemeValue, declarations,
+        Props, Registry, Root, ScrollbarSource, ScrollbarThemeValue, SetCrate, declarations,
     },
     element_ref::{
-        ComponentRef, ElementRef, ElementTarget, EvaluateOptions, Evaluation, FollowTarget,
-        ScrollEdgeTarget,
+        ComponentRef, ElementRef, ElementTarget, ElementTargets, EvaluateOptions, Evaluation,
+        FollowTarget, ScrollEdgeTarget,
     },
     engine_context::{EngineContext, EngineContextGuard, engine_context},
     env::Environment,
@@ -175,7 +178,7 @@ pub use self::{
         ShaderErrorEvent, TextSelectionEndpoint, TextSelectionEvent, VideoInfo, VideoProgress,
         WebNavigation,
     },
-    flow::{Each, If, IntoElements, Reset, catch_error, dynamic, each, when},
+    flow::{Each, If, IntoElements, Reset, catch_error, dynamic, each, loading, when},
     host::{
         CanvasArg, CanvasPaint, CanvasView, Dialog, GpuView, Input, InputAccessoryView,
         IntoUniform, NativeView, NavPage, NavStack, Orientation, Overlay, Painter, Scroll,
@@ -183,8 +186,8 @@ pub use self::{
         native, overlay, screen_effect, screen_transition, scroll, shader, shader_effect,
         shader_transition, svg, video, web_view, web_view_html,
     },
-    js::{JsClass, JsHost, JsIn, JsKind, JsOwned, JsPrimitive, JsRaw},
-    json_host::from_json,
+    js::{JsClass, JsHost, JsIn, JsKind, JsOwned, JsPrimitive, JsRaw, RowField},
+    json_host::{from_json, to_json},
     keyboard::Keyboard,
     module::{
         Constant, ConstantValue, Function, FunctionCall, FunctionKind, FunctionSpec, Module,
@@ -193,12 +196,14 @@ pub use self::{
     once::Scope,
     prop::{IntoProp, Prop},
     reactive::{
-        IntoReactive, Memo, Owner, Reactive, ReadSignal, Runtime, Signal, SignalEquals, Stored,
-        batch, cleanup, computed, create_root, effect, provide_context, signal, signal_with,
-        stored, untracked, use_context,
+        IntoReactive, LinkedSignal, Memo, Owner, Reactive, ReadSignal, Runtime, Signal,
+        SignalEquals, Stored, batch, cleanup, computed, create_root, effect, linked_signal,
+        provide_context, signal, signal_with, stored, untracked, use_context,
     },
     renderer::{__decoding_props_of, RenderValue, Rendered, Renderer},
-    resource::{Resource, ResourceInfo, ResourceState, resource, resource_with_value},
+    resource::{
+        Resource, ResourceInfo, ResourceState, async_computed, resource, resource_with_value,
+    },
     responder::{ClaimRequest, PanGesture, ResponderEvent, TouchClaim},
     rows::{RowAccessor, RowRef, RowText, Rows},
     scrollable::Scrollable,
@@ -232,20 +237,21 @@ pub use crate::geometry::{
     relative, rems, size,
 };
 pub use crate::{
-    AccessibilityRole, AccessibilityState, AlertDialogRequest, AutoCapitalize, AutoFill, BackPhase,
-    BackProgressEvent, BackdropMaterial, BlendMode, BoxShadow, ColorStop, ContextMenuEvent, Cursor,
-    DialogButton, DialogButtonStyle, DialogInput, EdgeInsets, EllipsizeMode, EventKind,
-    EventPayload, FpsMode, Haptic, HapticImpact, HapticNotification, HeaderSystemItem,
-    HeaderTitleAlign, KeyCapture, KeyEvent, KeyboardAppearance, KeyboardDismissMode, KeyboardTaps,
-    KeyboardType, KeyframeAnimation, Keyframes, LayoutAnimation, LayoutCurve, LayoutProperty,
-    LayoutTransition, ListAlignment, ListScrollPosition, ListViewport, MacOsBackdrop,
-    MacOsBackdropBlending, MacOsBackdropMaterial, MacOsBackdropState, Measurement, ModalAnimation,
+    AccessibilityRole, AccessibilityState, AlertDialogRequest, AutoCapitalize, AutoFill,
+    AuxClickButton, AuxClickEvent, BackPhase, BackProgressEvent, BackdropMaterial, BlendMode,
+    BoxShadow, CanDrop, ColorStop, ContextMenuEvent, Cursor, DialogButton, DialogButtonStyle,
+    DialogInput, DragEvent, DragValue, EdgeInsets, EllipsizeMode, EventKind, EventPayload, FpsMode,
+    Haptic, HapticImpact, HapticNotification, HeaderSystemItem, HeaderTitleAlign, KeyCapture,
+    KeyEvent, KeyboardAppearance, KeyboardDismissMode, KeyboardTaps, KeyboardType,
+    KeyframeAnimation, Keyframes, LayoutAnimation, LayoutCurve, LayoutProperty, LayoutTransition,
+    ListAlignment, ListScrollPosition, ListViewport, MacOsBackdrop, MacOsBackdropBlending,
+    MacOsBackdropMaterial, MacOsBackdropState, MacOsViewProps, Measurement, ModalAnimation,
     ModalPresentation, MouseButton, MouseEvent, PanActivation, PanDirection, PanEdge,
     PasteBehavior, PasteEvent, PastedFile, PinchEvent, PinchPhase, PointerEvents, PointerType,
     PressEvent, ResizeMode, ReturnKeyType, RevealOptions, ScreenAnimation, ScrollAlignment,
     ScrollEdge, SheetDetent, SnapAlignment, StatusBarConfig, StatusBarSetting, StatusBarStyle,
     SubmitBehavior, TextShadow, TouchEvent, TransformKind, TransformOrigin, Viewability,
-    WheelDelta, WheelEvent,
+    WheelDelta, WheelEvent, WindowsViewProps,
     animation::{
         Curve, EaseMode, Easing, Extrapolate, Keyframe, KeyframeTiming, MotionChannel, MotionKind,
         MotionPreset, MotionSpec, Output as AnimationOutput, PlaybackDirection, StaggerFrom,
@@ -271,7 +277,7 @@ pub use crate::{
 pub mod __private {
     pub use serde_json::Map as JsonMap;
 
-    pub use super::component::BY_NAME_MARKER;
+    pub use super::component::{MAKE_MARKER, TYPE_ID_MARKER};
     pub use crate::shader::USE_MARKER as SHADER_USE_MARKER;
 
     /// The type of a props struct's field `I` as its setter takes it (the

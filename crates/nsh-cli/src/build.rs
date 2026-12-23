@@ -16,6 +16,17 @@ pub(crate) struct BuildError {
     pub(crate) plain: String,
 }
 
+impl BuildError {
+    /// A build that failed before bundling (a manifest it cannot read).
+    pub(crate) fn other(err: anyhow::Error) -> Self {
+        let message = format!("{err:#}");
+        Self {
+            colored: message.clone(),
+            plain: message,
+        }
+    }
+}
+
 impl From<BundleError> for BuildError {
     fn from(err: BundleError) -> Self {
         Self {
@@ -69,7 +80,7 @@ pub(crate) struct Built {
     /// (`nsh_bundler::Bundle::entry_native_use`); `None` when unknown, and
     /// then the chunks' are not used either: everything is the entry's.
     pub(crate) entry_native_use: Option<nsh_bundler::NativeUse>,
-    /// How long bundling and compiling took.
+    /// How long bundling and compiling took (a development build's: bundling, [`compile_hot`]).
     pub(crate) elapsed: Duration,
     /// A Rust app (`nsh.json` `"root"`, [`rust_root`]): no bundle, its
     /// runners mount its root.
@@ -85,7 +96,7 @@ pub(crate) fn rust_root() -> Built {
         source_map: None,
         chunks: Vec::new(),
         entry_imports: Vec::new(),
-        assets: crate_assets().collect(),
+        assets: sort_assets(crate_assets()),
         asset_root: None,
         watch_files: Vec::new(),
         capabilities: None,
@@ -142,6 +153,19 @@ pub(crate) fn crate_assets() -> impl Iterator<Item = Asset> {
     assets.into_iter()
 }
 
+/// The files the UI sets' crates ship for `target`
+/// (`Registry::assets`, `Registry::assets_for`).
+pub(crate) fn crate_assets_for(target: nsh_core::platform::Os) -> Vec<Asset> {
+    rust_root().assets_for(Some(target)).cloned().collect()
+}
+
+fn sort_assets(assets: impl IntoIterator<Item = Asset>) -> Vec<Asset> {
+    let mut assets: Vec<Asset> = assets.into_iter().collect();
+    assets.sort_by(|a, b| a.path.cmp(&b.path));
+    assets.dedup_by(|a, b| a.path == b.path && a.targets == b.targets);
+    assets
+}
+
 /// The native modules of `natives` that are UI sets (`nsh/base`, an
 /// app's own): what a host must serve besides nsh's own modules, which
 /// every host has.
@@ -156,22 +180,20 @@ fn imported_sets(natives: &[String]) -> Vec<String> {
 /// The app's assets: `imported` (relative to the app's directory `root`,
 /// the bundle's `asset_root`) and the UI sets' ([`crate_assets`]).
 fn assets(root: &Path, imported: &[PathBuf]) -> Vec<Asset> {
-    let mut assets: Vec<Asset> = imported
-        .iter()
-        .map(|rel| Asset {
-            path: rel
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy())
-                .collect::<Vec<_>>()
-                .join("/"),
-            source: root.join(rel),
-            targets: Vec::new(),
-        })
-        .chain(crate_assets())
-        .collect();
-    assets.sort_by(|a, b| a.path.cmp(&b.path));
-    assets.dedup_by(|a, b| a.path == b.path);
-    assets
+    sort_assets(
+        imported
+            .iter()
+            .map(|rel| Asset {
+                path: rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/"),
+                source: root.join(rel),
+                targets: Vec::new(),
+            })
+            .chain(crate_assets()),
+    )
 }
 
 impl Built {
@@ -184,8 +206,11 @@ impl Built {
         &self,
         target: Option<nsh_core::platform::Os>,
     ) -> impl Iterator<Item = &Asset> {
+        let mut seen = std::collections::HashSet::new();
         self.assets.iter().filter(move |asset| {
-            asset.targets.is_empty() || target.is_none_or(|target| asset.targets.contains(&target))
+            (asset.targets.is_empty()
+                || target.is_none_or(|target| asset.targets.contains(&target)))
+                && seen.insert(asset.path.as_str())
         })
     }
 
@@ -197,22 +222,40 @@ impl Built {
 
     /// `(3.2 KB js<, 9.8 KB bytecode><, 2 chunks><more>, 21ms)`, dimmed.
     pub(crate) fn summary(&self, more: &str) -> String {
-        let bytecode = if self.bytecode.is_empty() {
-            String::new()
-        } else {
-            format!(", {} bytecode", ui::bytes(self.bytecode.len()))
-        };
-        let chunks = match self.chunks.len() {
-            0 => String::new(),
-            1 => ", 1 chunk".to_owned(),
-            n => format!(", {n} chunks"),
-        };
-        ui::dim(format!(
-            "({} js{bytecode}{chunks}{more}, {})",
-            ui::bytes(self.code.len()),
-            ui::duration(self.elapsed)
-        ))
+        summary(
+            self.code.len(),
+            self.bytecode.len(),
+            self.chunks.len(),
+            more,
+            self.elapsed,
+        )
     }
+}
+
+/// [`Built::summary`] of a build of `code` bytes of JS, `bytecode` bytes of
+/// bytecode (0: none) and `chunks` chunks that took `elapsed`.
+pub(crate) fn summary(
+    code: usize,
+    bytecode: usize,
+    chunks: usize,
+    more: &str,
+    elapsed: Duration,
+) -> String {
+    let bytecode = if bytecode == 0 {
+        String::new()
+    } else {
+        format!(", {} bytecode", ui::bytes(bytecode))
+    };
+    let chunks = match chunks {
+        0 => String::new(),
+        1 => ", 1 chunk".to_owned(),
+        n => format!(", {n} chunks"),
+    };
+    ui::dim(format!(
+        "({} js{bytecode}{chunks}{more}, {})",
+        ui::bytes(code),
+        ui::duration(elapsed)
+    ))
 }
 
 impl BuildError {
@@ -285,6 +328,24 @@ pub(crate) fn compile_release(
     compile_with(entry, true, false, false, strip, app_info(entry, config))
 }
 
+/// What the app of `entry` uses of the native modules
+/// (`nsh_bundler::Bundle::native_use`), from a release bundle that is not
+/// compiled to bytecode: `nsh check` reads it.
+pub(crate) fn native_use(entry: &Path) -> Result<nsh_bundler::NativeUse, BuildError> {
+    let bundle = nsh_bundler::bundle(&BundleOptions {
+        entry: entry.to_path_buf(),
+        minify: false,
+        development: false,
+        split: false,
+        ui_sets: crate::ui_sets().to_vec(),
+        app: AppInfo::default(),
+        asset_root_from: None,
+        validate_output: false,
+        extension: None,
+    })?;
+    Ok(bundle.native_use)
+}
+
 /// The identity a package of `config`'s app carries (after `--id`,
 /// `--name`, `--version` and `--build`, with the defaults the package
 /// writers use: [`crate::package::name_and_id`], `1.0.0`, build `1`), so
@@ -317,6 +378,7 @@ fn compile_with(
         app,
         asset_root_from: None,
         validate_output: skip_bytecode,
+        extension: None,
     })?;
     let mut chunk_native_use = std::mem::take(&mut bundle.chunk_native_use);
     // Web packages execute JS source natively in the browser and never ship QuickJS bytecode.
@@ -381,15 +443,30 @@ fn compile_with(
 }
 
 /// Bundles `entry` for development with hot module replacement: the whole
-/// app (source and bytecode) plus the modules, to compute later updates.
+/// app as one script plus the modules, to compute later updates. Its
+/// `bytecode` is empty: the dev server sends the update first and compiles
+/// the script with [`hot_bytecode`] after (`nsh_dev::DevServer::publish_hot`).
+#[cfg(test)]
 pub(crate) fn compile_hot(entry: &Path) -> Result<(Built, nsh_bundler::HotBundle), BuildError> {
     let start = Instant::now();
     let hot = nsh_bundler::bundle_hot(entry, &crate::ui_sets())?;
     let (code, source_map) = hot.script();
-    let bytecode = nsh_js::compile_bytecode_with(&code, nsh_js::Strip::Source, &crate::ui_sets())?;
-    let built = Built {
+    let built = hot_built(&hot, code, source_map, start.elapsed());
+    Ok((built, hot))
+}
+
+/// Assembles [`Built`] metadata around a [`nsh_bundler::HotBundle`] and its
+/// already-joined script (allowing callers to skip `HotBundle::script()` when
+/// an incremental rebuild produced [`nsh_bundler::HotPatch::Unchanged`]).
+pub(crate) fn hot_built(
+    hot: &nsh_bundler::HotBundle,
+    code: String,
+    source_map: Option<String>,
+    elapsed: Duration,
+) -> Built {
+    Built {
         code,
-        bytecode,
+        bytecode: Vec::new(),
         source_map,
         chunks: Vec::new(),
         entry_imports: Vec::new(),
@@ -401,10 +478,19 @@ pub(crate) fn compile_hot(entry: &Path) -> Result<(Built, nsh_bundler::HotBundle
         ui_sets: imported_sets(hot.natives()),
         native_use: None,
         entry_native_use: None,
-        elapsed: start.elapsed(),
+        elapsed,
         rust_root: false,
-    };
-    Ok((built, hot))
+    }
+}
+
+/// The QuickJS bytecode of a development script ([`compile_hot`]'s `code`):
+/// its functions' source text left out, their lines kept for stack traces.
+pub(crate) fn hot_bytecode(code: &str) -> Result<Vec<u8>, BuildError> {
+    Ok(nsh_js::compile_bytecode_with(
+        code,
+        nsh_js::Strip::Source,
+        &crate::ui_sets(),
+    )?)
 }
 
 /// Bundles `entry` into `out/bundle.js`, `out/bundle.js.map` and
@@ -511,7 +597,8 @@ pub(crate) fn build(entry: &Path, out: &Path, release: bool, split: bool) -> any
 mod tests {
     use std::path::{Path, PathBuf};
 
-    /// Separates development bundling, hot-script assembly and QuickJS compilation.
+    /// Separates development bundling, hot-script assembly and QuickJS compilation
+    /// (which the hot update no longer waits for).
     /// Run with `cargo test -p nsh-cli bench_dev_startup -- --ignored --nocapture`.
     #[test]
     #[ignore = "startup measurement on the counter and gallery"]
@@ -529,14 +616,21 @@ mod tests {
                 let (code, _) = hot.script();
                 let assembled = start.elapsed();
                 let start = Instant::now();
-                let bytecode =
-                    nsh_js::compile_bytecode_with(&code, nsh_js::Strip::Source, &sets).unwrap();
+                let bytecode = super::hot_bytecode(&code).unwrap();
                 let compiled = start.elapsed();
                 assert!(!bytecode.is_empty());
+                // A rebuild of the same script keeps its bytecode
+                // (`DevServer::publish_hot`): the comparison it costs instead.
+                let again = code.clone();
+                let start = Instant::now();
+                assert!(std::hint::black_box(again.as_bytes()) == code.as_bytes());
+                let compared = start.elapsed();
                 // What keeping the functions' source text would cost.
                 let unstripped = nsh_js::compile_bytecode_with(&code, false, &sets).unwrap();
                 eprintln!(
-                    "{app} run {run}: bundle {bundled:?}, script {assembled:?}, bytecode {compiled:?}; {} source bytes, {} bytecode bytes ({} with function source)",
+                    "{app} run {run}: bundle {bundled:?}, script {assembled:?}, bytecode {compiled:?} (the update goes out after {:?}, was {:?}; the same script again: {compared:?}); {} source bytes, {} bytecode bytes ({} with function source)",
+                    bundled + assembled,
+                    bundled + assembled + compiled,
                     code.len(),
                     bytecode.len(),
                     unstripped.len()
@@ -769,5 +863,52 @@ mount(() => <Text>{String(typeof load)}</Text>);
         );
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn target_specific_registrations_for_the_same_path_do_not_shadow_each_other() {
+        use nsh_core::platform::Os;
+        let asset = |path: &str, src: &str, targets: &[Os]| super::Asset {
+            path: path.to_owned(),
+            source: PathBuf::from(src),
+            targets: targets.to_vec(),
+        };
+        let built = super::Built {
+            assets: super::sort_assets([
+                asset("@pkg/data.bin", "web.bin", &[Os::Web]),
+                asset("@pkg/data.bin", "apple.bin", &[Os::Ios, Os::MacOs]),
+                asset("@pkg/data.bin", "apple-dup.bin", &[Os::Ios]),
+                asset("@pkg/shared.txt", "shared.txt", &[]),
+            ]),
+            ..super::rust_root()
+        };
+        let pick = |os| {
+            built
+                .assets_for(Some(os))
+                .map(|a| (a.path.as_str(), a.source.to_str().unwrap()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            pick(Os::Web),
+            [
+                ("@pkg/data.bin", "web.bin"),
+                ("@pkg/shared.txt", "shared.txt")
+            ]
+        );
+        assert_eq!(
+            pick(Os::Ios),
+            [
+                ("@pkg/data.bin", "apple.bin"),
+                ("@pkg/shared.txt", "shared.txt")
+            ]
+        );
+        assert_eq!(
+            pick(Os::MacOs),
+            [
+                ("@pkg/data.bin", "apple.bin"),
+                ("@pkg/shared.txt", "shared.txt")
+            ]
+        );
+        assert_eq!(pick(Os::Linux), [("@pkg/shared.txt", "shared.txt")]);
     }
 }

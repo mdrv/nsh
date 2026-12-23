@@ -202,9 +202,9 @@ export interface OverlayProps extends CommonProps, OverlayHostProps {
 /** What JS sets on a Rust component's host itself: the app's classes
  * (appended to the component's own), its inline and state styles, its test id, its
  * accessibility, its tooltip, whether it is a stop of Tab, layout events, desktop file drops on it, the mouse over it, a context menu
- * asked for over it, the actions assistive technologies perform, the platform-only props
+ * asked for over it, the keyboard focus coming into it and leaving it, the text an input method committed into it and that composition's progress, the actions assistive technologies perform, the platform-only props
  * (`android={{ ripple }}`) and the ref (`ref.command(name, args)`). */
-export type ComponentHostProps = { [K in "class" | "classList" | "style" | "activeStyle" | "hoverStyle" | "focusStyle" | "focusWithinStyle" | "focusVisibleStyle" | "disabledStyle" | "testID" | "accessible" | "accessibilityLabel" | "accessibilityHint" | "accessibilityDescription" | "role" | "accessibilityState" | "accessibilityValue" | "accessibilityElementsHidden" | "importantForAccessibility" | "accessibilityLiveRegion" | "accessibilityActions" | "accessibilityLevel" | "accessibilityActiveDescendant" | "accessibilityControls" | "accessibilityDescribedBy" | "tooltip" | "focusable" | "onLayout" | "onFileDragEnter" | "onFileDragLeave" | "onFileDrop" | "onMouseEnter" | "onMouseMove" | "onMouseLeave" | "onMouseUp" | "onContextMenu" | "onAccessibilityAction" | "ios" | "android" | "macos" | "windows" | "desktop" | "web" | "ref"]?: ViewProps[K] };
+export type ComponentHostProps = { [K in "class" | "classList" | "style" | "activeStyle" | "hoverStyle" | "focusStyle" | "focusWithinStyle" | "focusVisibleStyle" | "disabledStyle" | "testID" | "accessible" | "accessibilityLabel" | "accessibilityHint" | "accessibilityDescription" | "role" | "accessibilityState" | "accessibilityValue" | "accessibilityElementsHidden" | "importantForAccessibility" | "accessibilityLiveRegion" | "accessibilityActions" | "accessibilityLevel" | "accessibilityActiveDescendant" | "accessibilityControls" | "accessibilityDescribedBy" | "tooltip" | "focusable" | "onLayout" | "onFileDragEnter" | "onFileDragLeave" | "onFileDrop" | "onMouseEnter" | "onMouseMove" | "onMouseLeave" | "onMouseUp" | "onContextMenu" | "onFocusIn" | "onFocusOut" | "onAccessibilityAction" | "onTextInput" | "onCompositionChange" | "ios" | "android" | "macos" | "windows" | "desktop" | "web" | "ref"]?: ViewProps[K] };
 
 /** An operating system (`platform.os`). */
 export type OS = "ios" | "android" | "macos" | "windows" | "linux" | "web";
@@ -785,6 +785,9 @@ const TS_GLOBALS: &[&str] = &[
 /// `nsh/jsx-runtime.d.ts` (where TypeScript finds the JSX namespace:
 /// `jsxImportSource: "nsh"`) and `nsh/globals.d.ts`.
 pub fn type_definitions(ui_sets: &[SetDescription]) -> Vec<(String, String)> {
+    if !nsh_core::element::DECLARATIONS {
+        return Vec::new();
+    }
     let files = bodies(ui_sets);
     // Who declares each name.
     let mut owner: BTreeMap<String, &str> = BTreeMap::new();
@@ -1399,7 +1402,7 @@ declare const text: "export default ignored";
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let on_host = ops
             .into_iter()
             .find_map(|op| match op {
@@ -1428,6 +1431,83 @@ declare const text: "export default ignored";
         {
             assert!(declared.contains(name), "global `{name}` is not declared");
         }
+    }
+
+    /// No declared function names a parameter with a JS reserved word:
+    /// `stats(old: string, new: string)` (#5441) failed every app's
+    /// `nsh check` with TS1359/TS1138.
+    #[test]
+    fn no_parameter_is_a_reserved_word() {
+        // nsh-macros's `RESERVED_PARAMS`, which rejects them in Rust.
+        const RESERVED: &[&str] = &[
+            "arguments",
+            "await",
+            "break",
+            "case",
+            "catch",
+            "class",
+            "const",
+            "continue",
+            "debugger",
+            "default",
+            "delete",
+            "do",
+            "else",
+            "enum",
+            "eval",
+            "export",
+            "extends",
+            "false",
+            "finally",
+            "for",
+            "function",
+            "if",
+            "implements",
+            "import",
+            "in",
+            "instanceof",
+            "interface",
+            "let",
+            "new",
+            "null",
+            "package",
+            "private",
+            "protected",
+            "public",
+            "return",
+            "static",
+            "super",
+            "switch",
+            "this",
+            "throw",
+            "true",
+            "try",
+            "typeof",
+            "var",
+            "void",
+            "while",
+            "with",
+            "yield",
+        ];
+        let sets = vec![nsh_base::registry(), crate::classes::tests::registry()];
+        let mut found = Vec::new();
+        for (path, body) in bodies(&sets.into_iter().map(Into::into).collect::<Vec<_>>()) {
+            let code = code_only(&body);
+            for (before, word) in words(&code) {
+                let after = code[before.len() + word.len()..].trim_start();
+                let opens = before.trim_end().ends_with(['(', ',']);
+                let typed = after.starts_with(':') || after.starts_with("?:");
+                if opens && typed && RESERVED.contains(&word) {
+                    let line = code[..before.len()].lines().count();
+                    found.push(format!("{path}:{line}: `{word}`"));
+                }
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "reserved parameter names:\n{}",
+            found.join("\n")
+        );
     }
 
     /// What each module exports at run time is what its declarations say
@@ -1462,7 +1542,7 @@ declare const text: "export default ignored";
             ))
             .unwrap_or_else(|e| panic!("{specifier}: {e}"));
             let mut ops = Vec::new();
-            host.take_ops(&mut ops);
+            ops.extend(host.take_ops().ops);
             let actual = ops
                 .into_iter()
                 .find_map(|op| match op {
@@ -1472,5 +1552,32 @@ declare const text: "export default ignored";
                 .expect("the module's names");
             assert_eq!(actual, declared.join(","), "{specifier}");
         }
+    }
+
+    #[test]
+    fn media_session_declares_writable_properties_and_action_handler() {
+        let files = bodies(&[nsh_base::registry().into()]);
+        let (_, index) = files
+            .iter()
+            .find(|(path, _)| path == "nsh/index.d.ts")
+            .expect("nsh/index.d.ts");
+        assert!(
+            index.contains("export declare const MediaSession: MediaSessionModule;"),
+            "{index}"
+        );
+        assert!(
+            index.contains("\n  metadata: MediaMetadata | null;\n"),
+            "metadata must be a read-write property (not readonly): {index}"
+        );
+        assert!(
+            index.contains("\n  playbackState: MediaSessionPlaybackState;\n"),
+            "playbackState must be a read-write property (not readonly): {index}"
+        );
+        assert!(
+            index.contains(
+                "setActionHandler(action: MediaSessionAction, handler: (() => void) | null): void;"
+            ),
+            "{index}"
+        );
     }
 }

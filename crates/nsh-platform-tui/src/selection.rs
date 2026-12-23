@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use nsh_core::{
     Bounds, EventKind, NodeId, Point, Points,
-    selection::{KeptRows, SelectionModel, SelectionTexts, marker_of},
+    selection::{KeptRows, SelectionDocument, SelectionModel, SelectionTexts, marker_of},
 };
 use ratatui_core::{
     buffer::Buffer,
@@ -36,6 +36,7 @@ pub(crate) struct Scene<'a> {
 pub(crate) struct Selection {
     root: Option<NodeId>,
     model: SelectionModel,
+    occluders: Vec<Rect>,
     dragging: bool,
     taking: bool,
     start: Point<Points>,
@@ -71,6 +72,8 @@ struct Texts<'a> {
     geometry: Vec<&'a Geometry>,
     /// The list marker beside each text (`selection::marker_of`).
     markers: Vec<Option<String>>,
+    /// Every line the area shows, when it mounts only those in view.
+    document: Option<SelectionDocument>,
 }
 
 impl<'a> Texts<'a> {
@@ -107,6 +110,9 @@ impl<'a> Texts<'a> {
             tree,
             geometry: texts,
             markers,
+            document: tree
+                .get(root)
+                .and_then(|view| view.props.selection_document.clone()),
         }
     }
 
@@ -160,6 +166,12 @@ impl SelectionTexts for Texts<'_> {
             .get(self.geometry[i].id)
             .is_some_and(|view| view.props.continues_text)
     }
+    fn document(&self) -> Option<SelectionDocument> {
+        self.document.clone()
+    }
+    fn document_line(&self, i: usize) -> Option<u32> {
+        self.tree.get(self.geometry[i].id)?.props.document_line
+    }
     fn offset_at(&self, i: usize, point: Point<Points>) -> u32 {
         let point = point - self.frame(i).origin;
         let glyphs = &self.layout(i).glyphs;
@@ -196,6 +208,11 @@ impl Selection {
     /// A selection area holds the pointer's last selection.
     pub(crate) fn is_active(&self) -> bool {
         self.root.is_some()
+    }
+
+    /// Whether the active page selection covers a non-empty text range.
+    pub(crate) fn has_selection(&self) -> bool {
+        self.root.is_some() && !self.model.is_empty()
     }
 
     /// `ref.clearSelection()` on view `id`: clears the selection when its
@@ -240,6 +257,7 @@ impl Selection {
         *self = Self {
             reported: self.reported.take(),
             kept: std::mem::take(&mut self.kept),
+            occluders: std::mem::take(&mut self.occluders),
             ..Self::default()
         };
     }
@@ -535,6 +553,51 @@ impl Selection {
         false
     }
 
+    /// Runs before app shortcuts for a non-empty page selection:
+    /// - bare Ctrl+C always copies (beating app-level `ctrl+c` interrupt),
+    /// - Escape / Ctrl+G clears the selection when an input without its own
+    ///   selection holds focus,
+    /// - other Copy aliases (Ctrl+Shift+C, Cmd+C, Ctrl+Insert, Alt+W) are left
+    ///   intact so explicit app shortcuts run first and `copy_key` copies if
+    ///   none match,
+    /// - any other key clears the selection while editing so bursts such as
+    ///   Ctrl+A -> Ctrl+C reach the editor cleanly.
+    pub(crate) fn pre_shortcut_key(
+        &mut self,
+        key: &str,
+        modifiers: crate::Modifiers,
+        editing: bool,
+        tree: &Mounter,
+        geometry: &[Geometry],
+        clipboard: &dyn nsh_core::clipboard::ClipboardBackend,
+    ) -> bool {
+        if !self.has_selection() {
+            return false;
+        }
+        if is_bare_ctrl_c(key, modifiers) || (editing && is_cancel_key(key, modifiers)) {
+            return self.key(key, modifiers, tree, geometry, clipboard);
+        }
+        if editing && !is_copy_key(key, modifiers) {
+            self.clear();
+        }
+        false
+    }
+
+    /// Copies a still-active page selection on any Copy alias after explicit
+    /// app shortcuts have had a chance to handle the keystroke.
+    pub(crate) fn copy_key(
+        &mut self,
+        key: &str,
+        modifiers: crate::Modifiers,
+        tree: &Mounter,
+        geometry: &[Geometry],
+        clipboard: &dyn nsh_core::clipboard::ClipboardBackend,
+    ) -> bool {
+        self.has_selection()
+            && is_copy_key(key, modifiers)
+            && self.key(key, modifiers, tree, geometry, clipboard)
+    }
+
     pub(crate) fn draw(&mut self, scene: Scene<'_>, buffer: &mut Buffer) {
         let Scene {
             area,
@@ -556,26 +619,51 @@ impl Selection {
             self.model.drag(&texts, self.point);
         }
         for (i, range) in self.model.ranges(&texts) {
-            let origin = texts.frame(i).origin;
             let geometry = texts.geometry[i];
-            for (bounds, glyph) in &texts.layout(i).glyphs {
-                if glyph.start >= range.end || glyph.end <= range.start {
+            let visible = geometry.visible.intersection(buffer.area);
+            if visible.is_empty() {
+                continue;
+            }
+            self.occluders.clear();
+            let mut hit_area = None;
+            for hit in hits.iter().rev() {
+                if !hit.area.intersects(visible) {
                     continue;
+                }
+                if hit.node == geometry.id {
+                    hit_area = Some(hit.area);
+                    break;
+                }
+                if hit.area.intersection(visible) == visible {
+                    break;
+                }
+                self.occluders.push(hit.area);
+            }
+            let Some(hit_area) = hit_area else {
+                continue;
+            };
+            let visible = visible.intersection(hit_area);
+            if visible.is_empty() {
+                continue;
+            }
+
+            let origin = texts.frame(i).origin;
+            let glyphs = &texts.layout(i).glyphs;
+            let start = glyphs.partition_point(|(_, glyph)| glyph.end <= range.start);
+            for (bounds, glyph) in &glyphs[start..] {
+                if glyph.start >= range.end {
+                    break;
                 }
                 let rect = CellBounds::new(
                     Bounds::new(origin + bounds.origin, bounds.size),
                     cells,
                     area,
                 )
-                .clipped(geometry.visible.intersection(buffer.area));
+                .clipped(visible);
                 for y in rect.y..rect.bottom() {
                     for x in rect.x..rect.right() {
-                        if hits
-                            .iter()
-                            .rev()
-                            .find(|hit| hit.area.contains(Position::new(x, y)))
-                            .is_some_and(|hit| hit.node == geometry.id)
-                        {
+                        let pos = Position::new(x, y);
+                        if !self.occluders.iter().any(|area| area.contains(pos)) {
                             buffer[(x, y)].set_style(
                                 ratatui_core::style::Style::default()
                                     .add_modifier(Modifier::REVERSED),
@@ -586,4 +674,29 @@ impl Selection {
             }
         }
     }
+}
+
+fn is_bare_ctrl_c(key: &str, modifiers: crate::Modifiers) -> bool {
+    modifiers.ctrl
+        && !modifiers.alt
+        && !modifiers.shift
+        && !modifiers.cmd
+        && key.eq_ignore_ascii_case("c")
+}
+
+fn is_cancel_key(key: &str, modifiers: crate::Modifiers) -> bool {
+    key == "Escape"
+        || (modifiers.ctrl && !modifiers.shift && !modifiers.alt && !modifiers.cmd && key == "g")
+}
+
+fn is_copy_key(key: &str, modifiers: crate::Modifiers) -> bool {
+    (((modifiers.ctrl && !modifiers.cmd) || (modifiers.cmd && !modifiers.ctrl))
+        && !modifiers.alt
+        && key.eq_ignore_ascii_case("c"))
+        || (modifiers.ctrl
+            && !modifiers.shift
+            && !modifiers.alt
+            && !modifiers.cmd
+            && key == "Insert")
+        || (modifiers.alt && !modifiers.ctrl && !modifiers.shift && !modifiers.cmd && key == "w")
 }

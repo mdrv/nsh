@@ -1,8 +1,8 @@
 ---
 title: 原生组件
 description: 在 NSH 应用中使用宿主应用的视图（地图、播放器、任意 UIView 或 Android View），支持 props、事件、命令和尺寸上报。
-order: 18
-group: platforms
+order: 30
+group: rust
 ---
 
 # 原生组件
@@ -15,8 +15,8 @@ NSH 本身就用系统原生视图渲染，所以原生组件只是同一视图�
 一样被裁剪、随内容滚动并接收触摸。
 
 > [!NOTE]
-> 原生组件由嵌入 NSH 的应用注册（[iOS](./ios.md)、[Android](./android.md)、[macOS](./macos.md#嵌入-mac-应用)、[Linux](./linux.md#嵌入-gtk-应用)、[Windows](./windows.md#嵌入-win32-应用)，以及 Web 页面，见[在网页上注册](#在网页上注册javascript)）；
-> 在 Windows、macOS、Linux、iOS 和 Android 上也可以由应用自己的 Rust crate 注册，开发宿主和打包出的应用（`nsh package`）会注册这些组件（见[从应用的 crate 注册](#从应用的-crate-注册)）。
+> 原生组件由嵌入 NSH 的应用注册（[iOS](./ios.md)、[Android](./android.md)、[macOS](./macos.md#嵌入-mac-应用)、[Linux](./linux.md#嵌入-gtk-应用)、[Windows](./windows.md#嵌入-win32-应用)、[GPUI](./gpui.md#嵌入-gpui-应用)，以及 Web 页面，见[在网页上注册](#在网页上注册javascript)）；
+> 在 Windows、macOS、Linux、iOS、Android 和终端里也可以由应用自己的 Rust crate 注册，开发宿主和打包出的应用（`nsh package`）会注册这些组件（见[从应用的 crate 注册](#从应用的-crate-注册)）。
 > 没有任何地方注册的名称会渲染成一个空视图（并记录一次“未知名称”日志）。
 
 ## 整体流程
@@ -157,6 +157,20 @@ function nativeComponent<P extends object = {}, E extends object = {}>(
 
 Props 携带 JSON 值；接口只传数据（函数和类实例留在应用中）。
 
+### props 如何到达
+
+- **一次一个 prop。** `setProp` 每个 prop 调用一次，不会同时带几个 prop。同一次更新中两个 prop 变化时，组件收到两次调用。
+- **没有设置顺序。** 不要依赖应用书写 prop 的顺序，也不要依赖创建时或同一次更新中各次调用的顺序。需要两个 prop 才能行动的组件（纬度和经度）在每次调用之后都必须是正确的。
+- **相等的值会被丢弃。** 把 prop 设为它已有的值不会发送任何东西，所以组件无法区分“再次设置”和“没有变化”。
+
+下面两种模式覆盖这些规则没有涉及的情况。组件每次都必须响应的值，即使它没有变化（把地图再次居中到同一个点、重播一段声音），用[命令](#命令)：命令不会被去重，并且在它之前做出的 prop 变更之后运行。组件必须一起读取的 props 做成一个对象值的 prop，它作为一次调用、带着一致的值到达：
+
+```tsx
+// 不要：<MapView latitude={lat()} longitude={lng()} />，它会以任意顺序到达两次调用。
+<MapView center={{ latitude: lat(), longitude: lng() }} />;
+map?.command("recenter"); // 对同一个 center 再次生效
+```
+
 ### 动画 props
 
 prop 也可以是一个动画值：`AnimatedValue`，或由它派生的节点（`interpolate`、滚动视图的 `scrollValue` 或
@@ -251,6 +265,35 @@ prop 变更之后发出的命令能看到新的 prop。
 
 每当内容变化时，以点（iOS）或 dp（Android）为单位上报尺寸。上面的 badge 每次 `text` 变化时都会测量标签，并上报标签尺寸加上内边距，因此
 `alignSelf: "flex-start"` 能让 badge 恰好与文字等宽。
+
+## 键盘焦点
+
+组件默认不是 Tab 停靠点。在元素上设置 `focusable`，它才进入 Tab 顺序：
+
+```tsx
+<DatePicker focusable value={date} />
+```
+
+NSH 的键盘焦点到达组件时，会调用 Rust 的 `NativeComponent::focus(direction)`（Java 为 `NshComponent.focus(int direction)`）。
+Tab 进入时 `direction` 为 `FocusDirection::Forward`，Shift + Tab 为 `Backward`，`ref.focus()` 或点按为 `Programmatic`。
+有自己原生控件的组件把焦点交给第一个、最后一个或当前的控件，并返回 `true`。焦点离开时调用 `blur()`。
+
+组件自己的控件拿着按键时，Tab 离开最后一个控件后由组件交还焦点：`ComponentContext::focus_next()` 把 NSH 的焦点移到组件之后的停靠点，
+`focus_previous()` 移到之前的停靠点（Java 为 `NshComponentContext.focusNext()` / `focusPrevious()`）。两者可在任意线程调用。
+
+```rust
+impl NativeComponent for DatePicker {
+    fn focus(&mut self, direction: FocusDirection) -> bool {
+        // Windows：对选择器窗口里的第一个或最后一个字段调用 SetFocus。
+        self.focus_field(direction == FocusDirection::Backward);
+        true
+    }
+}
+// 在选择器自己的 Tab 处理里，越过最后一个字段时：
+// self.context.focus_next();
+```
+
+Android 上的 Rust 方法和该 trait 的其他方法一样，还多一个 `JNIEnv` 参数。
 
 ## 在 iOS 上注册（Swift）
 
@@ -699,6 +742,119 @@ impl NativeComponent for ImageView {
 }
 ```
 
+## 在 Android 上注册（Rust）
+
+在 Android 上，组件是通过 JNI 创建的 `View`，注册到[应用 crate](#从应用的-crate-注册) 的 `Components` 上。组件若要在自己里面运行
+另一个应用（例如小程序），就持有一个 `AppView`，它是 [`NshView`](./android.md#nshview) 的 Rust 一侧：
+
+```rust
+use nsh::{
+    jni::{objects::GlobalRef, JNIEnv},
+    AppView, Bundle, ComponentContext, NativeComponent, SurfaceOptions,
+};
+use nsh_core::JsonValue;
+
+struct MiniApp {
+    app: AppView,
+}
+
+impl MiniApp {
+    fn new(context: &ComponentContext) -> nsh::jni::errors::Result<MiniApp> {
+        let options = SurfaceOptions::default();
+        // 小程序的 `host.call("greet", { name })`。
+        options.host.handle("greet", |call| {
+            let name = call.data()["name"].as_str().unwrap_or_default().to_owned();
+            call.resolve(format!("hello {name}").into());
+        });
+        let app = context.with_env(|env| AppView::new(env, context.android_context().as_obj(), options))?;
+        Ok(MiniApp { app })
+    }
+}
+
+impl NativeComponent for MiniApp {
+    fn view(&self) -> &GlobalRef {
+        self.app.view()
+    }
+
+    fn set_prop(&mut self, _: &mut JNIEnv<'_>, name: &str, value: Option<&JsonValue>) {
+        if let ("bundle", Some(path)) = (name, value.and_then(|v| v.as_str())) {
+            match Bundle::read(path.as_ref()) {
+                Ok(bundle) => self.app.load(bundle),
+                Err(err) => log::error!("cannot read {path}: {err}"),
+            }
+        }
+    }
+}
+```
+
+`SurfaceOptions` 还可以设置小程序的限额、授予的能力、数据和缓存目录以及原生组件；`AppView` 另有 `run`（运行 Rust 应用的根组件）、
+`set_theme_overrides`、`set_locale`、`set_font_scale` 和 `set_additional_safe_area_insets`。请在 UI 线程上创建、使用和释放它，
+组件的方法就在该线程上运行。释放 `AppView` 会停止其中的应用。
+
+## 在 GPUI 上注册（Rust）
+
+在 GPUI 应用里，组件本身就是 GPUI 内容：`render` 返回要绘制的元素，NSH 按容器的位置和大小为它布局，并在绘制容器的地方绘制它。
+组件注册在 `nsh-platform-gpui` 的 [`AppView`](./gpui.md#嵌入-gpui-应用) 上：
+
+```rust
+use std::rc::Rc;
+use nsh_platform_gpui::{
+    AppView, ComponentContext, NativeComponent,
+    gpui::{
+        AnyElement, App, InteractiveElement, IntoElement, ParentElement,
+        StatefulInteractiveElement, Styled, Window, div, rgb,
+    },
+};
+use serde_json::{Value as JsonValue, json};
+
+struct Badge {
+    context: ComponentContext,
+    text: String,
+}
+
+impl NativeComponent for Badge {
+    fn render(&mut self, _window: &mut Window, _cx: &mut App) -> Option<AnyElement> {
+        let context = self.context.clone();
+        Some(
+            div()
+                .id("badge")
+                .size_full()
+                .bg(rgb(0x8250df))
+                .text_color(rgb(0xffffff))
+                .child(self.text.clone())
+                .on_click(move |_, _, _| context.emit("tap", json!({})))
+                .into_any_element(),
+        )
+    }
+
+    fn set_prop(&mut self, name: &str, value: Option<&JsonValue>, _window: &mut Window, _cx: &mut App) {
+        if name == "text" {
+            self.text = value.and_then(|v| v.as_str()).unwrap_or("").to_owned();
+            self.context.set_size(120.0, 40.0);
+            self.context.redraw();
+        }
+    }
+}
+
+fn register(app: &AppView) {
+    app.register_component(
+        "embed.badge",
+        Rc::new(|context: ComponentContext| -> Box<dyn NativeComponent> {
+            Box::new(Badge { context, text: String::new() })
+        }),
+    );
+}
+```
+
+容器可见时，界面每绘制一帧都会调用 `render`。组件显示的内容变化时，调用 `ComponentContext::redraw`。如果元素显示的是一个
+`Entity`，它收到 notify 后会自己重绘。`set_prop` 和 `command` 会拿到组件所在的 `Window` 和 `App`，所以组件可以包装一个现有的视图
+`Entity`，并在这两个方法里更新它。
+
+需要键盘输入的组件从 `focus_handle()` 返回焦点句柄，这样就能加入 Tab 顺序。只负责显示的组件让 `takes_pointer()` 返回 `false`，
+鼠标事件就仍归它上方的 NSH 内容。`emit`、`set_size` 和 `redraw` 可以在任意线程调用。
+
+`register_component` 只对调用之后创建的元素生效，所以要在应用创建这个组件的元素之前注册。每个 `AppView` 都有自己的注册表。
+
 ## 从应用的 crate 注册
 
 带有自己 Rust crate 的应用（`nsh.json` 的 `"rust"`，见 [Rust](./rust.md)）可以在这个 crate 里注册原生组件，NSH 为应用构建的宿主都会用到它们：
@@ -737,6 +893,22 @@ nsh-platform-android = { version = "0.6", default-features = false }
 ```
 
 宿主在创建每个视图时注册 crate 的组件，早于持有该视图的代码自己的注册：之后在视图上注册的同名组件（`AppView::register_component`）会替换 crate 的。
+
+在[终端](./tui.md)里（`nsh run --target tui`、`nsh test --target tui`、`nsh package --target tui`），平台是 `tui`，组件来自
+`nsh_platform_tui`：`NativeComponent` 把一个 ratatui 组件绘制到它所在区域的 Cell 中。终端在 Linux、macOS 和 Windows 上运行，
+所以这个函数在这三个系统上都会编译，与该桌面平台自己的函数并存：请给它另起一个名字，并在这些系统上依赖 `nsh-platform-tui`：
+
+```rust
+#[native_components(tui)]
+fn tui_components(components: &nsh_platform_tui::Components) {
+    components.register("embed.badge", Box::new(|| Box::new(TerminalBadge::default())));
+}
+```
+
+```toml
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
+nsh-platform-tui = { version = "0.6", default-features = false }
+```
 
 ## 规则与限制
 

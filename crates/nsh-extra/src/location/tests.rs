@@ -27,6 +27,36 @@ fn a_request_out_of_range_is_refused() {
 }
 
 #[test]
+fn a_timeout_beyond_the_clock_never_comes() {
+    let now = std::time::Instant::now();
+    assert_eq!(super::deadline(now, None), None);
+    assert_eq!(
+        super::deadline(now, Some(Duration::from_secs(2))),
+        Some(now + Duration::from_secs(2))
+    );
+    // A duration holds more seconds than an `Instant` does: `now + timeout`
+    // panics for these.
+    for timeout in [Duration::from_secs(u64::MAX), Duration::MAX] {
+        assert_eq!(super::deadline(now, Some(timeout)), None);
+    }
+}
+
+#[test]
+fn a_timer_holds_the_timeout_in_whole_milliseconds() {
+    assert_eq!(super::timer_millis(None), None);
+    assert_eq!(
+        super::timer_millis(Some(Duration::from_millis(1500))),
+        Some(1500)
+    );
+    // Less than a millisecond is one, not a timer that fires at once.
+    assert_eq!(super::timer_millis(Some(Duration::from_nanos(1))), Some(1));
+    // An uptime plus these overflows Android's `Handler`.
+    for timeout in [Duration::from_secs(u64::MAX), Duration::MAX] {
+        assert_eq!(super::timer_millis(Some(timeout)), None);
+    }
+}
+
+#[test]
 fn options_become_the_request() {
     let current = CurrentOptions {
         accuracy: Some(LocationAccuracy::High),
@@ -52,6 +82,21 @@ fn options_become_the_request() {
     .unwrap();
     assert_eq!(watch.accuracy, LocationAccuracy::Balanced);
     assert_eq!(watch.distance_filter, Some(5.0));
+}
+
+/// A timeout too long for a `Duration` is out of range, as a negative one is:
+/// it must not panic the VM's thread.
+#[test]
+fn a_timeout_too_long_for_a_duration_is_refused() {
+    for timeout in [1e300, f64::MAX] {
+        let error = CurrentOptions {
+            timeout: Some(timeout),
+            ..CurrentOptions::default()
+        }
+        .request()
+        .unwrap_err();
+        assert!(matches!(error, nsh_core::element::JsError::Range(_)));
+    }
 }
 
 #[test]
@@ -87,7 +132,10 @@ fn the_browsers_codes_mean_the_modules() {
 
 /// Where no platform reports a position (the tests' host, but on macOS,
 /// where the test binary has no usage description), every read fails with
-/// `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` at once.
+/// `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` at once. Unpackaged Windows binaries
+/// report `available() == true` because WinRT geolocation requires no
+/// manifest entry.
+#[cfg(not(target_os = "windows"))]
 #[test]
 fn without_a_platform_a_read_fails_at_once() {
     assert!(!super::available());
@@ -104,6 +152,7 @@ fn without_a_platform_a_read_fails_at_once() {
 }
 
 /// Polls `future` to its end on this thread (it must not wait on another).
+#[cfg(not(target_os = "windows"))]
 fn block_on<F: Future>(future: F) -> F::Output {
     let mut future = std::pin::pin!(future);
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());

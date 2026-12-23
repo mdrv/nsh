@@ -15,12 +15,14 @@
 
 use gtk4::{self as gtk, gdk, glib::object::ObjectExt, prelude::*};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
-
-use nsh_core::desktop::{
-    DisplayId, SizeToContent, WindowAnchor, WindowAttributes, WindowExclusiveZone,
-    WindowLayerKeyboard, WindowLevel,
+use nsh_core::{
+    Point, Points, Size,
+    desktop::{
+        DisplayId, SizeToContent, WindowAnchor, WindowAttributes, WindowExclusiveZone,
+        WindowLayerKeyboard, WindowLevel,
+    },
+    geometry::point,
 };
-use nsh_core::{Point, Points, Size, geometry::point};
 
 /// What only the window's opening knows and its layer surface is named
 /// and placed by: the app's id of the window, which is the namespace it
@@ -267,8 +269,9 @@ fn round(v: f32) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use nsh_core::desktop::WindowKind;
+
+    use super::*;
 
     fn attributes() -> WindowAttributes {
         WindowAttributes::for_kind(WindowKind::Panel)

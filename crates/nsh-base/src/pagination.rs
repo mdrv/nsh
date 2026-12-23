@@ -56,7 +56,9 @@ pub enum PaginationItem {
 /// (`gpui-base`'s `calculate_items`): none for a single page, every page
 /// while they fit, else the first and the last pages around the current
 /// one and its neighbours, `(visible_pages - 3) / 2` on each side, with an
-/// ellipsis for each run of pages left out.
+/// ellipsis for each run of pages left out. Near the first or the last page
+/// the neighbours the other side would show move to this side, so as many
+/// pages show there as in the middle.
 pub fn pagination_items(page: u32, total_pages: u32, visible_pages: u32) -> Vec<PaginationItem> {
     let total = total_pages.max(1);
     let current = page.clamp(1, total);
@@ -68,17 +70,20 @@ pub fn pagination_items(page: u32, total_pages: u32, visible_pages: u32) -> Vec<
         return (1..=total).map(PaginationItem::Page).collect();
     }
     let side = (visible - 3) / 2;
+    // The run of neighbours around the current page, kept as long near
+    // either end as in the middle.
+    let run = side * 2;
     let start = if current <= side + 1 {
         2
-    } else if current > total - side - 1 {
-        total - side - 1
+    } else if current >= total - side {
+        total - 1 - run
     } else {
         current - side
     };
     let end = if current >= total - side {
         total - 1
     } else if current <= side + 1 {
-        side + 2
+        2 + run
     } else {
         current + side
     };
@@ -352,6 +357,21 @@ fn step(pager: Pager, previous: bool, cx: Scope<PaginationEvent>) -> AnyElement 
         .into_element()
 }
 
+fn place_view(props: PaginationProps, shown: Memo<bool>) -> View {
+    view()
+        .when(!is_terminal(), |v| {
+            v.app_class(move || shown.get().then(|| props.item_class.get()).flatten())
+                .state_inline_style(move || {
+                    if shown.get() {
+                        props.item_style.get().into()
+                    } else {
+                        Default::default()
+                    }
+                })
+        })
+        .style_when(move || !shown.get(), |s| s.hidden())
+}
+
 /// Place `at` of the row: a page view and (past the first place, which
 /// always holds page 1) an ellipsis view, which show the item the place
 /// holds, if any.
@@ -389,7 +409,7 @@ fn place(pager: Pager, at: usize, cx: Scope<PaginationEvent>) -> Vec<AnyElement>
             }
         });
     });
-    let page = view()
+    let page = place_view(props, page_shown)
         .role(AccessibilityRole::Button)
         .disabled(props.disabled)
         .accessibility_state(move || {
@@ -400,11 +420,6 @@ fn place(pager: Pager, at: usize, cx: Scope<PaginationEvent>) -> Vec<AnyElement>
                 ..AccessibilityState::default()
             }
         })
-        .when(!is_terminal(), |v| {
-            v.app_class(props.item_class)
-                .inline_style(move || props.item_style.get())
-        })
-        .style_when(move || !page_shown.get(), |s| s.hidden())
         .element_ref(&me)
         .on_focus(move || pager.focus(Focus::Place(at), true))
         .on_blur(move || pager.focus(Focus::Place(at), false))
@@ -445,11 +460,10 @@ fn place(pager: Pager, at: usize, cx: Scope<PaginationEvent>) -> Vec<AnyElement>
             ..PaginationItemState::default()
         }
     });
-    let ellipsis = view()
-        .when(!is_terminal(), |v| {
-            v.app_class(props.item_class)
-                .inline_style(move || props.item_style.get())
-        })
+    let ellipsis = place_view(props, ellipsis_shown)
+        // Ellipsis is not an interactive button, so project `disabled:`
+        // styling without adding button/accessibility disabled semantics.
+        .project_disabled(props.disabled)
         // Its `…` a word of the row in a terminal: a blank Cell on each
         // side besides the row's gap (what the app draws there is the
         // app's).
@@ -459,7 +473,6 @@ fn place(pager: Pager, at: usize, cx: Scope<PaginationEvent>) -> Vec<AnyElement>
                 |s| s.px(px(8.0)),
             )
         })
-        .style_when(move || !ellipsis_shown.get(), |s| s.hidden())
         .child(content(
             pager,
             format!("ellipsis-{at}").into(),

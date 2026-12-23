@@ -92,7 +92,7 @@ use objc2::{
 };
 use objc2_foundation::{NSArray, NSSet, NSString};
 use objc2_ui_kit::{
-    UIFocusEnvironment, UIFocusSystem, UIFocusUpdateContext, UIKey, UIKeyCommand,
+    UIButton, UIFocusEnvironment, UIFocusSystem, UIFocusUpdateContext, UIKey, UIKeyCommand,
     UIKeyModifierFlags, UIPress, UITouch, UIView, UIWindow,
 };
 
@@ -273,15 +273,47 @@ pub(crate) fn area_reports(area: &UIView) -> bool {
         .is_some_and(|view| view.keyboard_target().is_some())
 }
 
+/// Hardware key presses arriving on a focused custom view's hidden
+/// [`crate::input::CustomImeField`] while not composing: runs keymap with
+/// `editing = true`, lets typing keys fall through to `UITextField` (so they
+/// arrive as `onTextInput`), and delivers non-typing keys to `owner`.
+pub(crate) fn custom_ime_began(view: &NshView, presses: &NSSet<UIPress>) -> bool {
+    let Some(target) = view.keyboard_target() else {
+        return false;
+    };
+    if crate::keymap::began(&target, presses, true, false) {
+        return true;
+    }
+    let mtm = view.mtm();
+    let typing = presses.iter().any(|press| {
+        press.key(mtm).is_some_and(|key| {
+            let mods = key.modifierFlags();
+            if mods.intersects(UIKeyModifierFlags::Command | UIKeyModifierFlags::Control) {
+                return false;
+            }
+            let chars = key.characters().to_string();
+            !chars.is_empty() && !chars.chars().all(char::is_control)
+        })
+    });
+    if typing {
+        return false;
+    }
+    reported_began_inner(view, presses, true)
+}
+
 /// [`began`] on `view`, which holds the keyboard (as the first responder,
 /// or through its selectable view's responder).
 fn reported_began(view: &NshView, presses: &NSSet<UIPress>) -> bool {
+    reported_began_inner(view, presses, false)
+}
+
+fn reported_began_inner(view: &NshView, presses: &NSSet<UIPress>, editing: bool) -> bool {
     let Some(target) = view.keyboard_target() else {
         return false;
     };
     // The app's shortcuts keep their precedence: a press they consume is no
     // raw notification, and a pass-through one is reported and goes on.
-    if crate::keymap::began(&target, presses, false, view.takes_presses()) {
+    if !editing && crate::keymap::began(&target, presses, false, view.takes_presses()) {
         return true;
     }
     let mtm = view.mtm();
@@ -306,6 +338,7 @@ fn reported_began(view: &NshView, presses: &NSSet<UIPress>) -> bool {
         if captured || listens {
             let mut reported = down;
             reported.default_prevented = captured;
+            reported.is_composing = crate::input::is_composing(view);
             target.dispatch(view.id(), EventKind::KeyDown, EventPayload::Key(reported));
         }
         state.down(usage);
@@ -346,7 +379,7 @@ pub(crate) fn ended(view: &NshView, presses: &NSSet<UIPress>) -> bool {
     view.isFirstResponder() && reported_ended(view, presses)
 }
 
-fn reported_ended(view: &NshView, presses: &NSSet<UIPress>) -> bool {
+pub(crate) fn reported_ended(view: &NshView, presses: &NSSet<UIPress>) -> bool {
     let Some(target) = view.keyboard_target() else {
         return false;
     };
@@ -370,6 +403,7 @@ fn reported_ended(view: &NshView, presses: &NSSet<UIPress>) -> bool {
         if listens || was_held {
             let mut reported = up;
             reported.default_prevented = captures(view, &target, stroke.as_ref());
+            reported.is_composing = crate::input::is_composing(view);
             target.dispatch(view.id(), EventKind::KeyUp, EventPayload::Key(reported));
             handled = true;
         }
@@ -386,7 +420,7 @@ pub(crate) fn cancelled(view: &NshView, presses: &NSSet<UIPress>) -> bool {
     view.isFirstResponder() && reported_cancelled(view, presses)
 }
 
-fn reported_cancelled(view: &NshView, presses: &NSSet<UIPress>) -> bool {
+pub(crate) fn reported_cancelled(view: &NshView, presses: &NSSet<UIPress>) -> bool {
     let Some(target) = view.keyboard_target() else {
         return false;
     };
@@ -731,7 +765,9 @@ pub(crate) fn tab_command(view: &NshView, command: &UIKeyCommand) {
         key: Key::Tab,
         modifiers: modifiers_of(flags),
     };
-    target.input_with(nsh_core::platform::InputModality::Keyboard);
+    if !stroke.modifiers.holds_shortcut() {
+        target.input_with(nsh_core::platform::InputModality::Keyboard);
+    }
     // The app's shortcuts keep their precedence over the capture, as a
     // UIPress's path does.
     if crate::keymap::tab_binding_consumes(&target, stroke, false, view.takes_presses()) {
@@ -747,6 +783,7 @@ pub(crate) fn tab_command(view: &NshView, command: &UIKeyCommand) {
         // timed now, on the system uptime clock of `UITouch.timestamp`.
         event.timestamp = objc2_foundation::NSProcessInfo::processInfo().systemUptime() * 1000.0;
         event.default_prevented = captured;
+        event.is_composing = crate::input::is_composing(view);
         target.dispatch(view.id(), EventKind::KeyDown, EventPayload::Key(event));
     }
     if captured {
@@ -776,7 +813,9 @@ pub(crate) fn area_tab_command(view: &UIView, command: &UIKeyCommand) {
         key: Key::Tab,
         modifiers: modifiers_of(command.modifierFlags()),
     };
-    target.input_with(nsh_core::platform::InputModality::Keyboard);
+    if !stroke.modifiers.holds_shortcut() {
+        target.input_with(nsh_core::platform::InputModality::Keyboard);
+    }
     if crate::keymap::tab_binding_consumes(&target, stroke, true, false) {
         return;
     }
@@ -830,6 +869,7 @@ pub(crate) fn root_raw(
         let stroke = crate::keymap::keystroke(&key);
         let captured = target.captures_stroke(id, stroke.as_ref());
         reported.default_prevented = captured;
+        reported.is_composing = crate::input::is_composing(view);
         let kind = if down {
             EventKind::KeyDown
         } else {
@@ -869,8 +909,9 @@ pub(crate) fn root_tab(view: &UIView, target: &EventTarget, presses: &NSSet<UIPr
 
 /// Moves the focus from `view` (a focused view, or the root with no view
 /// focused) to the next or previous stop of its window or modal, wrapping
-/// around. True when another stop took the focus.
-fn tab_from(view: &UIView, target: &EventTarget, backward: bool) -> bool {
+/// around. True when another stop took the focus. A native component
+/// reached hears the direction ([`crate::component::NativeComponent::focus`]).
+pub(crate) fn tab_from(view: &UIView, target: &EventTarget, backward: bool) -> bool {
     let Some(window) = view.window() else {
         return false;
     };
@@ -896,7 +937,12 @@ fn tab_from(view: &UIView, target: &EventTarget, backward: bool) -> bool {
         if std::ptr::eq::<UIView>(&*stops[next], view) {
             return false;
         }
-        if stops[next].becomeFirstResponder() {
+        let direction = if backward {
+            nsh_core::FocusDirection::Backward
+        } else {
+            nsh_core::FocusDirection::Forward
+        };
+        if crate::component::moving_focus(direction, || stops[next].becomeFirstResponder()) {
             request_focus(&stops[next]);
             return true;
         }
@@ -1000,7 +1046,7 @@ fn is_stop(view: &UIView) -> bool {
     if let Some(view) = view.downcast_ref::<NshView>() {
         return view.is_focus_stop() && view.canBecomeFirstResponder();
     }
-    if view.downcast_ref::<Field>().is_some() || view.downcast_ref::<Area>().is_some() {
+    if is_editor(view) {
         // A disabled field or a read-only area decides natively.
         return view.canBecomeFirstResponder();
     }
@@ -1073,9 +1119,21 @@ pub(crate) fn adopt_focus(context: &UIFocusUpdateContext) {
         }
         return;
     };
-    let accepted = if let Some(view) = next.downcast_ref::<NshView>() {
+    // UIKit focus can move between accessory buttons while the editor
+    // remains first responder. Only keyboard traversal should make a button
+    // take it. ref.focus() already moved it before requesting this update.
+    let view = next.downcast_ref::<NshView>();
+    if context.focusHeading().is_empty()
+        && (view.is_some_and(NshView::takes_presses) || next.downcast_ref::<UIButton>().is_some())
+        && previous
+            .as_deref()
+            .is_none_or(|old| !old.isFirstResponder() || is_editor(old))
+    {
+        return;
+    }
+    let accepted = if let Some(view) = view {
         view.is_focus_stop() && view.becomeFirstResponder()
-    } else if next.downcast_ref::<Field>().is_some() || next.downcast_ref::<Area>().is_some() {
+    } else if is_editor(&next) {
         next.becomeFirstResponder()
     } else {
         false
@@ -1089,12 +1147,14 @@ pub(crate) fn adopt_focus(context: &UIFocusUpdateContext) {
     }
 }
 
+fn is_editor(view: &UIView) -> bool {
+    view.downcast_ref::<Field>().is_some() || view.downcast_ref::<Area>().is_some()
+}
+
 /// A view whose keys this surface owns: its focusable views and the editor
 /// views of its inputs.
 fn is_ours(view: &UIView) -> bool {
-    view.downcast_ref::<NshView>().is_some()
-        || view.downcast_ref::<Field>().is_some()
-        || view.downcast_ref::<Area>().is_some()
+    view.downcast_ref::<NshView>().is_some() || is_editor(view)
 }
 
 /// Return or Space pressed the focused control: its `onPressDown`,

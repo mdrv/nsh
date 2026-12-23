@@ -40,8 +40,8 @@ public final class NshComponentContext {
      * @param data JSON as Java objects (see {@link NshComponent#setProp}), or null
      */
     public void emit(String event, Object data) {
-        long handle = view.handle;
-        if (handle != 0) Native.componentEvent(handle, id, event, data == null ? null : Json.stringify(data));
+        // Serialized before the view's lock is taken: it may call the component's own code.
+        view.componentEvent(id, event, data == null ? null : Json.stringify(data));
     }
 
     /**
@@ -51,7 +51,23 @@ public final class NshComponentContext {
      * @param height in dp
      */
     public void setSize(float width, float height) {
-        long handle = view.handle;
-        if (handle != 0) Native.componentSize(handle, id, width, height);
+        view.componentSize(id, width, height);
+    }
+
+    /**
+     * Moves NSH's keyboard focus to the Tab stop after the component, as
+     * Tab from it would: a component whose own controls end hands the focus
+     * back. Any thread; it moves on the UI thread.
+     */
+    public void focusNext() {
+        view.componentFocusMove(id, true);
+    }
+
+    /**
+     * Moves NSH's keyboard focus to the Tab stop before the component, as
+     * Shift+Tab from it would. Any thread; it moves on the UI thread.
+     */
+    public void focusPrevious() {
+        view.componentFocusMove(id, false);
     }
 }

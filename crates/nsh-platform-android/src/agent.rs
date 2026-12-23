@@ -266,13 +266,28 @@ impl AndroidNative {
 }
 
 impl Native for AndroidNative {
+    fn native_header(&self) -> bool {
+        true
+    }
+
     fn bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
-        let b = self.floats("bounds", "(Lcom/longbridge/nsh/NshView;I)[F", Some(id))?;
+        // A layout-only node has no view (`nsh_core::flatten`): its frame is
+        // at an offset in its host's.
+        let (view, at, size) = match self.host.upgrade() {
+            Some(host) => host
+                .flattener
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .resolve(id),
+            None => (id, None, None),
+        };
+        let b = self.floats("bounds", "(Lcom/longbridge/nsh/NshView;I)[F", Some(view))?;
         let d = self.density;
-        Some(Bounds::new(
-            point(Points(b[0] / d), Points(b[1] / d)),
-            Size::new(Points(b[2] / d), Points(b[3] / d)),
-        ))
+        let (x, y) = (Points(b[0] / d), Points(b[1] / d));
+        Some(match (at, size) {
+            (Some(at), Some(size)) => Bounds::new(point(x + at.x, y + at.y), size),
+            _ => Bounds::new(point(x, y), Size::new(Points(b[2] / d), Points(b[3] / d))),
+        })
     }
 
     fn scroll_room(&self, id: NodeId, horizontal: bool) -> Option<(Points, Points)> {
@@ -327,6 +342,59 @@ impl Native for AndroidNative {
 
     fn long_press(&self, at: Point<Points>, hold: Duration) {
         self.tap(at.x.0, at.y.0, hold);
+    }
+
+    fn plugs_mouse(&self) -> bool {
+        true
+    }
+
+    fn right_click(&self, at: Point<Points>) -> Result<(), String> {
+        let (x, y) = (self.px(at.x.0), self.px(at.y.0));
+        self.call(|env, class, view| {
+            env.call_static_method(
+                class,
+                "rightClick",
+                "(Lcom/longbridge/nsh/NshView;FF)V",
+                &[JValue::Object(view), JValue::Float(x), JValue::Float(y)],
+            )
+            .map(drop)
+        });
+        Ok(())
+    }
+
+    fn hover(&self, at: Point<Points>) -> Result<(), String> {
+        let (x, y) = (self.px(at.x.0), self.px(at.y.0));
+        self.call(|env, class, view| {
+            env.call_static_method(
+                class,
+                "hover",
+                "(Lcom/longbridge/nsh/NshView;FF)V",
+                &[JValue::Object(view), JValue::Float(x), JValue::Float(y)],
+            )
+            .map(drop)
+        });
+        Ok(())
+    }
+
+    fn wheel(&self, at: Point<Points>, delta: Point<Points>) -> Result<(), String> {
+        let (x, y) = (self.px(at.x.0), self.px(at.y.0));
+        let (dx, dy) = (self.px(delta.x.0), self.px(delta.y.0));
+        self.call(|env, class, view| {
+            env.call_static_method(
+                class,
+                "wheel",
+                "(Lcom/longbridge/nsh/NshView;FFFF)V",
+                &[
+                    JValue::Object(view),
+                    JValue::Float(x),
+                    JValue::Float(y),
+                    JValue::Float(dx),
+                    JValue::Float(dy),
+                ],
+            )
+            .map(drop)
+        });
+        Ok(())
     }
 
     fn scroll(&self, at: Point<Points>, delta: Point<Points>) {

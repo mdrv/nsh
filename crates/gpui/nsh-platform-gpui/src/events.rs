@@ -56,6 +56,17 @@ fn takes_focus(focused: bool, other: bool, focusable: impl FnOnce() -> bool) -> 
     !focused && (!other || focusable())
 }
 
+/// Whether `position` (window coordinates) is the surface's: on its hitbox,
+/// or on one of its overlays shown past its edges ([`crate::beyond`]).
+fn over(
+    surface: &Surface,
+    hitbox: &Hitbox,
+    position: gpui::Point<Pixels>,
+    window: &Window,
+) -> bool {
+    hitbox.is_hovered_at(position, window) || crate::beyond::hovered_at(surface, position, window)
+}
+
 /// Points the surface's hitbox: the cursor over `(x, y)` (root
 /// coordinates) for the next frame, which is drawn when it changed.
 fn update_cursor(surface: &Rc<Surface>, x: f32, y: f32) {
@@ -97,12 +108,12 @@ fn cancel_press(surface: &Rc<Surface>, modifiers: &gpui::Modifiers) {
     );
 }
 
-fn root_point(surface: &Surface, position: gpui::Point<Pixels>) -> (f32, f32) {
+pub(crate) fn root_point(surface: &Surface, position: gpui::Point<Pixels>) -> (f32, f32) {
     let (ox, oy) = surface.origin.get();
     (f32::from(position.x) - ox, f32::from(position.y) - oy)
 }
 
-fn cursor_style(c: Cursor) -> CursorStyle {
+pub(crate) fn cursor_style(c: Cursor) -> CursorStyle {
     match c {
         Cursor::Arrow => CursorStyle::Arrow,
         Cursor::Hand => CursorStyle::PointingHand,
@@ -172,7 +183,7 @@ pub(crate) fn install<V: gpui::EntityInputHandler>(
         // Hit tested at the event's own position against the frame on
         // screen: a press is the surface's whatever the window last saw
         // (no move since it opened, keyboard input since).
-        if phase != DispatchPhase::Bubble || !h.is_hovered_at(e.position, window) {
+        if phase != DispatchPhase::Bubble || !over(&s, &h, e.position, window) {
             return;
         }
         let Some(button) = button(e.button) else {
@@ -287,9 +298,14 @@ pub(crate) fn install<V: gpui::EntityInputHandler>(
         if phase != DispatchPhase::Bubble {
             return;
         }
-        let hovered = h.is_hovered_at(e.position, window);
-        if s.input_pressed.get() & 1 != 0 && e.pressed_button.is_none() {
-            cancel_press(&s, &e.modifiers);
+        let hovered = over(&s, &h, e.position, window);
+        if e.pressed_button.is_none() {
+            if s.input_pressed.get() & 1 != 0 {
+                cancel_press(&s, &e.modifiers);
+            }
+            if s.input_pressed.get() & ((1 << 1) | (1 << 2)) != 0 {
+                crate::input::cancel_aux_standard_buttons(&s);
+            }
         }
         let pressed = s.input_pressed.get() != 0;
         let (x, y) = root_point(&s, e.position);
@@ -358,7 +374,9 @@ pub(crate) fn install<V: gpui::EntityInputHandler>(
     let h = hitbox.clone();
     window.on_mouse_event(move |e: &ScrollEvent, phase, window, cx| {
         let _in = crate::window::enter(&s, root);
-        if phase != DispatchPhase::Bubble || !h.should_handle_scroll(window) {
+        if phase != DispatchPhase::Bubble
+            || !(h.should_handle_scroll(window) || crate::beyond::should_handle_scroll(&s, window))
+        {
             return;
         }
         let (x, y) = root_point(&s, e.position);
@@ -367,6 +385,13 @@ pub(crate) fn install<V: gpui::EntityInputHandler>(
         let (dx, dy, precise) = match e.delta {
             ScrollDelta::Pixels(p) => (-f32::from(p.x), -f32::from(p.y), true),
             ScrollDelta::Lines(l) => (-l.x * LINE, -l.y * LINE, false),
+            // Pages (a wheel set to scroll one screen at a time) are the
+            // viewport's width and height; the surface's size stands for
+            // it, as a page is on the web backend. Steps, like lines.
+            ScrollDelta::Pages(p) => {
+                let (width, height) = s.size();
+                (-p.x * width, -p.y * height, false)
+            }
         };
         let event = WheelEvent {
             x,
@@ -378,12 +403,12 @@ pub(crate) fn install<V: gpui::EntityInputHandler>(
             time: s.clock(),
         };
         let phase = gesture_phase(e.touch_phase);
-        // `onWheel` keeps GPUI's unit; positive toward the end, as `dx`.
+        // `onWheel` keeps GPUI's unit, pages in points; positive toward the
+        // end, as `dx`.
         let delta = match e.delta {
-            ScrollDelta::Pixels(_) => nsh_core::WheelDelta::Points(nsh_core::geometry::point(
-                nsh_core::Points(dx),
-                nsh_core::Points(dy),
-            )),
+            ScrollDelta::Pixels(_) | ScrollDelta::Pages(_) => nsh_core::WheelDelta::Points(
+                nsh_core::geometry::point(nsh_core::Points(dx), nsh_core::Points(dy)),
+            ),
             ScrollDelta::Lines(l) => {
                 nsh_core::WheelDelta::Lines(nsh_core::geometry::point(-l.x, -l.y))
             }

@@ -74,7 +74,7 @@ mod tests {
 
     fn result(host: &Host) -> String {
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         ops.into_iter()
             .rev()
             .find_map(|op| match op {
@@ -129,6 +129,19 @@ mod tests {
             result(&host),
             r#"["/configured-app-root",true,"function","object"]"#
         );
+    }
+
+    #[test]
+    fn cache_directory_getter_is_null_without_an_engine_context() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import process from 'process'; import {text} from 'nsh:rt';
+            text(JSON.stringify([process.cacheDir, globalThis.process.cacheDir === process.cacheDir]));
+        "#,
+        )
+        .unwrap();
+        assert_eq!(result(&host), "[null,true]");
     }
 
     #[test]

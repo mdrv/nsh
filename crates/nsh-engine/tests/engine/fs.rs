@@ -367,6 +367,36 @@ const absoluteLink = ABSOLUTE;
     let _ = std::fs::remove_dir_all(root);
 }
 
+#[cfg(unix)]
+#[test]
+fn mkdir_mode_sets_permission_bits() {
+    use std::os::unix::fs::PermissionsExt;
+    let (root, app) = support_dir("mkdir-mode");
+    let (_engine, rx) = start(
+        r#"
+import { mkdir } from "fs/promises";
+(async () => {
+  await mkdir("private", { mode: 0o700 });
+  await mkdir("deep/er", { recursive: true, mode: 0o700 });
+  await mkdir("deep/er", { recursive: true, mode: 0o700 });
+  report("ok");
+})().catch((e) => report(String(e)));
+"#,
+        DATA_GRANT,
+        Some(root.clone()),
+        Default::default(),
+    );
+    assert_eq!(shown(&rx, "done"), "done ok");
+    for dir in ["private", "deep", "deep/er"] {
+        let mode = std::fs::metadata(app.join(dir))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700, "{dir}");
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[test]
 fn stats_and_dirents_have_node_s_shape() {
     let (root, app) = support_dir("shapes");
@@ -395,6 +425,31 @@ import { writeFile, stat, readdir } from "fs/promises";
         std::fs::read(app.join("binary")).unwrap(),
         [0, 255, 128, 10]
     );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn stat_times_before_the_epoch_are_negative() {
+    let (root, app) = support_dir("before-epoch");
+    // One day (and a half second) before 1970-01-01T00:00:00Z.
+    let before = std::time::UNIX_EPOCH - std::time::Duration::from_millis(86_400_500);
+    let file = std::fs::File::create(app.join("old")).unwrap();
+    file.set_modified(before).unwrap();
+    drop(file);
+    let (_engine, rx) = start(
+        r#"
+import { stat } from "fs/promises";
+(async () => {
+  const info = await stat("old");
+  const ok = info.mtimeMs === -86400500 && info.mtime.getTime() === -86400500;
+  report(ok ? "ok" : `bad ${info.mtimeMs} ${info.mtime.getTime()}`);
+})().catch((e) => report(String(e)));
+"#,
+        DATA_GRANT,
+        Some(root.clone()),
+        Default::default(),
+    );
+    assert_eq!(shown(&rx, "done"), "done ok");
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -986,4 +1041,48 @@ check();
     assert_eq!(std::fs::read_to_string(&pasted).unwrap(), "pasted");
     let _ = std::fs::remove_dir_all(root);
     let _ = std::fs::remove_dir_all(desk);
+}
+
+/// A write through a symlink that points at a path in the root which does
+/// not exist yet creates that path, whether the link is absolute or
+/// relative; one pointing out of the root is still refused.
+#[test]
+fn a_write_through_a_dangling_link_creates_its_target_in_the_root() {
+    let (root, app) = support_dir("dangling");
+    let outside = root.join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::create_dir(app.join("real")).unwrap();
+    symlink(app.join("real/made"), app.join("absolute")).unwrap();
+    symlink("real/relative", app.join("relative")).unwrap();
+    symlink(app.join("absolute"), app.join("chain")).unwrap();
+    symlink(outside.join("made"), app.join("away")).unwrap();
+    let (_engine, rx) = start(
+        r#"
+import fs from "fs/promises";
+(async () => {
+  await fs.writeFile("absolute", "a");
+  await fs.writeFile("relative", "r");
+  await fs.writeFile("chain", "c");
+  const away = await fs.writeFile("away", "x").then(() => "written", (e) => e.code);
+  report(away);
+})().catch((e) => report(String(e)));
+"#,
+        DATA_GRANT,
+        Some(root.clone()),
+        Default::default(),
+    );
+    assert_eq!(shown(&rx, "done"), "done EACCES");
+    assert_eq!(std::fs::read_to_string(app.join("real/made")).unwrap(), "c");
+    assert_eq!(
+        std::fs::read_to_string(app.join("real/relative")).unwrap(),
+        "r"
+    );
+    assert!(
+        app.join("absolute")
+            .symlink_metadata()
+            .unwrap()
+            .is_symlink()
+    );
+    assert!(!outside.join("made").exists());
+    let _ = std::fs::remove_dir_all(root);
 }

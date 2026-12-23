@@ -212,12 +212,23 @@ For that, two choices of the first version change:
 ## What crosses
 
 - **Arguments and results** are the module functions' types (`JsValue`: numbers, `bool`, strings, `Option`, `Vec`,
-  `JsonValue`, `#[derive(JsObject)]` structs, `#[derive(PropEnum)]` enums), so classes and modules share one set of
-  conversions and TypeScript types (`Arg` and `Ret` over them); a trailing `Option` parameter is optional.
+  `BTreeMap<String, V>`, `HashMap<String, V>`, `JsonValue`, `#[derive(JsObject)]` structs, `#[derive(PropEnum)]`
+  enums), so classes and modules share one set of conversions and TypeScript types (`Arg` and `Ret` over them); a
+  trailing `Option` parameter is optional. `BTreeMap<String, V>` and `HashMap<String, V>` (`HashMap<String, V, S>`)
+  cross as `Record<string, V>`, a plain object: a returned `HashMap`'s key order is unspecified, while `BTreeMap`
+  gives sorted keys, except that JS always lists integer-like keys (`"2"`, `"10"`) first in numeric order.
   `Vec<u8>` is bytes: a `Uint8Array` (a `Buffer` too), copied in the call (`u8` is no `JsValue`, so it never
   overlaps the arrays); `SystemTime` is a `Date`. `#[prop(exact)]` on a `JsObject` struct refuses other own keys
-  (options, where a typo must not pass), and `#[prop(skip_none)]` on an `Option` field leaves it out when `None`
-  rather than `null` (`process`' exit `error`).
+  (options, where a typo must not pass), `#[prop(tag = "…")]` on a `JsObject` enum derives an internally tagged
+  union (and adding `content = "…"` derives an adjacently tagged union supporting unit, newtype, tuple and nested
+  named-field variants; named-field variants always require the `content` object key even if all inner fields are
+  optional), `#[prop(rename = "…")]` on a `JsObject` or `PropEnum` sets its exported TypeScript type name (the
+  name must be unique across the declarations), `#[prop(ts = "…")]` on a `JsObject` field overrides only its
+  emitted TypeScript type (skipping `ts_type` for that field, so any nested `JsObject` referenced only through it
+  must still be declared elsewhere), `#[prop(skip_none)]` on an `Option` field leaves it out when `None` rather
+  than `null` (`process`' exit `error`), and `#[prop(nullable)]` on an `Option` field emits a required nullable
+  TypeScript property (`field: T | null`) instead of an optional one (`from_js` still treats a missing key as
+  `None`, so this narrows only the `.d.ts` type).
 - **Interfaces**: `#[class(interface)]` on the struct makes a class whose objects come from members only: its
   module exports no value of it and TypeScript declares an `interface` (`fs/promises`' `Stats`); it has no
   constructor or statics. Its getters are read once when its object is made, as own enumerable data properties
@@ -262,6 +273,12 @@ For that, two choices of the first version change:
   or `Instance<Other>` is a JS object (`Self` from `new` and statics; `Option<Instance<Other>>` for none). An
   instance of another app's or set's class is refused with a `TypeError`. `async` members and module functions keep
   what they take: `Instance<Other>`, not `&Other`.
+- **Animated values** (`AnimatedRef`, `AnimatedValue`): a parameter `AnimatedRef` accepts a settable JS
+  `AnimatedValue` (derived `AnimatedNode`s are refused with a `TypeError`) and retains it across calls (`Trace`
+  reports it to QuickJS's collector when unshared); `set` and `stop` queue `AnimationOp`s directly on the core
+  without crossing back into JS, and returning an `AnimatedRef` yields the original JS object. Returning a Rust
+  `AnimatedValue` from a `ModuleCx` or `async` call wraps its native node as a JS `AnimatedValue` whose finalizer
+  drops the Rust handle. TS declares both as `import("nsh").AnimatedValue`.
 - **JS functions** (callbacks), below.
 - **Not in the first version:** events emitted by an instance (`EventTarget`) and iterators. Constructors honor
   `new.target` as the web classes' do, so a TS class may extend a Rust one.

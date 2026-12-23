@@ -4,11 +4,10 @@
 
 use std::{
     cell::RefCell,
-    io::Write,
     rc::Rc,
     sync::{
-        Arc, Mutex, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+        atomic::{AtomicU64, Ordering},
     },
 };
 
@@ -31,52 +30,10 @@ use objc2_ui_kit::{
 
 use crate::view::Inner;
 
-/// The client of the most recent session: logs go there.
-static CLIENT: Mutex<Weak<DevClient>> = Mutex::new(Weak::new());
-/// While connected, logs go to the dev server only (the developer's
-/// terminal); otherwise to stderr.
-static CONNECTED: AtomicBool = AtomicBool::new(false);
-
-struct DevLogger;
-
-impl log::Log for DevLogger {
-    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        metadata.target().starts_with("nsh")
-            || metadata.target() == "js"
-            || metadata.level() <= log::Level::Warn
-    }
-
-    fn log(&self, record: &log::Record<'_>) {
-        if !self.enabled(record.metadata()) {
-            return;
-        }
-        let message = record.args().to_string();
-        let client = CLIENT.lock().ok().and_then(|c| c.upgrade());
-        match client {
-            Some(client) if CONNECTED.load(Ordering::Relaxed) => {
-                client.log(record.level().into(), record.target(), &message)
-            }
-            _ => {
-                let _ = writeln!(
-                    std::io::stderr().lock(),
-                    "{:>5} {} {message}",
-                    record.level(),
-                    record.target()
-                );
-            }
-        }
-    }
-
-    fn flush(&self) {}
-}
-
 /// Installs a logger that prints to stderr and forwards every line to the
 /// dev server once connected. Call first thing in a development host.
 pub fn init_logging() {
-    static LOGGER: DevLogger = DevLogger;
-    if log::set_logger(&LOGGER).is_ok() {
-        log::set_max_level(log::LevelFilter::Info);
-    }
+    nsh_dev::logging::init();
 }
 
 /// Names the sessions' views to their test agents.
@@ -96,13 +53,16 @@ impl DevSession {
         let mtm = container.mtm();
         let ui = Rc::new(RefCell::new(DevUi::default()));
         show_status(&ui, &container, &format!("Connecting to {url}…"));
-        // A test session (`nsh test --target ios`): the view keeps the
-        // model the agent's steps see, from the first bundle on (the main
-        // queue is serial, so it comes before the bundle).
+        // A test session (`nsh test --target ios`), or a development session
+        // `nsh test --attach` may drive: the view keeps the model the agent's
+        // steps see, from the first bundle on (the main queue is serial, so
+        // it comes before the bundle). An attached development session leaves
+        // the app running as the user sees it (`Model::set_up_engine` applies
+        // test overrides only under a test setup).
         let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
         crate::agent::register(key, view.clone());
         let tested = Arc::new(MainThreadBound::new(view.clone(), mtm));
-        let tester = nsh_testing::agent::Tester::new(move |model| {
+        let keep_model = move |model| {
             let tested = tested.clone();
             DispatchQueue::main().exec_async(move || {
                 let mtm = MainThreadMarker::new().expect("main queue");
@@ -110,8 +70,10 @@ impl DevSession {
                     view.set_test_model(model);
                 }
             });
-            Box::new(crate::agent::IosNative::new(key))
-        });
+            Box::new(crate::agent::IosNative::new(key)) as Box<dyn nsh_testing::agent::Native>
+        };
+        let attach_model = keep_model.clone();
+        let tester = nsh_testing::agent::Tester::with_attach(keep_model, attach_model);
         let tests = tester.clone();
         let target = MainThreadBound::new((view, ui.clone()), mtm);
         let target = Arc::new(target);
@@ -130,18 +92,12 @@ impl DevSession {
             .filter_map(|set| set.specifier().map(str::to_owned))
             .collect();
         host.tests = true;
-        // It keeps no model in a development session (`nsh test --attach`).
-        host.attach = false;
-        let started = DevClient::start(url, host, move |event| {
+        host.attach = true;
+        let started = nsh_dev::logging::start_client(url, host, move |event| {
             // Taken off the main queue: a step waits for what it does there.
             let Some(event) = tests.event(event) else {
                 return;
             };
-            match event {
-                DevEvent::Connected => CONNECTED.store(true, Ordering::Relaxed),
-                DevEvent::Disconnected => CONNECTED.store(false, Ordering::Relaxed),
-                _ => {}
-            }
             let target = target.clone();
             DispatchQueue::main().exec_async(move || {
                 let mtm = MainThreadMarker::new().expect("main queue");
@@ -153,9 +109,7 @@ impl DevSession {
         });
         match started {
             Ok(client) => {
-                let client = Arc::new(client);
                 tester.set_client(&client);
-                *CLIENT.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&client);
                 Some(DevSession {
                     _client: client,
                     ui,
@@ -197,6 +151,9 @@ struct DevUi {
     target: Option<Retained<DismissTarget>>,
     /// The overlay's Copy button and the text it copies.
     copy: Option<(Retained<UILabel>, String)>,
+    /// Whether the view's channel handles the test agent's calls
+    /// ([`crate::agent::handle_test_calls`]).
+    test_calls: bool,
 }
 
 define_class!(
@@ -302,6 +259,7 @@ fn handle(view: &Rc<Inner>, ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
             window,
             application,
             limits,
+            extensions,
         } => {
             let mut bundle = match format {
                 // SAFETY: compiled for this runtime's bytecode version (the
@@ -329,11 +287,32 @@ fn handle(view: &Rc<Inner>, ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
                 .with_url_schemes(url_schemes)
                 .with_app_id(app_id.as_deref())
                 .with_main_window(window.as_deref())
-                .with_application(application.as_deref());
+                .with_application(application.as_deref())
+                .with_extensions(dev_extensions(extensions));
             bundle = match bundle.with_capabilities_json(capabilities.as_deref()) {
                 Ok(bundle) => bundle,
                 Err(err) => return show_error(ui, container, "Invalid capabilities", &err, true),
             };
+            // The test agent's calls, for the apps that declare them: the
+            // platform's own UIKit tests. The first bundle of the session
+            // that declares them configures the view's channel, which
+            // cannot be undone: a later bundle that no longer declares
+            // them (a hot reload under `nsh test --attach`) takes the
+            // handler out, but the channel stays configured for the rest
+            // of the session.
+            let declares = bundle.policy.declared.as_ref().is_some_and(|c| {
+                c.host
+                    .iter()
+                    .any(|name| name.starts_with(crate::agent::TEST_CALLS))
+            });
+            let handled = ui.borrow().test_calls;
+            if view.tested() && declares {
+                crate::agent::handle_test_calls(view);
+                ui.borrow_mut().test_calls = true;
+            } else if handled {
+                crate::agent::drop_test_calls(view);
+                ui.borrow_mut().test_calls = false;
+            }
             let limits = match Limits::development(limits.as_deref()) {
                 Ok(limits) => limits,
                 Err(err) => return show_error(ui, container, "Invalid limits", &err, true),
@@ -567,4 +546,29 @@ fn hide_error(ui: &RefCell<DevUi>) {
     if let Some(overlay) = ui.borrow_mut().overlay.take() {
         overlay.removeFromSuperview();
     }
+}
+
+/// The extensions the dev server sends with the app (`nsh run --extension`),
+/// as the engine runs them: from source, on no trial.
+fn dev_extensions(
+    extensions: Vec<nsh_dev::protocol::DevExtension>,
+) -> Vec<nsh_engine::LaunchedExtension> {
+    extensions
+        .into_iter()
+        .filter_map(|e| {
+            let id = e.id.clone();
+            let extension = nsh_engine::LaunchedExtension::development(
+                e.id,
+                e.version,
+                e.build,
+                &e.api,
+                e.source,
+                e.source_map,
+            );
+            if extension.is_none() {
+                log::warn!("extension {id}: API {:?} is not MAJOR.MINOR", e.api);
+            }
+            extension
+        })
+        .collect()
 }

@@ -1,7 +1,7 @@
 ---
 title: Styling
 description: Typed style methods in Rust and the style prop in TSX - flexbox, grid and CSS effects - colors, borders, corners, shadows, gradients, filters, transforms and transitions, with platform differences.
-order: 32
+order: 30
 group: ui
 demo: guide-styling
 ---
@@ -131,7 +131,7 @@ In TSX, color properties accept CSS color strings:
 | `hsl()` / `hsla()` | `"hsl(210 100% 50%)"` |
 | `oklch()` / `oklab()` | `"oklch(62.3% 0.214 259.8)"` |
 | Named | `"white"`, `"black"`, `"transparent"`, `"rebeccapurple"`, ... |
-| `currentColor` | `"currentColor"`: the text color, also inside a gradient, a shadow, a `drop-shadow()` or a `color-mix()` (`"color-mix(in srgb, currentColor 50%, transparent)"`); classes write it `bg-current`, `border-current/50`, `bg-[color-mix(in_srgb,currentColor_50%,transparent)]` |
+| `currentColor` | `"currentColor"`: the text color, also a Canvas `fillStyle`/`strokeStyle` (the Canvas view's text color) and inside a gradient, a shadow, a `drop-shadow()` or a `color-mix()` (`"color-mix(in srgb, currentColor 50%, transparent)"`); classes write it `bg-current`, `border-current/50`, `tint-current` (an image tint), `bg-[color-mix(in_srgb,currentColor_50%,transparent)]` |
 
 For dark mode in TSX, read [`colorScheme()`](../modules/nsh.md#device) from `nsh`, an accessor that follows the system appearance, or use Tailwind's `dark:` variant:
 
@@ -188,7 +188,7 @@ view()
 - **Widths and colors** per side: `borderTopWidth`, `borderRightWidth`, ..., `borderTopColor`, ..., which keep their side in either direction; and `borderStartWidth`, `borderEndWidth`, `borderStartColor`, `borderEndColor`, which follow the [layout direction](./layout.md#right-to-left) (`.border_t(..)`, `.border_t_color(..)`, `.border_s(..)`, `.border_e_color(..)`, ... in Rust).
 - **The color** of a side whose width is set and whose color is not is the text color, as CSS's `currentColor`: `{ borderWidth: 1, color: "#0969da" }` draws a blue border.
 - **Radii** per corner: `borderTopLeftRadius`, `borderTopRightRadius`, `borderBottomRightRadius`, `borderBottomLeftRadius`, and `borderTopStartRadius` / `borderTopEndRadius` / `borderBottomStartRadius` / `borderBottomEndRadius` (top start, top end, bottom start, bottom end), which follow the [layout direction](./layout.md#right-to-left) (`.rounded_tl(..)`, ..., `.rounded_ss(..)`, `.rounded_se(..)`, `.rounded_es(..)`, `.rounded_ee(..)` in Rust, and the presets `.rounded_lg()`, `.rounded_full()`, ...).
-- **`borderCurve: "continuous"`** (`.border_curve(BorderCurve::Continuous)`, the class `corner-squircle`) draws superellipse corners, whose curvature eases into the edges, like iOS app icons: on iOS, Android, macOS and Linux, and on the web where the browser has CSS `corner-shape` (Chromium); elsewhere circular corners of the same radius. A pill (`borderRadius` of half the height) stays a pill.
+- **`borderCurve: "continuous"`** (`.border_curve(BorderCurve::Continuous)`, the class `corner-squircle`) draws superellipse corners, whose curvature eases into the edges, like iOS app icons: on iOS, Android, macOS, Linux and Windows, and on the web where the browser has CSS `corner-shape` (Chromium); elsewhere circular corners of the same radius. A pill (`borderRadius` of half the height) stays a pill.
 - **`overflow: "hidden"`** (`.overflow_hidden()`) clips children to the rounded shape. What it clips away is clipped in layout too: it does not reach an enclosing scroll view's content size, so a box that lays a child out wider than itself and scales it down with a `transform` (transforms do not affect layout) leaves the scroll view alone.
 
 Radii larger than half the side are clamped, so `borderRadius: 9999` (`.rounded_full()`) makes a circle or a pill.
@@ -264,14 +264,27 @@ Colors mix between stops as in CSS: in the space a gradient names (`linear-gradi
 
 Text elements do not draw gradients on iOS.
 
+### Gradient text
+
+`backgroundClip: "text"` draws the background only inside the glyphs of the text it is set on; set it on the `Text` itself, not on a container around it. With a transparent text color, the gradient becomes the text's color. In Rust it is `.bg_clip_text()`; in classes, `bg-clip-text`:
+
+```tsx
+<Text style={{ color: "transparent", backgroundImage: "linear-gradient(90deg, #54aeff, #8250df)", backgroundClip: "text" }}>
+  Gradient
+</Text>
+<Text class="bg-clip-text text-transparent bg-linear-to-r from-sky-500 to-purple-600">Gradient</Text>
+```
+
+GPUI cannot fill glyphs with a gradient: it draws the text in the gradient's first visible color, and no box behind it. Windows fills the glyphs with the top gradient layer only. In a terminal each character takes the gradient's color at its place.
+
 ## Filters and blending
 
 | Property | Value | Rust |
 |---|---|---|
 | `filter` | CSS filters of the view and its content: `brightness()`, `contrast()`, `grayscale()`, `hue-rotate()`, `invert()`, `saturate()`, `sepia()`, `opacity()`, `blur()`, `drop-shadow()` (without a color, in the text color, as in CSS); several separated by spaces | `.brightness(n)`, `.contrast(n)`, `.grayscale(n)`, `.hue_rotate(angle)`, `.invert(n)`, `.saturate(n)`, `.sepia(n)`, `.blur(px(..))` |
 | `backdropFilter` | Filters of what is behind the view: `"blur(10px)"` (frosted glass) | `.backdrop_blur(px(10.0))`, `.backdrop_saturate(n)`, ... |
-| `glassEffect` | `"regular"` or `"clear"` for Apple's Liquid Glass on iOS 26 and macOS 26 and later; `"none"` (the default) uses `backdropFilter` | `.glass_effect(GlassEffect::Regular)` |
-| `glassTintColor` | On iOS 26 and macOS 26, a color the glass takes on; `null` (the default) restores the system's own | `.glass_tint_color(color)` / `.glass_tint_color(None)` |
+| `glassEffect` | `"regular"` or `"clear"` for Apple's Liquid Glass on iOS 26 and macOS 26 and later, and a matching glass material on Android 13 and later; `"none"` (the default) uses `backdropFilter` | `.glass_effect(GlassEffect::Regular)` |
+| `glassTintColor` | On iOS 26, macOS 26 and Android 13, a color the glass takes on; `null` (the default) restores the system's own | `.glass_tint_color(color)` / `.glass_tint_color(None)` |
 | `mixBlendMode` | How the view blends with what is behind it: `"multiply"`, `"screen"`, `"overlay"`, ... | `.mix_blend_mode(BlendMode::Multiply)` |
 
 ```tsx tabs
@@ -300,7 +313,7 @@ Platform support differs:
 | `backdropFilter` | A system blur material, approximating the radius | From Android 12 (API 31) |
 | `mixBlendMode` | Yes | From Android 10 (API 29) |
 
-The web, Windows and Linux apply every filter to views; macOS applies `blur()` in addition to the filters iOS supports on views (and matches iOS on images); GPUI draws the color filters and `drop-shadow()`. The backdrop filter is a blur on iOS, macOS and Android, every filter on the web and Windows; Linux and GPUI draw none, and GPUI draws views in the normal blend mode. Of a `filter` with several `drop-shadow()`s, iOS, macOS and Android draw the last. `mixBlendMode` blends the view with everything drawn behind it.
+The web, Windows and Linux apply every filter to views; macOS applies `blur()` in addition to the filters iOS supports on views (and matches iOS on images); GPUI draws the color filters and `drop-shadow()`. On macOS, `brightness()` below 1 on an opaque background is a black veil, as on iOS; above 1, or below 1 on a transparent background, it multiplies the colors as CSS does, which the screenshot fallback, shader input pictures and page transitions do not show. The backdrop filter is a blur on iOS, macOS and Android, every filter on the web and Windows (on Windows, a popover or menu shown beyond its window reads nothing behind it there: use `windows={{ backdrop }}` for the system's blur); Linux and GPUI draw none, and GPUI draws views in the normal blend mode. Of a `filter` with several `drop-shadow()`s, iOS, macOS and Android draw the last. `mixBlendMode` blends the view with everything drawn behind it.
 
 On iOS, `ios={{ backdropMaterial: "regular" }}` selects the system material used by a
 `backdropFilter` blur. Values are `"ultraThin"` (the default), `"thin"`, `"regular"`, `"thick"`,
@@ -318,9 +331,10 @@ These choices map to Apple's [system blur materials](https://developer.apple.com
 view().backdrop_blur(px(30.0)).backdrop_material(BackdropMaterial::Regular)
 ```
 
-`glassEffect` draws Liquid Glass behind a view's content on iOS 26 and macOS 26 and later. `"regular"` uses the standard material;
-`"clear"` takes less color from the background. Pair it with `backdropFilter` for the blur shown on earlier iOS
-versions and other platforms. The glass follows the view's size and rounded corners.
+`glassEffect` draws Liquid Glass behind a view's content on iOS 26 and macOS 26 and later. Android 13 and later
+draw a glass material of their own with the same look: a frosted body, a refracting edge and a thin rim. `"regular"`
+uses the standard material; `"clear"` takes less color from the background. Pair it with `backdropFilter` for the
+blur shown on earlier systems and other platforms. The glass follows the view's size and rounded corners.
 
 Glass belongs to no particular container: any view can have it, the window's sidebar as well as the panel of a
 `Dialog`, a `Sheet`, a `Popover`, a `HoverCard` or a menu, which take it through their `class` / `style` or
@@ -329,13 +343,36 @@ the window's content behind it. The classes `glass`, `glass-clear` and `glass-no
 `"clear"`, `"none"`). Leave the panel's background transparent or lightly translucent: an opaque fill is drawn over
 the glass and hides it.
 
+Add `interactive` after the material (`"regular interactive"`, `"clear interactive"`) to let the glass react to
+presses on iOS 26, macOS 27 and Android 13 and later: it swells and its highlight follows the finger or pointer. Interactive
+glass clips its content to the glass shape even with `overflow: "visible"`. On iOS and macOS it also takes the touches that
+land on it; on Android, glass without a press or pan handler leaves them to the views around it, so a list still scrolls
+from a glass header inside it. Elsewhere it is the plain material. In Rust, pass `GlassEffect::Regular.interactive()`.
+
+```tsx tabs
+<View onPress={onAction} style={{ height: 36, paddingHorizontal: 18, borderRadius: 18, backdropFilter: "blur(20px)", glassEffect: "regular interactive" }}>
+  <Text>Share</Text>
+</View>
+```
+
+```rust tabs
+view()
+    .h(px(36.0))
+    .px(px(18.0))
+    .rounded(px(18.0))
+    .backdrop_blur(px(20.0))
+    .glass_effect(GlassEffect::Regular.interactive())
+    .on_press(on_action)
+    .child(text("Share"))
+```
+
 ```tsx
 <Sheet open={open()} onOpenChange={(e) => open.set(e.open)} popupClass="rounded-t-3xl glass backdrop-blur-xl p-6">
   <Text>Shared with 3 people</Text>
 </Sheet>
 ```
 
-`glassTintColor` tints that glass on iOS 26 and macOS 26: `null` (or removing the key) restores the system's default.
+`glassTintColor` tints that glass on iOS 26, macOS 26 and Android 13: `null` (or removing the key) restores the system's default.
 An explicit transparent color is a tint, not a reset. It draws nothing without `glassEffect`, and the blur fallback
 on earlier systems is unchanged. Rust accepts static colors directly or a `Signal<Option<AdaptiveColor>>`:
 
@@ -455,7 +492,7 @@ Each is a property of its own, as with classes: a style's `scale` replaces a `sc
 
 Rust's `.perspective(..)` is CSS's `perspective` property, as Tailwind's `perspective-*`: it gives the view's children their depth, while the `perspective()` function of a `transform` applies to the view's own transform. `transformOrigin` takes keywords, percentages and lengths (`"top left"`, `"50% 0"`, `[10, 20]`; `.origin_top_left()`, `.transform_origin(..)` in Rust); the default is the center. Transforms do not affect layout: siblings are placed as if the view were untransformed.
 
-Android has no skew transforms. GPUI cannot turn an image's pixels: a rotated or skewed `Image` is drawn upright at its own size, centered where it would be.
+Android draws skews from Android 10. GPUI cannot turn an image's pixels: a rotated or skewed `Image` is drawn upright at its own size, centered where it would be.
 
 ## Transitions
 
@@ -554,11 +591,11 @@ These keys and classes carry what native platforms do beyond CSS:
 | Key | Class | What it does |
 |---|---|---|
 | `placeholderColor` | `placeholder:text-*` | An `<Input>`'s placeholder color |
-| `selectionColor` | `selection:bg-*` | The selection highlight of an `<Input>` or a selectable `<Text>` |
+| `selectionColor` | `selection:bg-*` | The selection highlight of an `<Input>` or a selectable `<Text>`: an opaque color is a tint drawn at the opacity of the system's own highlight, a translucent one the highlight as written (`selection:bg-primary/20`) |
 | `tintColor` | `tint-*` | Recolors an `<Image>`'s opaque pixels (template images, icons) |
 | `borderCurve` | | `"continuous"`: corners that ease into the edges, as the system's own (Apple's continuous corners) |
-| `glassEffect` | | Apple's Liquid Glass behind the view on iOS 26 and macOS 26, the `backdropFilter` elsewhere |
-| `glassTintColor` | | The tint of that glass on iOS 26 and macOS 26; `null` restores the native default |
+| `glassEffect` | | Apple's Liquid Glass behind the view on iOS 26 and macOS 26, a matching material on Android 13, the `backdropFilter` elsewhere |
+| `glassTintColor` | | The tint of that glass on iOS 26, macOS 26 and Android 13; `null` restores the native default |
 | `writingDirection` | | A text's base direction, `"auto"` (the default: from its content, as the platforms' text views do), `"ltr"` or `"rtl"`; `direction` sets the layout's |
 | `textAlignVertical` | | Where text shorter than its `<Text>` box sits: `"top"` (the default), `"center"` or `"bottom"` |
 | `textAlign: "auto"` | | The text's natural side, by its direction (the default) |

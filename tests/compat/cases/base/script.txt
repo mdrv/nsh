@@ -485,8 +485,7 @@ absent Left item
 tap text:Open thirds
 expect Third default
 prop id:third-none animation none
-# "slide" is the platform's push transition, as "default".
-prop id:third-slide animation default
+prop id:third-slide animation slide
 prop id:third-default animation default
 prop id:third-none popOnBack false
 covers [nsh/base] NavPage
@@ -512,12 +511,49 @@ covers [props] NavPage.headerStyle
 covers [props] NavPage.headerClass
 covers [events] NavPage.onBackPress
 covers [events] NavPage.onDismiss
+# base-nav-transition
+tap id:case-base-nav-transition
+# The headless runtime runs no motion: the events are reported as a
+# platform does, the page's transition reaching the core.
+expect List page
+expect Heard: none
+tap text:Open detail
+expect Detail page
+listens id:detail onTransitionStart
+listens id:detail onTransitionEnd
+listens id:detail onGestureCancel
+event text:"Detail page" onTransitionStart closing=false
+expect Heard: start false
+event text:"Detail page" onTransitionEnd closing=false
+expect Heard: end false
+# A back gesture starts, and the user lets it go: the page stays.
+event text:"Detail page" onTransitionStart closing=true
+expect Heard: start true
+event text:"Detail page" onGestureCancel closing=true
+expect Heard: cancel true
+# Change the animation and pop together. The engine test checks the
+# leaving page's config, which the headless script can no longer query.
+tap text:Fade back
+expect List page
+absent Detail page
+covers [events] onTransitionStart
+covers [events] onTransitionEnd
+covers [events] onGestureCancel
+# base-nav-shared-scope
+tap id:case-base-nav-shared-scope
+# Two groups carry the same keys in scopes of their own; the page opened
+# from one sets its scope, so its hero grows out of that group's view. The
+# headless runtime runs no motion and no step reads where a move starts,
+# so the script checks that the scoped pages mount and push.
+expect List page
+tap text:Open favorites
+expect Detail from favorites
 # base-nav-header-items
 tap id:case-base-nav-header-items
 # iOS bar buttons at both ends (`ios.headerLeftItems`, `ios.headerRightItems`)
-# with a menu and a symbol with a title; other platforms keep showing
-# `headerLeft` / `headerRight`. The steps check the page's own texts and the
-# fallbacks. nsh-compat does not report a screen's header buttons yet (as for
+# with a menu, a symbol with a title and badges (a text, a dot); other
+# platforms keep showing `headerLeft` / `headerRight`. The steps check the
+# page's own texts and the fallbacks. nsh-compat does not report a screen's header buttons yet (as for
 # `headerRightSymbol`), so the iOS items are not claimed here; the core and
 # engine tests cover the items and their handlers.
 expect Log: none
@@ -528,6 +564,12 @@ prop id:home title Header items
 # base-nav-stack-change
 tap id:case-base-nav-stack-change
 # onChange: not for the first routes, then once per change with the routes after it.
+expect Changes: 0 none
+tap text:Pop
+expect Changes: 0 none
+tap text:Root
+expect Changes: 0 none
+tap text:Remove missing
 expect Changes: 0 none
 tap text:Push
 expect Changes: 1 home>p1
@@ -740,8 +782,9 @@ expect From a document
 # Streaming: the `**` left open shows closed, the caret after the text.
 style span:stream-bold fontWeight 600
 expect CARET
-# An extension of each kind, shown by `renderCustom`.
-expect Mention maya
+# An extension of each kind, shown by `renderCustom`: an inline one's
+# `<Text>` flows with its paragraph, a block one stands on its own.
+expect Hi Mention maya!
 expect Chart 1 2 3
 expect Callout tip
 expect Note Heads up
@@ -1187,6 +1230,8 @@ tap id:case-base-switch
 # The switch role and its value for screen readers, on the switch alone;
 # the track (2 + 20 + 2 wide, a margin of 8) puts the label at 32.
 expect Changes: 0
+# The app's mark inside the thumb, shown by the value it owns.
+expect Thumb: off
 prop id:wifi role switch
 prop id:wifi accessibilityState checked=false
 nostyle id:wifi backgroundColor
@@ -1197,6 +1242,7 @@ listens id:wifi onPress
 # `checked:` of the track (12 on the left) and thumb (30 wide).
 tap text:Wi-Fi
 expect Changes: 1
+expect Thumb: on
 prop id:wifi accessibilityState checked=true
 style id:wifi backgroundColor #00ff00ff
 frame text:Wi-Fi 52 4 39 16
@@ -1250,6 +1296,7 @@ covers [props] Switch.trackClass
 covers [props] Switch.trackStyle
 covers [props] Switch.thumbClass
 covers [props] Switch.thumbStyle
+covers [props] Switch.thumb
 covers [events] onChange
 # base-checkbox
 tap id:case-base-checkbox
@@ -2096,6 +2143,35 @@ covers [events] onChange
 covers [events] OtpInput.onComplete
 covers [events] onFocus
 covers [events] onBlur
+# base-shortcut-input
+tap id:case-base-shortcut-input
+# A button for screen readers, named for the command; the placeholder
+# while it holds no shortcut (`data-empty:`).
+expect Shortcut []
+expect Record
+prop label:"New Tab" role button
+prop label:"New Tab" accessibilityLabel New Tab
+style id:shortcut opacity 0.5
+frame id:shortcut 0 20 390 30
+# Its own shortcut, disabled, shown as menus show it.
+expect F5
+prop label:Reload accessibilityState disabled=true
+# Focused, it records; blurred, it stops. (Recording itself is a key
+# down with modifiers, which this script's `key` step does not send:
+# `crates/nsh-base/tests/base/shortcut_input.rs` covers it.)
+event id:shortcut onFocus
+expect Focused yes
+event id:shortcut onBlur
+expect Focused no
+expect Shortcut []
+covers [nsh/base] ShortcutInput
+covers [props] value
+covers [props] defaultValue
+covers [props] placeholder
+covers [props] disabled
+covers [props] accessibilityLabel
+covers [events] onFocus
+covers [events] onBlur
 # base-pagination
 tap id:case-base-pagination
 # A navigation landmark named by `accessibilityLabel`; page 5 of 20 with
@@ -2169,15 +2245,18 @@ tap id:disable
 prop label:Previous accessibilityState {}
 # `renderItem` draws every item from its state: its kind and page, the
 # current one, what takes no press, the pages an ellipsis leaves out.
+# As many pages show near either end as in the middle.
 expect previous 1 off
 expect page 1 now
 expect page 3
-expect 4-9999 hidden
+expect page 4
+expect 5-9999 hidden
 expect page 10000
 expect next 2
 tap text:page 10000
 expect page 10000 now
-expect 2-9997 hidden
+expect 2-9996 hidden
+expect page 9997
 expect next 10000 off
 expect previous 9999
 covers [nsh/base] Pagination
@@ -2354,6 +2433,11 @@ absent Green
 tap id:tags
 expect Confirmed: green
 absent TagFooter
+# The ref's `focus()`: the focus it gives is the app's, not a tap's, so
+# on a phone the list stays closed.
+tap id:focus-one
+wait 50
+absent Red
 # Without `multiple`, typing in the input opens the list, and a choice
 # replaces the value and closes it.
 type id:one-input re
@@ -2361,6 +2445,14 @@ expect Red
 tap label:Red
 expect One: red
 absent Green
+# Typing matches an item's `keywords` as well as its `title`.
+type id:one-input jade
+expect Green
+absent Red
+absent Blue
+tap label:Green
+expect One: green
+prop label:One accessibilityValue text=Green
 covers [nsh/base] Combobox
 covers [props] Combobox.items
 covers [props] Combobox.multiple
@@ -2431,6 +2523,15 @@ prop label:ClearOwn role button
 frame label:ClearOwn 154 0 20 20
 tap label:ClearOwn
 expect Own: 0
+# A search the app answers: its query filters nothing, and while it is
+# `loading` the list is busy and `empty` waits.
+tap id:server
+expect Server A
+expect Server B
+absent NoServerFood
+prop scroll:label:"Server A" accessibilityState busy=true
+event label:"Server A" onCancel
+absent Server A
 covers [props] Combobox.open
 covers [props] Combobox.defaultOpen
 covers [props] Combobox.popupClass
@@ -2450,6 +2551,8 @@ covers [props] Combobox.suffix
 covers [props] Combobox.renderItem
 covers [props] Combobox.renderGroup
 covers [props] Combobox.defaultQuery
+covers [props] Combobox.filterable
+covers [props] Combobox.loading
 covers [props] Combobox.empty
 covers [props] Combobox.cleanable
 covers [props] Combobox.clearButton
@@ -3292,6 +3395,19 @@ expect Carrot
 tap below:parent:scroll:label:Apple
 expect Find: false backdropPress
 absent Apple
+# Search matches `keywords` as well as `title`, ignoring case, and drops
+# sections with no match.
+tap id:find
+expect Apple
+type id:find-search ROOT
+expect Carrot
+expect Vegetables
+absent Apple
+absent Fruits
+absent Rice
+event label:Carrot onCancel
+expect Find: false cancel
+absent Carrot
 covers [props] Select.searchable
 covers [props] Select.searchPlaceholder
 covers [props] Select.searchAccessibilityLabel
@@ -3425,8 +3541,14 @@ prop label:Alpha accessibilityValue min=0 max=100 now=99 text=99
 # `disabled`: the parts take nothing.
 tap id:disable
 prop label:Hue accessibilityState disabled=true
-tap label:Blue
+prop label:Blue accessibilityState disabled=true
+prop id:preview accessibilityState disabled=true
+event label:Alpha onAccessibilityAction actionName=decrement
 expect Color #304040fc
+tap id:disable
+prop label:Blue accessibilityState {}
+prop id:preview accessibilityState {}
+listens label:Blue onPress
 # A picker of its own color (`defaultValue`), a drag of its
 # brightness to half, reported in OKLCH.
 touch start label:Brightness 5 5
@@ -4398,9 +4520,10 @@ expect theme result bad-calc refused TypeError
 expect theme up #2563ebff
 style id:themed backgroundColor #2563ebff
 tap id:set-derived
-expect theme result derived 12
+expect theme result derived 12 0
 expect theme radius-card 12
 style id:themed borderRadius 12
+expect theme font-weight-medium 500
 style id:themed-calc borderRadius 6
 tap id:built
 expect theme result built
@@ -4410,6 +4533,58 @@ style id:themed backgroundColor #138a5aff
 style id:themed borderRadius 10
 style id:themed-calc borderRadius 5
 covers [nsh] setTheme
+
+# base-token-steps
+# `rounded-<step>` and `text-<step>` read the theme's `radius-<step>` and
+# `text-<step>`; without them, Tailwind's steps.
+tap id:case-base-token-steps
+expect A step's size
+style id:step-md borderRadius 6
+style id:step-bare borderRadius 4
+style id:step-top borderTopLeftRadius 6
+style id:step-lg borderRadius 8
+style id:step-text fontSize 14
+style id:step-text-line fontSize 14
+# A theme that sets them (shadcn's, from `radius`): the steps it names
+# follow, the others stay Tailwind's.
+tap id:set-steps
+style id:step-md borderRadius 8
+style id:step-bare borderRadius 6
+style id:step-top borderTopLeftRadius 8
+style id:step-lg borderRadius 8
+style id:step-text fontSize 13
+style id:step-text-line fontSize 13
+tap id:unset-steps
+style id:step-md borderRadius 6
+style id:step-text fontSize 14
+
+# base-token-line-heights
+# `text-<step>` takes the theme's `text-<step>--line-height`: a length, or
+# a multiple of the size when written without a unit; without it, the
+# step's line height.
+tap id:case-base-token-line-heights
+expect A step's line height
+style id:line-step lineHeight 20
+style id:line-large lineHeight 28
+style id:line-modifier lineHeight 24
+style id:line-leading lineHeight 17.5
+# Lengths, in `px` and `rem`; the modifier and `leading-*` keep theirs.
+tap id:set-lengths
+style id:line-step lineHeight 22
+style id:line-large lineHeight 32
+style id:line-modifier lineHeight 24
+style id:line-leading lineHeight 17.5
+# Multiples of the size, one through `calc()` and `var()`.
+tap id:set-multiples
+style id:line-step fontSize 12
+style id:line-step lineHeight 18
+style id:line-large lineHeight 54
+style id:line-modifier lineHeight 24
+style id:line-leading lineHeight 15
+tap id:unset-line-heights
+style id:line-step fontSize 14
+style id:line-step lineHeight 20
+style id:line-large lineHeight 28
 
 # base-resizable
 tap id:case-base-resizable
@@ -4572,6 +4747,7 @@ expect Count: 0 0 true false
 # present after the motion's 100 ms.
 tap text:PushA
 expect Log: pushed a replaced none
+prop parent:text:TitleA role alert
 style parent:text:TitleA opacity 0.5
 expect Log: presented a
 style parent:text:TitleA backgroundColor #123456ff
@@ -4587,6 +4763,7 @@ absent TitleB
 # becomes the newest.
 tap text:PushC
 expect TitleC
+prop parent:text:TitleC role status
 tap text:ReplaceA
 expect Log: pushed a replaced TitleA
 expect TitleA2
@@ -4630,6 +4807,7 @@ covers [props] Toast.endingClass
 covers [props] Toast.swipingClass
 covers [props] Toast.swipeDirection
 covers [props] Toast.swipeThreshold
+covers [props] role
 covers [events] Toast.onDismissRequest
 covers [props] ToastStack.motion
 covers [props] ToastStack.placement
@@ -4764,8 +4942,9 @@ expect Accepted: println
 type label:Complete .
 expect Requested: 2 - character
 tap text:private
-expect Completed: println.private
-expect Accepted: private
+# additionalTextEdits apply to the text before the completion.
+expect Completed: use io; println.private
+expect Accepted: private with use io;
 # A pause in typing asks for an inline completion, shown at the caret.
 type label:Complete (
 expect Inlined: 1
@@ -4861,6 +5040,33 @@ expect Rows: 80 130
 covers [props] Editor.blocks
 covers [props] Editor.renderBlock
 
+# base-editor-view-state
+tap id:case-base-editor-view-state
+# Shown before the tap: the case before has a view named `measure` too.
+expect Reports: 52-60
+# The text opens with the app's folds and its line at the top.
+tap id:measure
+expect Top: 50 Folds: 52-60
+# A new text with its own folds and line at the top.
+tap id:switch
+tap id:measure
+expect Top: 22 Folds: 22-30
+# Restoring only the folds keeps the current scroll.
+tap id:reader
+tap id:switch-bare
+tap id:measure
+expect Top: 30 Folds: 70-80
+expect Reports: 52-60 | none | 22-30 | none | 70-80
+# A new text and its line at the top, in the app's own batch after an await:
+# the line is at the top.
+tap id:reveal
+tap id:measure
+expect Top: 90 Folds: 70-80
+# An edit at the end preserves the current view.
+tap id:stale
+tap id:measure
+expect Top: 90 Folds: 70-80
+
 # base-editor-props
 tap id:case-base-editor-props
 # The first editor's text is in the app's font, its rows the app's
@@ -4902,6 +5108,42 @@ covers [props] Editor.autoIndent
 covers [props] Editor.tabSize
 covers [props] Editor.hardTabs
 covers [props] Editor.cursorSurroundingLines
+
+# base-editor-paste
+tap id:case-base-editor-paste
+# The default `pasteBehavior` reports `onPaste` and inserts the pasted text.
+expect InsertPaste: none
+expect InsertValue: init
+event label:PasteInsert onPaste text=hello
+expect InsertPaste: hello html 0 files 0 tooLarge 0 uris 0
+expect InsertValue: helloinit
+# With `pasteBehavior="report"` the editor reports `onPaste` and inserts nothing
+# unless the app inserts it.
+event label:PasteReport onPaste text=blocked
+expect ReportPaste: blocked html 0 files 0 tooLarge 0 uris 0
+expect ReportValue: init
+absent ReportValue: blockedinit
+event label:PasteReport onPaste text=insert:ok
+expect ReportPaste: insert:ok html 0 files 0 tooLarge 0 uris 0
+expect ReportValue: okinit
+covers [events] onPaste
+covers [props] pasteBehavior
+
+# base-editor-offset
+tap id:case-base-editor-offset
+# The point is over the third row before the scroll and the sixth after
+# the ancestor scrolls the editor up by 60 points, with the app's own
+# view over the editor (a cell's shield) taking its presses.
+expect Offset: none
+tap id:query
+expect Offset: 12
+scroll id:scroll 0 60
+tap id:query
+expect Offset: 30
+scroll id:scroll 0 0
+tap id:query
+expect Offset: 12
+covers [nsh/base] Editor
 
 # base-diff
 tap id:case-base-diff
@@ -4958,6 +5200,9 @@ expect BETA
 # The files, and their changes counted across them.
 tap id:files
 expect Files: a.ts@0 b.ts@1 hunks 0:0 1:1
+# A line's file and its number in that file, from either side; none past the last.
+tap id:line-info
+expect Line info: 1:1 0:2 null
 # The app's header collapses its file through the ref, reported.
 tap id:file-0
 expect Toggled: a.ts true
@@ -5057,6 +5302,13 @@ tap id:sort:name
 expect Sorted: name descending
 tap id:sort:name
 expect Sorted: cleared
+# Same definition indexes, new keys: the title and sort button move together.
+tap id:swap-columns
+absent Name
+tap text:Fruit
+expect Column: 1 1
+tap id:sort:name
+expect Sorted: name ascending
 covers [events] DataTable.onRowPress
 covers [events] DataTable.onColumnPress
 covers [props] DataTable.cellClasses
@@ -5070,6 +5322,47 @@ covers [props] DataTable.sort
 covers [props] DataTable.renderCell
 covers [events] DataTable.onSortChange
 covers [events] DataTable.onVisibleRowsChange
+
+# base-data-table-render
+tap id:case-base-data-table-render
+expect Custom action:0 go0 old
+expect fruit0
+style text:fruit0 fontFamily Menlo
+style text:fruit0 fontSize 18
+style text:fruit0 textAlign right
+absent Custom name:0 fruit0 old
+tap id:custom-action-0
+expect Pressed: action:0
+expect Selected: none
+tap text:fruit0
+expect Selected: 0:1
+tap id:toggle-render
+expect Custom name:0 fruit0 old
+tap id:toggle-render
+expect fruit0
+absent Custom name:0 fruit0 old
+tap id:reverse
+tap id:dump
+expect Dump: Name,Action / fruit0,go0
+tap id:toggle-hidden
+absent Custom action:0 go0 old
+expect fruit0
+tap id:toggle-hidden
+expect Custom action:0 go0 old
+tap id:update
+expect Custom action:0 go0 new
+expect fruit0
+tap id:jump
+expect Custom action:80 go80 new
+expect fruit80
+absent Custom name:80 fruit80 new
+tap id:custom-action-80
+expect Pressed: action:80
+tap id:top
+expect Custom action:0 go0 new
+expect fruit0
+covers [props] DataTable.columns
+covers [props] DataTable.renderCell
 
 # base-data-table-props
 tap id:case-base-data-table-props
@@ -5100,6 +5393,13 @@ style parent:parent:text:fig backgroundColor #110000ff
 expect No fruit
 expect Fetching fruit
 expect More: 1
+# Changing the key sequence moves both titles and cells without a drag event.
+tap id:reverse
+tap id:dump
+expect Order: Qty,Name / 1,apple moves: 0
+tap id:reverse
+tap id:dump
+expect Order: Name,Qty / apple,1 moves: 0
 covers [props] DataTable.groups
 covers [props] DataTable.renderHeaderCell
 covers [props] DataTable.fontSize
@@ -5117,6 +5417,7 @@ covers [props] DataTable.hasMore
 tap id:case-base-data-table-rows
 # Rows and titles of the app's heights, cells in its font.
 expect apple
+expect red pear
 frame parent:parent:text:apple 0 0 120 40
 frame parent:parent:text:fig 0 40 120 40
 frame parent:text:Name 0 0 120 50
@@ -5161,6 +5462,23 @@ key enter
 expect Activated: 1
 covers [events] DataTable.onRowActivate
 
+# base-data-table-scroll
+# Both axes exceed the native scroll limit. The ref and the event use
+# logical points even when the native scroll views use scaled offsets.
+tap id:case-base-data-table-scroll
+expect Body 0,0 4000000x4000000 in 300x160
+tap id:partial
+expect Body 17,9 4000000x4000000 in 300x160
+tap id:read
+expect Read 17,9
+tap id:resize
+expect Body 17,9 3500000x4000000 in 300x160
+tap id:edge
+expect Body 0,3999840 3500000x4000000 in 300x160
+tap id:read
+expect Read 0,3999840
+covers [events] onScroll
+
 # base-data-table-fit-grow
 tap id:case-base-data-table-fit-grow
 # The name column fits its text once the rows come; the qty column grows
@@ -5174,6 +5492,26 @@ tap id:case-base-rich-editor-session
 tap text:RunSession
 expect Schema: doc,paragraph,text 0 doc
 expect Parse: 2 heading
+expect References: [Guide](/guide)
+expect Nested emphasis: Note[bold,italic]: save[bold]
+expect Link label: https://example.org /guide Guide
+expect URL labels: true /doc true /map.png
+expect Destinations: docs\#intro My Docs\#1.png
+expect Destination tabs: true true
+expect Destination controls: true true
+expect Title blank lines: true true
+expect Label blank lines: /doc true /map.png true
+expect Literal entities: /&copy; /&#35;.png &amp;
+expect Paragraph indentation: 4 true
+expect Paragraph trailing whitespace: 1 true
+expect Code span: [ a ]
+expect Heading hashes: Issue ###
+expect Heading whitespace: heading 2 true
+expect Multiline heading: 1 heading 2 true
+expect List item blocks: 1 heading blockquote codeBlock bulletList
+expect Adjacent lists: 2 1 5
+expect Code language: codeBlock a`b hello heading
+expect Code language whitespace: Objective C true two
 expect Serialize: a|b
 expect Check: 1
 expect Plugin: watch true
@@ -5323,6 +5661,7 @@ expect Autolink: true https://nsh.dev
 expect SetLink: false true true
 expect UnsetLink: true false
 expect ToggleLink: true true
+expect Unlink Markdown: true https://example.org false
 expect Count: 11 2 12 15
 expect Limit: true Hello world!
 expect SetLimit: null Hello world!?
@@ -5345,6 +5684,32 @@ covers [nsh/base] exitSuggestion
 covers [nsh/base] setSuggestionOpen
 covers [nsh/base] insertMention
 
+# base-rich-editor-search
+tap id:case-base-rich-editor-search
+tap text:RunSearch
+expect Query: true TWO false all 5-8,14-17
+expect FindNext: true 5-8 14-17 5-8
+expect FindPrev: 14-17 5-8
+expect NoWrap: 14-17 false false
+expect ReplaceNext: true true one 2 one|two 12-15
+expect ReplaceCurrent: true false one 2 one|2 []
+expect ReplaceNoWrap: true 0ne 2 one|2 7-8
+expect ReplaceAll: true 1 two 1|1 0 one two one|one
+expect Regexp: 1-3,4-6 ba dc efg
+expect Invalid: true 0 false false
+expect Literal: 1 true
+expect Without: true 0
+covers [nsh/base] search
+covers [nsh/base] setSearchState
+covers [nsh/base] findNext
+covers [nsh/base] findNextNoWrap
+covers [nsh/base] findPrev
+covers [nsh/base] findPrevNoWrap
+covers [nsh/base] replaceNext
+covers [nsh/base] replaceNextNoWrap
+covers [nsh/base] replaceCurrent
+covers [nsh/base] replaceAll
+
 # base-rich-editor-details
 tap id:case-base-rich-editor-details
 tap text:RunDetails
@@ -5353,6 +5718,7 @@ expect HTML: <details><summary>More</summary><div><p>Inside</p></div></details>
 expect Open: true
 expect Text: More Inside
 expect Closed: detailsSummary,detailsContent
+expect Insert: details,horizontalRule,paragraph folds=1
 expect Without: threw
 covers [nsh/base] Details
 covers [nsh/base] createRichEditor
@@ -5639,6 +6005,14 @@ expect Size truextrue
 # What the user types goes to the app as data.
 type label:Shell ls
 expect Typed [ls]
+style id:terminal-cursor backgroundColor #00ff00ff
+style id:terminal-cursor opacity 0.5
+# With blinking off the cursor stays visible past the first blink.
+wait 600
+nostyle id:terminal-cursor visibility
+covers [props] Terminal.cursorBlink
+covers [props] Terminal.cursorClass
+covers [props] Terminal.cursorStyle
 # The ref's text, then a reset clears it.
 tap id:read
 expect Typed [red lide]
@@ -5649,6 +6023,24 @@ covers [props] accessibilityLabel
 covers [events] Terminal.onData
 covers [events] Terminal.onResize
 covers [events] Terminal.onTitleChange
+
+# base-terminal-options
+tap id:case-base-terminal-options
+type label:Console t
+key left
+expect Sent [t<ESC>[D]
+# Output still uses the palette. Inverse text takes the background color.
+tap id:term-lock
+expect Read-only output
+style text:"Read-only output" color #ddddddff
+style text:Inverse color #112233ff
+# A read-only terminal ignores focus and sends no further keys.
+tap id:term-focus
+key left
+absent [t<ESC>[D<ESC>[D]
+expect Sent [t<ESC>[D]
+covers [props] Terminal.readOnly
+covers [props] Terminal.palette
 
 # base-terminal-props
 tap id:case-base-terminal-props
@@ -5669,6 +6061,9 @@ covers [props] Terminal.scrollback
 # base-diff-props
 tap id:case-base-diff-props
 expect Stats +1 -1 1
+# Counted without a view: B and c added, b deleted, one change; with whitespace ignored, none.
+expect Counted +2 -1 1
+expect Counted without whitespace +0 -0 0
 # Classic signs, in the app's class and style; no line numbers.
 expect +
 style text:+ color #00ff00ff
@@ -5691,6 +6086,60 @@ covers [props] DiffView.lineHeight
 covers [props] contentInset
 covers [props] DiffView.selectLineOnPress
 
+# base-diff-decorations
+tap id:case-base-diff-decorations
+expect let more = 2;
+# The app's decorations: the old side's style, the new side's class and a
+# number token, in the unified layout.
+style span:stale color #ff0000ff
+style span:fresh color #00ff00ff
+style span:more color #953800ff
+# The built-in highlighting is off: once the syntaxes could have loaded,
+# Rust's `let` is still the plain foreground (#8250dfff, the keyword color,
+# with it on).
+wait 1000
+style span:"let more" color #0a0a0aff
+covers [props] DiffView.decorations
+covers [props] DiffView.highlighting
+
+# base-diff-visible-range
+tap id:case-base-diff-visible-range
+# Once laid out: rows 0 to 4 of 20 points in a viewport of 100.
+expect Visible: old 0-4 new 0-4
+# Scrolled to 470: rows 23 (partly) to 28 (row 29 starts below).
+tap id:scroll-down
+expect Visible: old 23-28 new 23-28
+tap id:read-visible
+expect Read: old 23-28 new 23-28
+covers [events] DiffView.onVisibleRangeChange
+
+# base-diff-reveal
+tap id:case-base-diff-reveal
+expect line 1 changed
+expect ⋯ 56
+# 5 rows of 20, the 56 lines after the change's context collapsed.
+expect Scrolled: 0 100
+# New line 40 expands the separator down to 3 lines past it (16 stay
+# collapsed) and is centered: row 40 of 45 (800) in a viewport of 100.
+tap id:reveal
+expect ⋯ 16
+expect Scrolled: 760 900
+expect line 41
+# b.txt's line 22 is row 15 of 17 (300): its bottom at the viewport's.
+tap id:reveal-patch
+expect Patch scrolled: 220
+expect b22
+# A card under row 39, between the row at the top of the revealed view (760)
+# and the line, is filled 100 ms after the reveal (200 points): the row at
+# the top does not move, so only aiming at the line again gets the view to
+# where the card's whole height puts it (row 40, 800 + 200, centered in
+# 100), not where the empty card did.
+tap id:reveal-late
+wait 600
+expect Late card
+expect Late scrolled: 960 1400
+covers [nsh/base] DiffView
+
 # base-rich-editor-content-size
 # The extent excludes the viewport's minimum height and follows width.
 tap id:case-base-rich-editor-content-size
@@ -5700,6 +6149,21 @@ tap id:content-size-narrow
 expect Width: true
 covers [events] onContentSizeChange
 covers [nsh/base] createRichEditor
+
+# base-rich-editor-scroll
+tap id:case-base-rich-editor-scroll
+expect Viewport 280 × 120
+expect Scrollable true
+expect Offset 0
+scroll scroll:text:"Block 0" 0 96
+expect Offset 96
+tap text:Read offset
+expect Read offset 0,96, target unmounted true
+tap text:Resize editor
+expect Viewport 280 × 156
+tap text:Grow document
+expect Document grew true
+covers [events] onScroll
 
 # base-dock-tab-scroll
 # The tabs do not fit the bar: they are in a scroll view as wide as the
@@ -5740,6 +6204,24 @@ absent No files
 expect Pinned files
 covers [props] Tree.header
 covers [props] Tree.empty
+
+# base-tree-item-press
+# `onItemPress` reports each tap of an enabled row with its clicks, a tap on
+# the selected row too, and a folder's after it expands.
+tap id:case-base-tree-item-press
+expect Selected: none
+expect Presses: none
+tap label:lib.rs
+expect Selected: src/lib.rs
+expect Presses: src/lib.rs:1
+wait 600
+tap label:lib.rs
+expect Presses: src/lib.rs:1,src/lib.rs:1
+wait 600
+tap label:lazy
+expect Expanded: src,lazy
+expect Presses: src/lib.rs:1,src/lib.rs:1,lazy:1
+covers [events] Tree.onItemPress
 
 # base-host-accessibility
 # A component's host takes a view's accessibility props, as a view does.
@@ -5850,3 +6332,66 @@ covers [props] TimeField.segmentClass
 covers [props] TimeField.segmentStyle
 covers [props] TimeField.separatorClass
 covers [props] TimeField.separatorStyle
+# base-menu-presentation
+tap id:case-base-menu-presentation
+expect Mode: sheet
+tap text:PresTrigger
+expect PresItem
+expect MenuGrabberMark
+expect Positioned: none
+frame id:menu-grabber-pill 0 0 36 5
+style label:"Menu grabber" backgroundColor #123456ff
+style label:"Menu grabber" opacity 0.75
+tap text:PresItem
+absent PresItem
+tap id:toggle-mode
+expect Mode: popover
+tap text:PresTrigger
+expect PresItem
+expect Positioned: bottom
+absent MenuGrabberMark
+covers [props] Menu.grabberClass
+covers [props] Menu.grabberStyle
+covers [props] Menu.grabberContent
+covers [props] Menu.grabberAccessibilityLabel
+covers [props] ContextMenu.grabberClass
+covers [props] ContextMenu.grabberStyle
+covers [props] ContextMenu.grabberContent
+covers [props] ContextMenu.grabberAccessibilityLabel
+# base-dropdown-presentation
+tap id:case-base-dropdown-presentation
+expect Presentation: popover
+# "popover" on a phone: the select's list is a popup under its trigger and
+# as wide as it (100 points tall: its popupStyle), not the phone's sheet.
+tap id:dp-select
+expect DpApple
+frame parent:scroll:label:DpApple 20 99 120 100
+tap text:DpApple
+absent DpApple
+# "sheet": the sheet at the bottom of the screen, as wide as it.
+tap id:toggle-presentation
+expect Presentation: sheet
+tap id:dp-select
+expect DpApple
+frame parent:scroll:label:DpApple 0 744 390 100
+tap text:DpApple
+absent DpApple
+# A combobox's list and a date picker's calendar take it too.
+tap id:dp-combobox
+expect DpRust
+frame parent:scroll:label:DpRust 20 133 370 100
+tap id:dp-combobox
+absent DpRust
+tap id:dp-date
+expect DpDateHeader
+frame parent:parent:text:DpDateHeader 20 167 120 100
+tap id:dp-date
+absent DpDateHeader
+# base-text-view-search
+tap id:case-base-text-view-search
+# The plain text the ranges are of: the filler paragraph (40 times 34
+# UTF-16 units, less its last space), a blank line, then "The ".
+expect Needle at: 1365
+expect Called: none
+tap id:reveal
+expect Called: revealRange

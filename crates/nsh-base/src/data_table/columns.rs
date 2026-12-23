@@ -102,10 +102,8 @@ impl Columns {
         columns
     }
 
-    /// The same columns with new specs, keeping the widths the user set and
-    /// the order they moved to for the columns that stay (matched by
-    /// `same`: a definition of the new specs and the old index it is, if
-    /// any).
+    /// Keep widths by key (`old_of` maps each new definition to its old
+    /// index), and the user's moves only while the key sequence stays the same.
     pub(crate) fn updated(
         &self,
         specs: Vec<Spec>,
@@ -113,8 +111,11 @@ impl Columns {
     ) -> Columns {
         let mut next = Columns::new(specs);
         next.room = self.room;
-        for (new, spec) in next.specs.clone().iter().enumerate() {
-            if let Some(old) = old_of(new).filter(|&old| old < self.bases.len()) {
+        let mut same_keys = next.specs.len() == self.specs.len();
+        for (new, spec) in next.specs.iter().enumerate() {
+            let old = old_of(new);
+            same_keys &= old == Some(new);
+            if let Some(old) = old.filter(|&old| old < self.bases.len()) {
                 next.fitted[new] = self.fitted[old];
                 // A width the user dragged survives; a width the app changed
                 // (its own spec differs) wins.
@@ -124,22 +125,14 @@ impl Columns {
                 }
             }
         }
-        // The order the user moved columns to, among those still there: by
-        // every definition, so a hidden column comes back where it was.
-        let mut place = vec![usize::MAX; self.all.len()];
-        for (at, &def) in self.all.iter().enumerate() {
-            place[def] = at;
+        // A new key sequence already has the app's order in each zone.
+        // Otherwise keep the full dragged order, even for hidden columns,
+        // regrouping it in case a column's fixed side changed.
+        if same_keys && next.all != self.all {
+            next.all.clone_from(&self.all);
+            crate::sort::sort_by_key(&mut next.all, |&i| zone(next.specs[i].fixed));
+            next.reindex();
         }
-        let mut position = vec![usize::MAX; next.specs.len()];
-        for (new, at) in position.iter_mut().enumerate() {
-            if let Some(old) = old_of(new).filter(|&old| old < place.len()) {
-                *at = place[old];
-            }
-        }
-        crate::sort::sort_by_key(&mut next.all, |&n| {
-            (zone(next.specs[n].fixed), position[n], n)
-        });
-        next.reindex();
         next.grow();
         next.rebuild(0);
         next
@@ -216,6 +209,11 @@ impl Columns {
     /// The definition indexes in display order.
     pub(crate) fn order(&self) -> &[usize] {
         &self.order
+    }
+
+    /// Every definition index in model order, hidden ones included.
+    pub(crate) fn all(&self) -> &[usize] {
+        &self.all
     }
 
     /// The width of definition `def`.
@@ -324,17 +322,25 @@ impl Columns {
     }
 
     /// Sets definition `def`'s width (clamped to its limits), which it then
-    /// keeps instead of growing; whether a width shown changed.
+    /// keeps instead of growing; whether a width shown changed. A width that
+    /// is not a number is no width: it changes nothing.
     pub(crate) fn set_width(&mut self, def: usize, width: f32) -> bool {
+        if width.is_nan() {
+            return false;
+        }
         self.settled[def] = true;
-        self.set_base(def, width)
-    }
-
-    /// Sets definition `def`'s base width (clamped to its limits), which it
-    /// still grows from; whether a width shown changed.
-    pub(crate) fn set_base(&mut self, def: usize, width: f32) -> bool {
         self.bases[def] = clamp(&self.specs[def], width);
         self.relayout()
+    }
+
+    /// Apply the columns measured in one auto-fit pass. Only the final
+    /// bases decide how the columns share the room and where each starts.
+    pub(crate) fn apply_fits(&mut self, fits: &[(usize, f32)]) -> bool {
+        for &(def, width) in fits {
+            self.fitted[def] = true;
+            self.bases[def] = clamp(&self.specs[def], width);
+        }
+        !fits.is_empty() && self.relayout()
     }
 
     /// Sets the width the columns are shown in; whether a width shown
@@ -350,11 +356,6 @@ impl Columns {
     /// Whether definition `def` was fitted to its content once.
     pub(crate) fn fitted(&self, def: usize) -> bool {
         self.fitted[def]
-    }
-
-    /// Notes that definition `def` was fitted to its content once.
-    pub(crate) fn mark_fitted(&mut self, def: usize) {
-        self.fitted[def] = true;
     }
 
     /// The widths shown again from the bases and the room; whether one
@@ -543,12 +544,42 @@ mod tests {
     }
 
     #[test]
+    fn auto_fit_grows_the_measured_columns_together_and_leaves_the_rest_pending() {
+        let mut c = Columns::new(vec![
+            growing(100.0, 1.0),
+            spec(100.0, false),
+            growing(100.0, 1.0),
+        ]);
+        c.set_room(600.0);
+        assert!(!c.apply_fits(&[]));
+        assert!(c.apply_fits(&[(0, 10.0), (2, 180.0)]));
+        assert_eq!(c.widths(), [170.0, 100.0, 330.0]);
+        assert!(c.fitted(0) && !c.fitted(1) && c.fitted(2));
+        assert_eq!(c.start(2), 270.0);
+        assert!(c.apply_fits(&[(1, 500.0)]));
+        assert_eq!(c.widths(), [20.0, 400.0, 180.0]);
+        assert_eq!(c.total(), 600.0);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_auto_fit_widths() {
+        let count = 4_000;
+        let mut c = Columns::new(vec![growing(100.0, 1.0); count]);
+        let fits: Vec<_> = (0..count).map(|i| (i, 40.0 + (i % 80) as f32)).collect();
+        let start = std::time::Instant::now();
+        c.apply_fits(&fits);
+        eprintln!("fit {count}: {:?}", start.elapsed());
+        assert_eq!(c.total(), 318_000.0);
+    }
+
+    #[test]
     fn a_fitted_base_still_grows() {
         let mut c = Columns::new(vec![growing(100.0, 1.0), spec(100.0, false)]);
         c.set_room(500.0);
         assert_eq!(c.widths(), [400.0, 100.0]);
         // Fitted to 180, it still fills the room: what it shows is the same.
-        assert!(!c.set_base(0, 180.0));
+        assert!(!c.apply_fits(&[(0, 180.0)]));
         assert_eq!(c.widths(), [400.0, 100.0]);
         // Narrower than the columns, it shows its base.
         assert!(c.set_room(250.0));
@@ -560,7 +591,7 @@ mod tests {
         let mut c = Columns::new(vec![growing(100.0, 1.0), growing(100.0, 1.0)]);
         c.set_room(400.0);
         c.set_width(0, 150.0);
-        c.mark_fitted(1);
+        c.apply_fits(&[(1, 100.0)]);
         let next = c.updated(vec![growing(100.0, 1.0), growing(100.0, 1.0)], Some);
         assert_eq!(next.widths(), [150.0, 250.0]);
         assert!(next.fitted(1) && !next.fitted(0));
@@ -676,6 +707,17 @@ mod tests {
         assert!(c.set_width(2, 1.0));
         assert_eq!(c.width(2), 20.0);
         assert_eq!(c.total(), 60.0 + 400.0 + 20.0 + 120.0);
+    }
+
+    #[test]
+    fn a_width_that_is_not_a_number_changes_nothing() {
+        let mut c = table();
+        let (width, total) = (c.width(1), c.total());
+        assert!(!c.set_width(1, f32::NAN));
+        assert_eq!(c.width(1), width);
+        assert_eq!(c.total(), total);
+        // The column was not settled by it: it still grows.
+        assert!(c.start(2).is_finite());
     }
 
     #[test]

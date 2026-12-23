@@ -74,9 +74,12 @@ final class TabBarComponent implements NshComponent {
     private final NshComponentContext events;
     private final BooleanSupplier night;
     private final Images images;
-    private final float density;
+    /** The display's density and font scale the tabs were made for ({@link #rescale}). */
+    private float density, fontScale;
     private final Bar bar;
     private final List<Item> items = new ArrayList<>();
+    /** The tabs as the app gave them, {@link #items} made of them. */
+    private List<?> tabs;
     private Future<?> iconLoad;
     private int iconGeneration;
     /**
@@ -86,6 +89,11 @@ final class TabBarComponent implements NshComponent {
      */
     private Map<String, Bitmap> svgIcons = new HashMap<>();
     private int selected;
+    /**
+     * {@code labelVisibility} is {@code "hidden"}: the tabs show their icons alone, each indicator centered in its
+     * tab, and the title is what TalkBack says for the tab (its content description, as with a title).
+     */
+    private boolean labelsHidden;
     /** The theme's {@code primary} (null: none): the selected tab's icon, label and indicator. */
     private Integer tint;
     /** The theme's {@code background} (null: none, the system's surface color): the bar's, unless the element has one. */
@@ -108,6 +116,7 @@ final class TabBarComponent implements NshComponent {
         this.night = night;
         this.images = images;
         this.density = context.getResources().getDisplayMetrics().density;
+        this.fontScale = context.getResources().getConfiguration().fontScale;
         this.bar = new Bar(context);
         this.content = px(BAR_DP);
         events.setSize(0, BAR_DP);
@@ -116,6 +125,8 @@ final class TabBarComponent implements NshComponent {
     /**
      * Sizes the bar for its labels: with a larger font size (the system's font scale), a label is taller than
      * Material's 64 dp bar leaves it, and the bar grows to keep it whole (64 dp is Material's least height).
+     * With the labels hidden the bar keeps that height, the icons centered in it (as Material's unlabeled mode
+     * does), so hiding or showing them doesn't move the page above.
      */
     private void fit() {
         // A label down to its text's descent: the font's padding below that is empty, and may reach into the space
@@ -126,7 +137,11 @@ final class TabBarComponent implements NshComponent {
             android.graphics.Paint.FontMetricsInt font = item.label.getPaint().getFontMetricsInt();
             labels = Math.max(labels, item.label.getMeasuredHeight() - (font.bottom - font.descent));
         }
-        int next = Math.max(px(BAR_DP), px(TOP_DP) + px(INDICATOR_H_DP) + px(LABEL_GAP_DP) + labels + px(BOTTOM_DP));
+        setContent(Math.max(px(BAR_DP), px(TOP_DP) + px(INDICATOR_H_DP) + px(LABEL_GAP_DP) + labels + px(BOTTOM_DP)));
+    }
+
+    /** The tabs' height ({@link #content}, px), reported to the core with the inset below it. */
+    private void setContent(int next) {
         if (next == content) return;
         content = next;
         events.setSize(0, (content + inset) / density);
@@ -143,7 +158,8 @@ final class TabBarComponent implements NshComponent {
         if (name.startsWith("$")) name = name.substring(1);
         switch (name) {
             case "items":
-                setItems(value instanceof List ? (List<?>) value : null);
+                tabs = value instanceof List ? (List<?>) value : null;
+                setItems(tabs);
                 break;
             case "selectedIndex":
                 // Removed (or not a whole number): the first tab, the default.
@@ -154,6 +170,10 @@ final class TabBarComponent implements NshComponent {
             case "hidden":
                 setHidden(Boolean.TRUE.equals(value));
                 break;
+            case "labelVisibility":
+                // Removed (or a name this backend does not know): visible, the default.
+                setLabelsHidden("hidden".equals(value));
+                break;
             case "tint":
                 setTint(value instanceof String ? argb((String) value) : null);
                 break;
@@ -163,6 +183,14 @@ final class TabBarComponent implements NshComponent {
             default:
                 break;
         }
+    }
+
+    /** Hides or shows the tabs' labels; the tabs stay. */
+    private void setLabelsHidden(boolean value) {
+        if (value == labelsHidden) return;
+        labelsHidden = value;
+        for (Item item : items) item.showLabel();
+        fit();
     }
 
     /** Hides or shows the bar for {@code hidesBottomBarWhenPushed} on the visible stack. */
@@ -328,6 +356,27 @@ final class TabBarComponent implements NshComponent {
                 }
                 for (Item item : filled) item.showIcon();
             });
+        }
+    }
+
+    /**
+     * Sizes the bar for the display again when its density or the font scale changed since: the activity keeps its
+     * views through both. The tabs are made again for another density, their sizes and drawn icons being pixels.
+     */
+    private void rescale() {
+        float nextDensity = context.getResources().getDisplayMetrics().density;
+        float nextScale = context.getResources().getConfiguration().fontScale;
+        if (nextDensity == density && nextScale == fontScale) return;
+        boolean made = nextDensity != density;
+        density = nextDensity;
+        fontScale = nextScale;
+        if (made) {
+            svgIcons.clear();
+            setItems(tabs);
+            events.setSize(0, (content + inset) / density);
+        } else {
+            for (Item item : items) item.textSize();
+            fit();
         }
     }
 
@@ -514,12 +563,18 @@ final class TabBarComponent implements NshComponent {
             }
         }
 
+        /** A bar out of the window (on a covered page) misses configuration changes: one coming back catches up. */
+        @Override
+        protected void onAttachedToWindow() {
+            super.onAttachedToWindow();
+            rescale();
+        }
+
         @Override
         protected void onConfigurationChanged(Configuration config) {
             super.onConfigurationChanged(config);
             appearanceChanged();
-            for (Item item : items) item.textSize();
-            fit();
+            rescale();
         }
 
         @Override
@@ -672,6 +727,16 @@ final class TabBarComponent implements NshComponent {
             LayoutParams lp = new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             lp.topMargin = px(LABEL_GAP_DP);
             addView(label, lp);
+            showLabel();
+        }
+
+        /**
+         * Shows its label under the indicator, or with the labels hidden leaves the indicator alone in the middle of
+         * the tab. The content description keeps the title either way.
+         */
+        void showLabel() {
+            label.setVisibility(labelsHidden ? View.GONE : View.VISIBLE);
+            setGravity(labelsHidden ? Gravity.CENTER : Gravity.CENTER_HORIZONTAL);
         }
 
         /**

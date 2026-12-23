@@ -76,7 +76,7 @@ jobs:
       - uses: actions/checkout@v6
 
       - name: Install clang, GTK 4, WebKitGTK and GStreamer
-        run: sudo apt-get update && sudo apt-get install -y clang libclang-dev libgtk-4-dev libwebkitgtk-6.0-dev
+        run: (grep -rls packages.microsoft.com /etc/apt/sources.list.d || true) | xargs -r sudo rm -f && sudo apt-get update && sudo apt-get install -y clang libclang-dev libgtk-4-dev libwebkitgtk-6.0-dev
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -186,8 +186,10 @@ jobs:
           cd "$RUNNER_TEMP/out"
           ls -la . Counter
           test -f Counter/Counter.exe
-          unzip -l Counter.zip | tee zip.txt
-          grep -q 'Counter/Counter.exe' zip.txt
-          unzip -l Counter.msix | tee msix.txt
+          # Some Windows runner images ship Git Bash without unzip; 7-Zip is on
+          # all of them. It lists a zip's paths with Windows separators.
+          7z l Counter.zip | tee zip.txt
+          grep -qE 'Counter[/\\]Counter\.exe' zip.txt
+          7z l Counter.msix | tee msix.txt
           grep -q AppxManifest.xml msix.txt
           grep -q Counter.exe msix.txt

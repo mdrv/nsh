@@ -3,7 +3,7 @@
 //! ([`Grab`]: touch listeners, pans, scroll drags, a pinch, `PRESSED`
 //! views, a `panActivation` [`Gate`]), when a drag starts and which
 //! candidate takes it ([`Candidate`], [`startable`]), a press's events
-//! ([`Press`]), hover changes, hit areas, two-finger pinch / rotation
+//! ([`Press`]), a finger's consecutive taps, hover changes, hit areas, two-finger pinch / rotation
 //! ([`Pinch`]), wheel latching, Ctrl + wheel zoom steps and velocities.
 //!
 //! The backends keep the event flow over their own views and surfaces:
@@ -12,8 +12,8 @@
 //! Windows, GPUI, Linux and macOS backends use it.
 
 use crate::{
-    Bounds, EdgeInsets, EventKind, EventMask, GestureValues, NodeId, PanActivation, Point, Points,
-    ROOT_ID, Size, ViewKind,
+    AuxClickButton, Bounds, EdgeInsets, EventKind, EventMask, GestureValues, NodeId, PanActivation,
+    Point, Points, ROOT_ID, Size, ViewKind,
     geometry::Radians,
     tailwind::state::{FOCUSED, HOVERED, PRESSED},
 };
@@ -25,6 +25,11 @@ pub const PRESS_SLOP: Points = Points(10.0);
 /// How far outside the pressed view (and its hit slop) a release still
 /// counts as a press.
 pub const PRESS_RETENTION: Points = Points(8.0);
+/// How far apart a finger may go down for two taps to be consecutive: more
+/// than a mouse's few pixels, as a finger never lands twice at one place.
+/// `Editor` and `RichEditor` take a double tap within the same distance.
+#[doc(hidden)]
+pub const TAP_SLOP: Points = Points(24.0);
 /// Mouse wheel notches this close together (ms) are one scroll: they stay
 /// on the scroll view the first one moved.
 pub const WHEEL_LATCH: f64 = 200.0;
@@ -61,6 +66,200 @@ pub fn tap_feedback_delay(
         return None;
     }
     TAP_FEEDBACK.checked_sub(elapsed).filter(|d| !d.is_zero())
+}
+
+/// Whether `at` stays within Euclidean [`PRESS_SLOP`] of `start`.
+#[inline]
+pub fn within_press_slop(start: Point<Points>, at: Point<Points>) -> bool {
+    (at.x.0 - start.x.0).hypot(at.y.0 - start.y.0) <= PRESS_SLOP.0
+}
+
+/// Next release sequence tag for [`AuxClickEvent::with_press_target`].
+#[doc(hidden)]
+pub fn next_aux_sequence() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Completed non-primary mouse release from [`AuxClickTracker::release`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuxClickRelease<V> {
+    /// Monotonic release sequence tag shared by all listeners of this release.
+    pub sequence: u64,
+    /// Original pressed view (innermost entry of the press hit chain).
+    pub target: V,
+    /// Live listening views from the nearest live shared ancestor outward.
+    pub listeners: Vec<V>,
+}
+
+/// Tracks active non-primary mouse button presses for [`EventKind::AuxClick`]
+/// independently by `(surface, pointer, button)`.
+///
+/// Crossing [`PRESS_SLOP`] irreversibly drops an active press so moving back
+/// near the origin cannot revive it. On release, [`Self::release`] returns the
+/// original press target and the live listening views from the nearest live
+/// view shared by the press and release hit chains outwards, provided the
+/// original press target is still live.
+#[derive(Debug, Clone)]
+pub struct AuxClickTracker<V, S = NodeId, P = u32> {
+    entries: Vec<AuxPressEntry<V, S, P>>,
+}
+
+#[derive(Debug, Clone)]
+struct AuxPressEntry<V, S, P> {
+    surface: S,
+    pointer: P,
+    button: AuxClickButton,
+    start: Point<Points>,
+    chain: Vec<V>,
+}
+
+impl<V, S, P> Default for AuxClickTracker<V, S, P> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<V, S, P> AuxClickTracker<V, S, P> {
+    /// An empty tracker.
+    pub const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    /// Whether no non-primary press is currently tracked.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Cancels every tracked press across all surfaces and pointers.
+    pub fn cancel_all(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Cancels tracked presses of `button` across all surfaces and pointers.
+    pub fn cancel_any_button(&mut self, button: AuxClickButton) {
+        self.entries.retain(|entry| entry.button != button);
+    }
+
+    /// Cancels every tracked press whose original target satisfies
+    /// `is_removed`.
+    pub fn cancel_removed(&mut self, mut is_removed: impl FnMut(&V) -> bool) {
+        self.entries
+            .retain(|entry| !entry.chain.first().is_some_and(&mut is_removed));
+    }
+}
+
+impl<V, S: PartialEq, P> AuxClickTracker<V, S, P> {
+    /// Cancels every tracked press on `surface` (for example when that window
+    /// loses activation or closes).
+    pub fn cancel_surface(&mut self, surface: &S) {
+        self.entries.retain(|entry| entry.surface != *surface);
+    }
+
+    /// Cancels tracked presses of `button` on `surface` (for example when a
+    /// bubble-phase gesture on that window claims back navigation).
+    pub fn cancel_surface_button(&mut self, surface: &S, button: AuxClickButton) {
+        self.entries
+            .retain(|entry| !(entry.surface == *surface && entry.button == button));
+    }
+}
+
+impl<V, S: PartialEq, P: PartialEq> AuxClickTracker<V, S, P> {
+    /// Records a non-primary `button` press at `start` with `chain` (hit view
+    /// first, then ancestors outward), replacing any stale entry for the same
+    /// `(surface, pointer, button)`. An empty `chain` records nothing.
+    pub fn press(
+        &mut self,
+        surface: S,
+        pointer: P,
+        button: AuxClickButton,
+        start: Point<Points>,
+        chain: Vec<V>,
+    ) {
+        self.cancel_button(&surface, &pointer, button);
+        if !chain.is_empty() {
+            self.entries.push(AuxPressEntry {
+                surface,
+                pointer,
+                button,
+                start,
+                chain,
+            });
+        }
+    }
+
+    /// Updates `pointer` on `surface` to `at`, irreversibly cancelling any
+    /// tracked button on that pointer whose distance from its press origin
+    /// exceeds [`PRESS_SLOP`].
+    pub fn move_pointer(&mut self, surface: &S, pointer: &P, at: Point<Points>) {
+        self.entries.retain(|entry| {
+            !(entry.surface == *surface
+                && entry.pointer == *pointer
+                && !within_press_slop(entry.start, at))
+        });
+    }
+
+    /// Cancels a single `(surface, pointer, button)` sequence.
+    pub fn cancel_button(&mut self, surface: &S, pointer: &P, button: AuxClickButton) {
+        self.entries.retain(|entry| {
+            !(entry.surface == *surface && entry.pointer == *pointer && entry.button == button)
+        });
+    }
+
+    /// Cancels every tracked button for `pointer` on `surface` (pointer
+    /// capture loss or `pointercancel`).
+    pub fn cancel_pointer(&mut self, surface: &S, pointer: &P) {
+        self.entries
+            .retain(|entry| !(entry.surface == *surface && entry.pointer == *pointer));
+    }
+}
+
+impl<V: Clone + PartialEq, S: PartialEq, P: PartialEq> AuxClickTracker<V, S, P> {
+    /// Completes `(surface, pointer, button)` at `at` over `release_chain`
+    /// (innermost first), returning the original press target and the live
+    /// views listening to [`EventKind::AuxClick`] from the nearest live shared
+    /// ancestor outward, or `None` when cancelled or unlistened.
+    #[allow(clippy::too_many_arguments)]
+    pub fn release(
+        &mut self,
+        surface: &S,
+        pointer: &P,
+        button: AuxClickButton,
+        at: Point<Points>,
+        release_chain: &[V],
+        mut is_live: impl FnMut(&V) -> bool,
+        mut listens: impl FnMut(&V) -> bool,
+    ) -> Option<AuxClickRelease<V>> {
+        let index = self.entries.iter().position(|entry| {
+            entry.surface == *surface && entry.pointer == *pointer && entry.button == button
+        })?;
+        let entry = self.entries.swap_remove(index);
+        if !within_press_slop(entry.start, at) {
+            return None;
+        }
+        let target = entry.chain.first()?.clone();
+        if !is_live(&target) {
+            return None;
+        }
+        let shared = release_chain
+            .iter()
+            .position(|view| is_live(view) && entry.chain.contains(view))?;
+        let listeners: Vec<V> = release_chain[shared..]
+            .iter()
+            .filter(|view| is_live(view) && listens(view))
+            .cloned()
+            .collect();
+        if listeners.is_empty() {
+            return None;
+        }
+        Some(AuxClickRelease {
+            sequence: next_aux_sequence(),
+            target,
+            listeners,
+        })
+    }
 }
 
 /// Estimates a pointer's velocity from its recent positions (points).
@@ -524,6 +723,37 @@ pub fn has_tap(events: EventMask) -> bool {
         .any(|k| events.contains(k))
 }
 
+/// Whether a press on the views under the pointer (innermost first, each
+/// with its kind, events and `focusable`) leaves the text selected
+/// elsewhere in the window selected: it is on a control, whose action may
+/// be about that text (a Reply button quoting it).
+///
+/// AppKit, GTK, Win32 and the browsers keep a selection while a button is
+/// pressed. A press on blank space ends it, as in a browser page, and so
+/// does one on a view that handles the pointer or the keyboard itself: a
+/// field, an `Editor` or a slider (it hears touches), a `focusable` view
+/// without `onPress`. Copy is about that view's text from then on.
+#[doc(hidden)]
+pub fn keeps_selection(
+    views: impl IntoIterator<Item = (ViewKind, EventMask, Option<bool>)>,
+) -> bool {
+    for (kind, events, focusable) in views {
+        if kind == ViewKind::Input || events.contains(EventKind::Touch) {
+            return false;
+        }
+        if events.contains(EventKind::Press) {
+            return true;
+        }
+        if focusable == Some(true) {
+            return false;
+        }
+        if has_press(events) {
+            return true;
+        }
+    }
+    false
+}
+
 /// The press of the views under the pointer, innermost first, each with
 /// its node, events, `delayLongPress` and whether it is disabled.
 ///
@@ -654,6 +884,60 @@ impl<V> Press<V> {
     }
 }
 
+/// Counts the consecutive taps of fingers, for the [`Press::clicks`] of a
+/// touch (iOS has UIKit's `tapCount`, Android a count of its own).
+///
+/// A press counts on from the last tap: a touch that ended as a press, not
+/// one that scrolled, was held long or was cancelled. Every press of a
+/// finger uses that tap up, so of two fingers down together at most one
+/// counts on from it; the backend resets the counter ([`Default`]) when a
+/// finger goes down on nothing pressable.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TapCounter {
+    last: Option<Tap>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Tap {
+    node: NodeId,
+    start: Point<Points>,
+    time: f64,
+    count: u32,
+}
+
+impl TapCounter {
+    /// A finger went down on `node` at `start` (root coordinates) at `time`
+    /// (ms): the consecutive taps this is, one more than the last tap when
+    /// that went down on the same node, at most `interval` ms (the system's
+    /// double-click time) earlier and within [`TAP_SLOP`].
+    pub fn press(&mut self, node: NodeId, start: Point<Points>, time: f64, interval: f64) -> u32 {
+        let Some(last) = self.last.take() else {
+            return 1;
+        };
+        let (dx, dy) = (start.x.0 - last.start.x.0, start.y.0 - last.start.y.0);
+        let follows = last.node == node
+            && (0.0..=interval).contains(&(time - last.time))
+            && dx.hypot(dy) <= TAP_SLOP.0;
+        if follows {
+            last.count.saturating_add(1)
+        } else {
+            1
+        }
+    }
+
+    /// The press of `node` that went down at `start` at `time` (ms) ended
+    /// as tap `count` of its run: the next press counts on from it.
+    pub fn tapped(&mut self, node: NodeId, start: Point<Points>, time: f64, count: u32) {
+        self.last = Some(Tap {
+            node,
+            start,
+            time,
+            count,
+        });
+    }
+}
+
 /// Whether a release at `local` (the pressed view's coordinates) is on a
 /// view of `size`, its hit `slop` and [`PRESS_RETENTION`] around them.
 pub fn released_inside(local: Point<Points>, size: Size<Points>, slop: EdgeInsets) -> bool {
@@ -778,7 +1062,7 @@ impl HitArea {
     /// hit slop and its children's overflow included (CSS's `clip-path`).
     pub fn clipped(
         self,
-        clip: Option<&crate::ClipInset>,
+        clip: Option<&crate::ClipPath>,
         p: Point<Points>,
         size: Size<Points>,
     ) -> Self {
@@ -1097,6 +1381,23 @@ impl<V: Clone> WheelLatch<V> {
 
 // --- The keyboard -------------------------------------------------------------------
 
+/// How the keyboard focus reached a native component that takes it
+/// (`focusable` on its element), passed to the platforms'
+/// `NativeComponent::focus`: the component focuses the control of its own
+/// that the direction calls for, as WinUI's `NavigateFocus`, AppKit's key
+/// view loop and Android's `focusSearch` do for what they host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FocusDirection {
+    /// Tab reached it from the stop before it: its first control.
+    Forward,
+    /// Shift + Tab reached it from the stop after it: its last control.
+    Backward,
+    /// The app (`ref.focus()`) or a press gave it the focus: the control
+    /// it had last, or its first.
+    Programmatic,
+}
+
 /// The views under `root` (itself first) in Tab order: depth first, each
 /// before its children in the order `children` gives them, except that a
 /// shown overlay's view (`tab_after`: its [`crate::ViewProps::tab_after`])
@@ -1319,6 +1620,19 @@ pub fn context_menu_target(hops: &[ContextMenuHop]) -> Option<ContextMenuTarget>
     })
 }
 
+/// The innermost inline text span hearing a context menu at UTF-16 offset
+/// `at`. Hover-only or press-only inner spans (such as formatting inside a
+/// link) leave the enclosing span's context menu reachable.
+pub fn context_menu_link(links: &[crate::TextLink], at: u32) -> Option<crate::TextLink> {
+    links
+        .iter()
+        .filter(|link| {
+            link.start <= at && at < link.end && link.events.contains(crate::EventKind::ContextMenu)
+        })
+        .min_by_key(|link| link.end - link.start)
+        .copied()
+}
+
 /// Where a context menu asked for without a pointer (the keyboard, an
 /// assistive technology) opens in a view of `size`: its bottom-start
 /// corner, the bottom right one right to left (`rtl`: the surface's
@@ -1351,6 +1665,48 @@ mod tests {
     fn menu(chain: &[&str]) -> Option<ContextMenuTarget> {
         let hops: Vec<_> = chain.iter().map(|s| hop(s)).collect();
         context_menu_target(&hops)
+    }
+
+    #[test]
+    fn a_press_on_a_control_keeps_the_selection_elsewhere() {
+        let on = |kinds: &[EventKind]| {
+            let mut events = EventMask::default();
+            for &kind in kinds {
+                events.set(kind, true);
+            }
+            events
+        };
+        let none = (ViewKind::View, on(&[]), None);
+        let button = (ViewKind::View, on(&[EventKind::Press]), None);
+        assert!(!keeps_selection([none, none]));
+        // Its label or icon is pressed.
+        assert!(keeps_selection([
+            (ViewKind::Text, on(&[]), None),
+            button,
+            none
+        ]));
+        assert!(keeps_selection([(
+            ViewKind::View,
+            on(&[EventKind::Press]),
+            Some(true)
+        )]));
+        // A menu's trigger, which opens as the button goes down.
+        assert!(keeps_selection([(
+            ViewKind::View,
+            on(&[EventKind::PressDown]),
+            None
+        )]));
+        // An `Editor`'s rows place the caret and select by the touches.
+        let editor = on(&[EventKind::PressDown, EventKind::Press, EventKind::Touch]);
+        let editor = (ViewKind::View, editor, Some(false));
+        assert!(!keeps_selection([none, editor, button]));
+        // A view with keys of its own takes the keyboard.
+        let keys = (ViewKind::View, on(&[EventKind::PressDown]), Some(true));
+        assert!(!keeps_selection([none, keys, button]));
+        assert!(!keeps_selection([
+            (ViewKind::Input, on(&[EventKind::Press]), None),
+            button
+        ]));
     }
 
     #[test]
@@ -1398,6 +1754,38 @@ mod tests {
         assert_eq!(menu(&["T", "P", "P"]), Some(EditMenu(0)));
         assert_eq!(menu(&["F", "P", "", "P"]), Some(Field(0)));
         assert_eq!(menu(&["", "P", "P"]), None);
+    }
+
+    #[test]
+    fn context_menu_link_picks_innermost_listening_span() {
+        let span = |start, end, node, kind| {
+            let mut events = crate::EventMask::default();
+            events.set(kind, true);
+            crate::TextLink {
+                start,
+                end,
+                node,
+                events,
+                focus_stop: false,
+            }
+        };
+        let outer = span(0, 12, 10, crate::EventKind::ContextMenu);
+        let hover_inner = span(2, 8, 11, crate::EventKind::MouseEnter);
+        let press_inner = span(3, 7, 12, crate::EventKind::Press);
+        let menu_inner = span(4, 6, 13, crate::EventKind::ContextMenu);
+
+        assert_eq!(
+            context_menu_link(&[outer, hover_inner, press_inner], 5).map(|l| l.node),
+            Some(10)
+        );
+        assert_eq!(
+            context_menu_link(&[outer, hover_inner, menu_inner], 5).map(|l| l.node),
+            Some(13)
+        );
+        assert_eq!(context_menu_link(&[outer], 0).map(|l| l.node), Some(10));
+        assert_eq!(context_menu_link(&[outer], 11).map(|l| l.node), Some(10));
+        assert!(context_menu_link(&[outer], 12).is_none());
+        assert!(context_menu_link(&[hover_inner, press_inner], 4).is_none());
     }
 
     #[test]
@@ -1703,6 +2091,31 @@ mod tests {
     }
 
     #[test]
+    fn a_fingers_consecutive_taps_count_up() {
+        let mut taps = TapCounter::default();
+        // Presses `node` at `at` and `time`, and ends it as a tap.
+        let tap = |taps: &mut TapCounter, node, at, time| {
+            let count = taps.press(node, at, time, 400.0);
+            taps.tapped(node, at, time, count);
+            count
+        };
+        let at = p(50.0, 50.0);
+        assert_eq!(tap(&mut taps, 2, at, 0.0), 1);
+        // A finger's second tap lands beside the first.
+        assert_eq!(tap(&mut taps, 2, p(66.0, 60.0), 400.0), 2);
+        assert_eq!(tap(&mut taps, 2, at, 700.0), 3);
+        // Each tap within the interval of the one before; a longer pause,
+        // another place or another view starts again.
+        assert_eq!(tap(&mut taps, 2, at, 1101.0), 1);
+        assert_eq!(tap(&mut taps, 2, p(75.0, 50.0), 1200.0), 1);
+        assert_eq!(tap(&mut taps, 4, p(75.0, 50.0), 1300.0), 1);
+        // A press uses the tap up: the next one, whether a second finger's
+        // or after a press that ended as no tap, starts again.
+        assert_eq!(taps.press(4, p(75.0, 50.0), 1400.0, 400.0), 2);
+        assert_eq!(taps.press(4, p(75.0, 50.0), 1500.0, 400.0), 1);
+    }
+
+    #[test]
     fn presses_report_down_up_and_press() {
         let mut events = EventMask::default();
         assert!(!has_press(events));
@@ -1775,9 +2188,10 @@ mod tests {
         let s = size(Points(100.0), Points(100.0));
         let slop = EdgeInsets::all(Points(5.0));
         let overflow = Bounds::new(p(0.0, 100.0), size(Points(100.0), Points(50.0)));
-        let clip = crate::ClipInset::new()
+        let clip: crate::ClipPath = crate::ClipInset::new()
             .left(crate::geometry::percentage(0.5))
-            .rounded(Points(10.0));
+            .rounded(Points(10.0))
+            .into();
         let at = |x, y| {
             hit_area(p(x, y), s, slop, Some(overflow), false, true).clipped(Some(&clip), p(x, y), s)
         };
@@ -2079,5 +2493,165 @@ mod tests {
         );
         assert_eq!(tap_feedback_delay(Duration::ZERO, true, false), None);
         assert_eq!(tap_feedback_delay(Duration::ZERO, false, true), None);
+    }
+
+    #[test]
+    fn aux_click_tracker_handles_slop_overlap_removal_and_common_ancestor() {
+        use std::collections::HashSet;
+
+        use crate::{AuxClickButton, MouseButton};
+
+        assert_eq!(AuxClickButton::from_mouse_button(MouseButton::Left), None);
+        assert_eq!(
+            AuxClickButton::from_mouse_button(MouseButton::Middle),
+            Some(AuxClickButton::Middle)
+        );
+        assert_eq!(AuxClickButton::Middle.native_button(), None);
+        assert_eq!(AuxClickButton::Other(5).native_button(), Some(5));
+        assert_eq!(AuxClickButton::Other(5).name(), "other");
+
+        let mut tracker: AuxClickTracker<u32> = AuxClickTracker::new();
+        let live: HashSet<u32> = [1, 10, 11, 12, 20].into_iter().collect();
+        let listening: HashSet<u32> = [1, 10, 11, 12, 20].into_iter().collect();
+
+        // Tab A (11) -> Tab B (12) inside TabStrip (10) -> Root (1): only
+        // TabStrip and Root fire, inside out, carrying Tab A (11) as target.
+        tracker.press(1, 7, AuxClickButton::Middle, p(50.0, 20.0), vec![11, 10, 1]);
+        let released = tracker
+            .release(
+                &1,
+                &7,
+                AuxClickButton::Middle,
+                p(56.0, 28.0), // hypot(6, 8) == 10.0 == PRESS_SLOP
+                &[12, 10, 1],
+                |v| live.contains(v),
+                |v| listening.contains(v),
+            )
+            .expect("within slop with live shared ancestors");
+        assert_eq!(released.target, 11);
+        assert_eq!(released.listeners, vec![10, 1]);
+
+        // Moving past Euclidean PRESS_SLOP cancels irreversibly even if the
+        // pointer moves back to the origin before release.
+        tracker.press(1, 7, AuxClickButton::Middle, p(50.0, 20.0), vec![11, 10, 1]);
+        tracker.move_pointer(&1, &7, p(56.1, 28.0)); // > 10.0 pt
+        tracker.move_pointer(&1, &7, p(50.0, 20.0));
+        assert!(
+            tracker
+                .release(
+                    &1,
+                    &7,
+                    AuxClickButton::Middle,
+                    p(50.0, 20.0),
+                    &[11, 10, 1],
+                    |v| live.contains(v),
+                    |v| listening.contains(v),
+                )
+                .is_none()
+        );
+
+        // Overlapping non-primary buttons on the same pointer complete
+        // independently with distinct release sequence tags.
+        tracker.press(1, 7, AuxClickButton::Middle, p(10.0, 10.0), vec![11, 10, 1]);
+        tracker.press(
+            1,
+            7,
+            AuxClickButton::Other(5),
+            p(12.0, 10.0),
+            vec![12, 10, 1],
+        );
+        let first = tracker
+            .release(
+                &1,
+                &7,
+                AuxClickButton::Other(5),
+                p(12.0, 12.0),
+                &[12, 10, 1],
+                |v| live.contains(v),
+                |v| listening.contains(v),
+            )
+            .unwrap();
+        assert_eq!((first.target, first.listeners), (12, vec![12, 10, 1]));
+        let second = tracker
+            .release(
+                &1,
+                &7,
+                AuxClickButton::Middle,
+                p(11.0, 11.0),
+                &[11, 10, 1],
+                |v| live.contains(v),
+                |v| listening.contains(v),
+            )
+            .unwrap();
+        assert_eq!((second.target, second.listeners), (11, vec![11, 10, 1]));
+        assert_ne!(first.sequence, second.sequence);
+
+        // Removing the press target before or during onMouseUp cancels even
+        // when a shared ancestor remains live.
+        tracker.press(1, 7, AuxClickButton::Right, p(10.0, 10.0), vec![11, 10, 1]);
+        let live_without_target: HashSet<u32> = [1, 10, 12].into_iter().collect();
+        assert!(
+            tracker
+                .release(
+                    &1,
+                    &7,
+                    AuxClickButton::Right,
+                    p(10.0, 10.0),
+                    &[10, 1],
+                    |v| live_without_target.contains(v),
+                    |v| listening.contains(v),
+                )
+                .is_none()
+        );
+
+        // Surface, button, pointer and removed-view cancellations isolate to
+        // their targets.
+        tracker.press(1, 7, AuxClickButton::Back, p(0.0, 0.0), vec![11, 10, 1]);
+        tracker.press(1, 7, AuxClickButton::Forward, p(0.0, 0.0), vec![11, 10, 1]);
+        tracker.press(2, 7, AuxClickButton::Back, p(0.0, 0.0), vec![20]);
+        tracker.cancel_surface_button(&1, AuxClickButton::Back);
+        assert!(
+            tracker
+                .release(
+                    &1,
+                    &7,
+                    AuxClickButton::Back,
+                    p(0.0, 0.0),
+                    &[11, 10, 1],
+                    |v| live.contains(v),
+                    |v| listening.contains(v),
+                )
+                .is_none()
+        );
+        tracker.cancel_removed(|v| *v == 20);
+        assert!(
+            tracker
+                .release(
+                    &2,
+                    &7,
+                    AuxClickButton::Back,
+                    p(0.0, 0.0),
+                    &[20],
+                    |v| live.contains(v),
+                    |v| listening.contains(v),
+                )
+                .is_none()
+        );
+        assert_eq!(
+            tracker
+                .release(
+                    &1,
+                    &7,
+                    AuxClickButton::Forward,
+                    p(0.0, 0.0),
+                    &[11, 10, 1],
+                    |v| live.contains(v),
+                    |v| listening.contains(v),
+                )
+                .unwrap()
+                .listeners,
+            vec![11, 10, 1]
+        );
+        assert!(tracker.is_empty());
     }
 }

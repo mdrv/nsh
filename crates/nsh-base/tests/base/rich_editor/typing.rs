@@ -1,12 +1,13 @@
 //! Typing and text, as ProseMirror behaves: insertion at the caret, typing
 //! over selections, stored marks, mark inclusivity at mark boundaries,
-//! deletion by grapheme cluster, UTF-16 positions, input method
+//! deletion by grapheme cluster (Backspace by code point in scripts typed
+//! a code point per key), UTF-16 positions, input method
 //! composition, the keyboard's corrections and capitals, the placeholder,
 //! read-only editors and typing over a selected atom.
 
 use std::time::Duration;
 
-use nsh_base::rich_editor::state::TextSelection;
+use nsh_base::rich_editor::state::{TextSelection, TransactionOrigin};
 
 use super::*;
 
@@ -201,6 +202,24 @@ fn moving_the_caret_drops_stored_marks() {
     see(&mut app, "Bold 0");
 }
 
+/// A press on the caret leaves it where it is, with the marks set for the
+/// text typed there: ProseMirror dispatches no pointer selection equal to
+/// the one it has.
+#[test]
+fn a_press_on_the_caret_keeps_stored_marks() {
+    let mut app = start(paragraphs(&["ab"]));
+    focus(&mut app);
+    keys(&mut app, &["end", "mod+b"]);
+    // Past the line's end, on the caret: End left it at the line's end
+    // (upstream), the press places it before what follows (downstream),
+    // one position in the document.
+    let at = char_point(&app, "ab", 2);
+    app.press_at("text:ab", at).unwrap();
+    see(&mut app, "Sel 3-3");
+    app.type_text("id:editor", "c").unwrap();
+    see(&mut app, &tree(r#"doc(paragraph("ab", bold("c")))"#));
+}
+
 #[test]
 fn stored_marks_combine_in_schema_order() {
     let mut app = start(paragraphs(&[""]));
@@ -329,6 +348,71 @@ fn backspace_deletes_a_letter_with_its_combining_mark() {
     keys(&mut app, &["backspace"]);
     see(&mut app, &tree(r#"doc(paragraph("a"))"#));
     see(&mut app, "Sel 2-2");
+}
+
+/// A Tamil vowel sign is its own key: Backspace takes it and leaves the
+/// consonant, as text fields on GTK, Chromium, Android and Windows do, and
+/// Delete and the arrows keep to the whole cluster.
+#[test]
+fn backspace_takes_a_tamil_vowel_sign_and_leaves_its_consonant() {
+    let mut app = start(paragraphs(&["aகி"]));
+    focus(&mut app);
+    keys(&mut app, &["end"]);
+    see(&mut app, "Sel 4-4");
+    keys(&mut app, &["left"]);
+    see(&mut app, "Sel 2-2");
+    keys(&mut app, &["end", "backspace"]);
+    see(&mut app, &tree(r#"doc(paragraph("aக"))"#));
+    see(&mut app, "Sel 3-3");
+    keys(&mut app, &["backspace"]);
+    see(&mut app, &tree(r#"doc(paragraph("a"))"#));
+    see(&mut app, "Sel 2-2");
+}
+
+#[test]
+fn delete_takes_a_tamil_cluster_whole() {
+    let mut app = start(paragraphs(&["கிa"]));
+    focus(&mut app);
+    keys(&mut app, &["home", "delete"]);
+    see(&mut app, &tree(r#"doc(paragraph("a"))"#));
+    see(&mut app, "Sel 1-1");
+}
+
+/// A Malayalam conjunct (KA, virama, KA) and an Arabic letter with a
+/// haraka each lose one code point per Backspace.
+#[test]
+fn backspace_takes_one_code_point_of_a_conjunct_and_of_a_haraka() {
+    let mut app = start(paragraphs(&["ക്ക"]));
+    focus(&mut app);
+    keys(&mut app, &["end"]);
+    see(&mut app, "Sel 4-4");
+    keys(&mut app, &["backspace"]);
+    see(&mut app, &tree(r#"doc(paragraph("ക്"))"#));
+    keys(&mut app, &["backspace"]);
+    see(&mut app, &tree(r#"doc(paragraph("ക"))"#));
+
+    let mut app = start(paragraphs(&["بَ"]));
+    focus(&mut app);
+    keys(&mut app, &["end", "backspace"]);
+    see(&mut app, &tree(r#"doc(paragraph("ب"))"#));
+    see(&mut app, "Sel 2-2");
+}
+
+/// What a Backspace leaves of a conjunct joins the consonant after the
+/// caret (Devanagari TA and its virama, then RA), so the caret is inside a
+/// cluster: the next Backspace still takes one code point, the virama.
+#[test]
+fn backspace_takes_one_code_point_where_a_conjunct_joins_the_next_consonant() {
+    let mut app = start(paragraphs(&["सत्कर"]));
+    focus(&mut app);
+    keys(&mut app, &["end", "left"]);
+    see(&mut app, "Sel 5-5");
+    keys(&mut app, &["backspace"]);
+    see(&mut app, &tree(r#"doc(paragraph("सत्र"))"#));
+    see(&mut app, "Sel 4-4");
+    keys(&mut app, &["backspace"]);
+    see(&mut app, &tree(r#"doc(paragraph("सतर"))"#));
+    see(&mut app, "Sel 3-3");
 }
 
 #[test]
@@ -536,6 +620,35 @@ fn on_ios_the_sink_holds_the_text_before_the_caret() {
     assert_eq!(sink(&app).as_deref(), Some("one"));
 }
 
+/// A held Delete at the end of a line longer than the sink holds (the last
+/// `SINK_CONTEXT` bytes before the caret): each deletion leaves the sink
+/// shorter than the context, which still reaches further back, and the sink
+/// is not set again until the platform deleted all it held, as setting its
+/// text ends the repeat (Gboard's on Android, UIKit's on iOS).
+#[test]
+fn a_held_delete_keeps_the_sink_of_a_long_line() {
+    let line: String = (0..200u8).map(|i| char::from(b'a' + i % 26)).collect();
+    for (os, apple_keyboard) in [(Os::Android, false), (Os::Ios, true)] {
+        let mut app = start_on(paragraphs(&[&line]), os, apple_keyboard);
+        focus(&mut app);
+        keys(&mut app, &["end"]);
+        see(&mut app, "Sel 201-201");
+        let held = line[72..].to_owned();
+        assert_eq!(sink(&app).as_deref(), Some(held.as_str()), "{os:?}");
+        // A character at a time, then a word: the platform keeps its text.
+        for cut in [199, 198, 190] {
+            sink_text(&mut app, &line[72..cut]);
+            see(&mut app, &doc(&line[..cut]));
+            assert_eq!(sink(&app).as_deref(), Some(held.as_str()), "{os:?}");
+        }
+        // Once it holds nothing, the sink is set to the text before the
+        // caret again.
+        sink_text(&mut app, "");
+        see(&mut app, &doc(&line[..72]));
+        assert_eq!(sink(&app).as_deref(), Some(&line[..72]), "{os:?}");
+    }
+}
+
 /// On iOS a transaction the app dispatches through the session (a toolbar
 /// button inserting text at the caret) refills the sink with the text
 /// before the caret: UIKit's next Delete acts on what the sink holds, so a
@@ -659,9 +772,94 @@ fn on_ios_an_app_answering_a_followed_caret_refills_the_sink() {
     assert_eq!(sink(&app).as_deref(), Some("a/"));
 }
 
-/// A deletion the platform makes in the sink is replayed as one Backspace
-/// per grapheme it took, as each deletes one: on iOS the sink holds the
-/// text before the caret, where UIKit deletes a skin-toned emoji or a
+/// A session whose listener puts a space before an "@" typed right after a
+/// word, its caret at the end of "ab".
+fn spacing_session(os: Os) -> Headless {
+    let made = session(paragraphs(&["ab"]));
+    let answer = made.clone();
+    made.subscribe(Arc::new(move |state| {
+        if doc_text(state.doc()).starts_with("ab@") {
+            let mut tr = state.tr();
+            tr.insert_text(" ", Some(3), None);
+            answer.dispatch(tr).unwrap();
+        }
+    }));
+    let mut app = start_session(move || made.clone(), os, true, Idiom::Desktop);
+    focus(&mut app);
+    keys(&mut app, &["end"]);
+    see(&mut app, "Sel 3-3");
+    app
+}
+
+/// The orders the platforms report an edit of the sink in, whether the
+/// edit's caret comes before its text: UIKit and AppKit report it first,
+/// Android and GPUI after.
+const EDIT_ORDERS: [(Os, bool); 4] = [
+    (Os::Ios, true),
+    (Os::MacOs, true),
+    (Os::Android, false),
+    (Os::MacOs, false),
+];
+
+/// An edit of the sink to `text` with its caret at the end, as a platform
+/// that reports the caret first (`caret_first`) or after the text does.
+fn sink_edit(app: &mut Headless, text: &str, caret_first: bool) {
+    let at = u32::try_from(text.encode_utf16().count()).unwrap();
+    if caret_first {
+        sink_caret_then_text(app, at, text);
+    } else {
+        sink_text(app, text);
+        sink_caret(app, at);
+    }
+    app.wait(Duration::from_millis(100)).unwrap();
+}
+
+/// An app that answers typing with a transaction (a listener that puts a
+/// space before an "@") sets the sink to a longer text while the platform
+/// still edits the one it held. The caret the platform reports after such
+/// an edit is that edit's: read in the text the sink was set to since, it
+/// would be a move back, and the editor's caret would step back before the
+/// letter just typed.
+#[test]
+fn typing_an_app_answers_leaves_the_caret_after_it() {
+    for (os, caret_first) in EDIT_ORDERS {
+        let mut app = spacing_session(os);
+        sink_edit(&mut app, "ab@", caret_first);
+        see(&mut app, &doc("ab @"));
+        see(&mut app, "Sel 5-5");
+        // Typed before "ab @" reached the platform.
+        sink_edit(&mut app, "ab@c", caret_first);
+        see(&mut app, &doc("ab @c"));
+        see(&mut app, "Sel 6-6");
+        assert_eq!(sink(&app).as_deref(), Some("ab @c"));
+    }
+}
+
+/// The caret the user then moves to where that edit left it, in the text the
+/// app set, is followed, whether the edit's caret came before its text or
+/// after it, and whether the platform reports the caret of the text set
+/// (UIKit, AppKit, Android) or not (GPUI).
+#[test]
+fn a_caret_moved_to_where_an_answered_edit_left_it_is_followed() {
+    for (os, caret_first) in EDIT_ORDERS {
+        for reports_set_text in [true, false] {
+            let mut app = spacing_session(os);
+            sink_edit(&mut app, "ab@", caret_first);
+            see(&mut app, &doc("ab @"));
+            if reports_set_text {
+                sink_caret(&mut app, 4);
+            }
+            see(&mut app, "Sel 5-5");
+            sink_caret(&mut app, 3);
+            app.wait(Duration::from_millis(100)).unwrap();
+            see(&mut app, "Sel 4-4");
+        }
+    }
+}
+
+/// A deletion the platform makes in the sink is replayed as the Backspaces
+/// that take what it took, here one per grapheme: on iOS the sink holds
+/// the text before the caret, where UIKit deletes a skin-toned emoji or a
 /// letter with its combining mark whole.
 #[test]
 fn on_ios_a_deletion_in_the_sink_takes_whole_graphemes() {
@@ -676,6 +874,166 @@ fn on_ios_a_deletion_in_the_sink_takes_whole_graphemes() {
     sink_text(&mut app, "a");
     see(&mut app, &doc("a"));
     see(&mut app, "Sel 2-2");
+}
+
+/// Where the platform deletes in the sink (an on-screen keyboard), the
+/// editor takes what the platform took of a cluster typed a code point per
+/// key: a Tamil letter's vowel sign, or the letter with it.
+#[test]
+fn a_deletion_in_the_sink_takes_what_the_platform_took_of_a_tamil_cluster() {
+    for os in [Os::Ios, Os::Android, Os::MacOs] {
+        let mut app = start_on(paragraphs(&["aகி"]), os, os != Os::Android);
+        focus(&mut app);
+        keys(&mut app, &["right", "right"]);
+        see(&mut app, "Sel 4-4");
+        assert_eq!(sink(&app).as_deref(), Some("aகி"), "{os:?}");
+        sink_text(&mut app, "aக");
+        see(&mut app, &doc("aக"));
+        see(&mut app, "Sel 3-3");
+        sink_text(&mut app, "a");
+        see(&mut app, &doc("a"));
+        see(&mut app, "Sel 2-2");
+
+        let mut app = start_on(paragraphs(&["aகி"]), os, os != Os::Android);
+        focus(&mut app);
+        keys(&mut app, &["right", "right"]);
+        sink_text(&mut app, "a");
+        see(&mut app, &doc("a"));
+        see(&mut app, "Sel 2-2");
+    }
+}
+
+/// Elsewhere the sink holds what was typed since it was emptied, and a
+/// keyboard may delete there without a key (Chrome's on Android).
+#[test]
+fn a_deletion_of_typed_text_takes_what_the_platform_took_of_a_tamil_cluster() {
+    for os in [Os::Windows, Os::Linux, Os::Web] {
+        for left in ["கிக", "கி"] {
+            let mut app = start_on(paragraphs(&["a"]), os, false);
+            focus(&mut app);
+            keys(&mut app, &["end"]);
+            sink_text(&mut app, "கிகி");
+            see(&mut app, &doc("aகிகி"));
+            sink_text(&mut app, left);
+            see(&mut app, &doc(&format!("a{left}")));
+        }
+    }
+}
+
+/// The sink can start inside a cluster of the document: on macOS it holds
+/// the last few bytes before the caret. The Backspaces replayed are
+/// counted in the document's text, where each is judged: a vowel sign
+/// whose letter the sink does not hold goes alone, and two Thai marks on a
+/// dotted circle take the circle with them and no more.
+#[test]
+fn a_deletion_in_a_sink_that_starts_inside_a_cluster_is_counted_in_the_document() {
+    let mut app = start_on(paragraphs(&["கிக"]), Os::MacOs, true);
+    focus(&mut app);
+    keys(&mut app, &["right", "right"]);
+    see(&mut app, "Sel 4-4");
+    assert_eq!(sink(&app).as_deref(), Some("ிக"));
+    sink_text(&mut app, "ி");
+    see(&mut app, &doc("கி"));
+    sink_text(&mut app, "");
+    see(&mut app, &doc("க"));
+    see(&mut app, "Sel 2-2");
+
+    let mut app = start_on(paragraphs(&["x\u{25cc}\u{e34}\u{e49}"]), Os::MacOs, true);
+    focus(&mut app);
+    keys(&mut app, &["right", "right"]);
+    see(&mut app, "Sel 5-5");
+    assert_eq!(sink(&app).as_deref(), Some("\u{e34}\u{e49}"));
+    sink_text(&mut app, "");
+    see(&mut app, &doc("x"));
+    see(&mut app, "Sel 2-2");
+}
+
+/// Elsewhere the sink holds only what was typed since it was emptied, and
+/// that can be marks whose letter the document holds: they are counted in
+/// the document there too. Two Tamil signs typed after a Latin letter go
+/// with the letter, as one cluster and no more; a zero width non-joiner
+/// and a virama typed after KA are two code points of its cluster, and KA
+/// stays.
+#[test]
+fn a_deletion_of_typed_marks_is_counted_with_the_letter_the_document_holds() {
+    let mut app = start_on(paragraphs(&["ba"]), Os::Windows, false);
+    focus(&mut app);
+    keys(&mut app, &["end"]);
+    sink_text(&mut app, "\u{bbf}\u{bbe}");
+    see(&mut app, &doc("ba\u{bbf}\u{bbe}"));
+    sink_text(&mut app, "");
+    see(&mut app, &doc("b"));
+    see(&mut app, "Sel 2-2");
+
+    let mut app = start_on(paragraphs(&["x\u{915}"]), Os::Windows, false);
+    focus(&mut app);
+    keys(&mut app, &["end"]);
+    sink_text(&mut app, "\u{200c}\u{94d}");
+    see(&mut app, &doc("x\u{915}\u{200c}\u{94d}"));
+    sink_text(&mut app, "");
+    see(&mut app, &doc("x\u{915}"));
+    see(&mut app, "Sel 3-3");
+}
+
+/// UIKit says which range it deletes before the text without it.
+#[test]
+fn on_ios_an_announced_deletion_takes_the_range_of_a_malayalam_conjunct() {
+    let mut app = start_on(paragraphs(&["aക്ക"]), Os::Ios, true);
+    focus(&mut app);
+    keys(&mut app, &["right", "right"]);
+    see(&mut app, "Sel 5-5");
+    sink_delete(&mut app, 3, 4, "aക്");
+    see(&mut app, &doc("aക്"));
+    see(&mut app, "Sel 4-4");
+    sink_delete(&mut app, 1, 3, "a");
+    see(&mut app, &doc("a"));
+    see(&mut app, "Sel 2-2");
+}
+
+/// On iOS the sink holds the last `SINK_CONTEXT` bytes before the caret,
+/// and at the end of a longer line it can start inside a cluster: here
+/// with two Thai marks whose dotted circle is before it. A held Delete
+/// that reaches them takes both, as UIKit says with their range. Counted
+/// in the document's text that is one Backspace, which takes the circle
+/// with its marks and no more.
+#[test]
+fn on_ios_an_announced_deletion_is_counted_in_the_document_the_sink_starts_inside() {
+    let line = format!("x\u{25cc}\u{e34}\u{e49}{}", "a".repeat(122));
+    let mut app = start_on(paragraphs(&[&line]), Os::Ios, true);
+    focus(&mut app);
+    keys(&mut app, &["end"]);
+    see(&mut app, "Sel 127-127");
+    let held = line[4..].to_owned();
+    assert_eq!(sink(&app).as_deref(), Some(held.as_str()));
+    // The word, which leaves the platform its two marks.
+    sink_delete(&mut app, 2, 124, "\u{e34}\u{e49}");
+    see(&mut app, &doc("x\u{25cc}\u{e34}\u{e49}"));
+    see(&mut app, "Sel 5-5");
+    assert_eq!(sink(&app).as_deref(), Some(held.as_str()));
+    sink_delete(&mut app, 0, 2, "");
+    see(&mut app, &doc("x"));
+    see(&mut app, "Sel 2-2");
+}
+
+/// A Backspace key, on every platform.
+#[test]
+fn a_backspace_key_takes_a_tamil_vowel_sign_on_every_platform() {
+    for os in [
+        Os::Ios,
+        Os::Android,
+        Os::MacOs,
+        Os::Windows,
+        Os::Linux,
+        Os::Web,
+    ] {
+        let mut app = start_on(paragraphs(&["aகி"]), os, matches!(os, Os::Ios | Os::MacOs));
+        focus(&mut app);
+        keys(&mut app, &["right", "right"]);
+        see(&mut app, "Sel 4-4");
+        keys(&mut app, &["backspace"]);
+        see(&mut app, &doc("aக"));
+        see(&mut app, "Sel 3-3");
+    }
 }
 
 /// On iOS each caret move sets the sink to the text before the caret. A
@@ -700,6 +1058,50 @@ fn on_ios_a_commit_after_two_caret_moves_goes_in_whole() {
     compose(&mut app, false, "");
     see(&mut app, &doc("你好你"));
     see(&mut app, "Sel 3-3");
+}
+
+#[test]
+fn on_macos_retyping_a_deleted_candidate_commits_the_whole_word() {
+    let mut app = start_on(paragraphs(&[""]), Os::MacOs, true);
+    focus(&mut app);
+    sink_text(&mut app, "阿斯顿");
+    keys(&mut app, &["backspace", "backspace", "backspace"]);
+    see(&mut app, &tree("doc(paragraph)"));
+
+    composition_event(&mut app, true, "a's'd", Some(0));
+    sink_text(&mut app, "阿斯顿");
+    compose(&mut app, false, "");
+    see(&mut app, &doc("阿斯顿"));
+}
+
+#[test]
+fn on_macos_composition_after_a_pending_clear_keeps_the_native_prefix_out_of_the_doc() {
+    let mut app = start_on(paragraphs(&[""]), Os::MacOs, true);
+    focus(&mut app);
+    sink_text(&mut app, "😀");
+    keys(&mut app, &["backspace"]);
+    see(&mut app, &tree("doc(paragraph)"));
+
+    composition_event(&mut app, true, "ni", Some(2));
+    sink_text(&mut app, "😀你");
+    compose(&mut app, false, "");
+    see(&mut app, &doc("你"));
+}
+
+#[test]
+fn on_macos_a_partial_commit_does_not_restore_a_deleted_prefix() {
+    let mut app = start_on(paragraphs(&[""]), Os::MacOs, true);
+    focus(&mut app);
+    sink_text(&mut app, "😀");
+    keys(&mut app, &["backspace"]);
+    see(&mut app, &tree("doc(paragraph)"));
+
+    composition_event(&mut app, true, "ni'hao'shi'jie", Some(2));
+    composition_event(&mut app, true, "shi'jie", Some(4));
+    sink_text(&mut app, "😀你好shi'jie");
+    sink_text(&mut app, "😀你好世界");
+    compose(&mut app, false, "");
+    see(&mut app, &doc("你好世界"));
 }
 
 /// On macOS the sink holds the end of the text before the caret, 8 bytes
@@ -771,6 +1173,38 @@ fn on_macos_typing_after_a_caret_the_app_placed_follows_the_caret() {
     see(&mut app, "Sel 8-8");
     app.type_text("id:editor", "Z").unwrap();
     see(&mut app, &doc("Cloud协作Z"));
+    see(&mut app, "Sel 9-9");
+}
+
+/// On macOS a collaborator's edit before the caret sets the sink to the new
+/// text before it ("one "), and AppKit may type the next keys into the text
+/// it held before ("") without taking that value. Each key's caret comes a
+/// turn before its text and reads as a move back in the value set ("t|" is
+/// offset 1, inside "one "): it waits for the text, which types the key at
+/// the editor's caret. Followed at once, the caret would step back into
+/// "one" and the rest of the keys would land there ("onwo e tThe", #6450).
+#[test]
+fn on_macos_typing_after_a_remote_edit_before_the_caret_stays_at_the_caret() {
+    let made = session(paragraphs(&["The"]));
+    let app_session = made.clone();
+    let mut app = start_session(move || made.clone(), Os::MacOs, true, Idiom::Desktop);
+    focus(&mut app);
+    see(&mut app, "Sel 1-1");
+    assert_eq!(sink(&app).as_deref(), Some(""));
+    // A collaborator inserts "one " at the caret.
+    let state = app_session.state();
+    let mut tr = state.tr();
+    tr.insert_text("one ", None, None);
+    tr.set_origin(TransactionOrigin::Remote("peer".into()));
+    app_session.dispatch(tr).unwrap();
+    see(&mut app, &doc("one The"));
+    see(&mut app, "Sel 5-5");
+    // AppKit keeps typing into the text it held, reporting each key's caret
+    // a turn before its text.
+    for (i, typed) in ["t", "tw", "two", "two "].iter().enumerate() {
+        sink_caret_then_later_text(&mut app, i as u32 + 1, typed);
+    }
+    see(&mut app, &doc("one two The"));
     see(&mut app, "Sel 9-9");
 }
 
@@ -1909,6 +2343,28 @@ fn on_ios_a_deletion_away_from_the_caret_is_made_at_it() {
     assert_eq!(sink(&app).as_deref(), Some("hell"));
 }
 
+/// Away from the editor's caret too, a deletion is as many Backspaces as
+/// would take it, made at the caret: a Tamil vowel sign is one, which
+/// takes the sign before the caret, and a letter with its sign two.
+#[test]
+fn on_ios_a_deletion_away_from_the_caret_is_as_many_keys_in_a_tamil_cluster() {
+    let mut app = start_on(paragraphs(&["கிகி"]), Os::Ios, true);
+    focus(&mut app);
+    keys(&mut app, &["right", "right"]);
+    see(&mut app, "Sel 5-5");
+    sink_delete(&mut app, 1, 2, "ககி");
+    see(&mut app, &doc("கிக"));
+    see(&mut app, "Sel 4-4");
+    assert_eq!(sink(&app).as_deref(), Some("கிக"));
+
+    let mut app = start_on(paragraphs(&["கிகி"]), Os::Ios, true);
+    focus(&mut app);
+    keys(&mut app, &["right", "right"]);
+    sink_delete(&mut app, 0, 2, "கி");
+    see(&mut app, &doc("கி"));
+    see(&mut app, "Sel 3-3");
+}
+
 /// A held Delete as UIKit reports it, a character then a word at a time,
 /// each with its range: Backspaces at the caret, the sink left as the
 /// platform holds it (setting it would end the repeat).
@@ -2041,4 +2497,110 @@ fn set_doc_json_empties_the_sink() {
     app.type_text("id:editor", "second message").unwrap();
     see(&mut app, &doc("second message"));
     assert_eq!(sink(&app).as_deref(), Some("second message"));
+}
+
+/// Plugin that submits on plain hardware Enter, as chat composers do.
+struct SubmitOnEnter(Signal<u64>);
+
+impl nsh_base::rich_editor::state::PluginSpec for SubmitOnEnter {
+    fn key(&self) -> nsh_base::rich_editor::state::PluginKey {
+        nsh_base::rich_editor::state::PluginKey::new("test-submit-on-enter")
+    }
+
+    fn handle_key_down(
+        &self,
+        _state: &EditorState,
+        event: &nsh_base::rich_editor::state::KeyEvent,
+        _dispatch: &mut dyn FnMut(nsh_base::rich_editor::state::Transaction),
+    ) -> bool {
+        let plain = !(event.mod_key || event.ctrl || event.alt || event.meta || event.shift);
+        if event.key == "Enter" && plain {
+            self.0.update(|n| *n += 1);
+            return true;
+        }
+        false
+    }
+}
+
+/// A composer-like editor whose `draft` signal is updated in `on_change`
+/// and submitted (then cleared via `set_doc_json`) when `SubmitOnEnter`
+/// fires.
+#[component]
+fn CoalescedSubmitHarness() -> impl IntoElement {
+    let r = component_ref::<nsh_base::rich_editor::view::RichEditor>();
+    let draft = signal(String::new());
+    let sent = signal(String::new());
+    let returned = signal(0_u64);
+
+    let schema = schema();
+    let mut plugins: Vec<nsh_base::rich_editor::state::Plugin> =
+        vec![Arc::new(SubmitOnEnter(returned))];
+    plugins.extend(starter::plugins(&schema));
+    let state =
+        EditorState::create(EditorStateConfig::new(schema).plugins(plugins)).expect("editor state");
+    let session = EditorSession::new(state, NodeViews::new());
+
+    effect(move || {
+        if returned.get() > 0 {
+            let text = draft.get_untracked();
+            sent.set(text);
+            draft.set(String::new());
+            if let Some(api) = r.api::<nsh_base::rich_editor::view::RichEditorApi>() {
+                let _ = api.set_doc_json(paragraphs(&[""]));
+            }
+        }
+    });
+
+    let read = session.clone();
+    view()
+        .child(
+            view().test_id("editor").w(px(600.0)).h(px(200.0)).child(
+                rich_editor()
+                    .editor(session)
+                    .size_full()
+                    .auto_focus(true)
+                    .component_ref(&r)
+                    .on_change(move |_: &_| {
+                        draft.set(doc_text(read.state().doc()));
+                    }),
+            ),
+        )
+        .child(text(move || format!("Draft {:?}", draft.get())))
+        .child(text(move || format!("Sent {:?}", sent.get())))
+        .child(text("Ready"))
+}
+
+/// Typing characters and pressing Enter in a single coalesced burst must
+/// emit `on_change` before the Enter plugin runs so trailing characters are
+/// not lost (#5900).
+#[test]
+fn coalesced_typing_before_enter_updates_on_change_before_submit() {
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<CoalescedSubmitHarness>());
+    config.environment.os = Os::MacOs;
+    config.viewport = Size::new(px(800.0), px(600.0));
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:Ready").unwrap();
+
+    // Let the prefix settle, then type the trailing characters and Enter in one burst.
+    app.type_text("id:editor", "Remove this stri").unwrap();
+    see(&mut app, "Draft \"Remove this stri\"");
+    app.press_keys(&["n", "g", "enter"]).unwrap();
+    see(&mut app, "Sent \"Remove this string\"");
+    see(&mut app, "Draft \"\"");
+
+    // Full message + Enter in one coalesced burst.
+    app.press_keys(&["h", "e", "l", "l", "o", "enter"]).unwrap();
+    see(&mut app, "Sent \"hello\"");
+    see(&mut app, "Draft \"\"");
+
+    // Backspace coalesced with typing and Enter.
+    app.press_keys(&["t", "e", "s", "x", "backspace", "t", "enter"])
+        .unwrap();
+    see(&mut app, "Sent \"test\"");
+    see(&mut app, "Draft \"\"");
+
+    // Immediate follow-up burst right after submit cleared the doc.
+    app.press_keys(&["n", "e", "x", "t", "enter"]).unwrap();
+    see(&mut app, "Sent \"next\"");
+    see(&mut app, "Draft \"\"");
 }

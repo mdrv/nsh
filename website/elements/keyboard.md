@@ -222,6 +222,8 @@ shortcuts use `on_key` / `on_key_with`; text editing uses `Input`, and terminal 
 | `repeat` | An auto-repeat of a held key. |
 | `defaultPrevented` | The mounted `captureKeys` policy decided this transition: the platform runs no native default and types no text. It is this transition's decision, observable as the DOM's `defaultPrevented` is, not a veto a listener casts. |
 | `timestamp` | When the key went down or came up, in milliseconds since an arbitrary origin: the time the platform recorded, not when the listener ran. `up.timestamp - down.timestamp` is how long the key was held, however late the events reach JS. A busy device can still tell a tap from a hold, such as a remote's OK held for options. It uses the clock of the platform's touch events (a `TouchPoint`'s `timestamp`). Terminals, GPUI and synthetic input record no time: there it is when the host received the key, so a delay before that stays in it. |
+| `cancelled` | Whether the platform cancelled this key release rather than ending the press normally (for example Android's `FLAG_CANCELED` when a system gesture or long-press took over the key, or `onBackCancelled`, while the window stayed active). Always `false` on `onKeyDown` and on platforms that do not report cancelled key releases. When `cancelled` is `true`, clear held state and skip the release action (do not treat it as a completed tap or hold). |
+| `isComposing` | Whether an input method is composing when this transition happened (matching the W3C `KeyboardEvent.isComposing` flag). `false` when no composition is active. |
 
 On Linux, common media, volume and browser keys use UI Events names such as `"MediaPlayPause"`, `"AudioVolumeUp"` and
 `"BrowserBack"`.
@@ -236,6 +238,13 @@ another app's, the system's (on Android, the notification shade or a system dial
 such as a menu a long press opened. When `lifecycle()` leaves `"active"`, the view loses the focus (`onBlur`), or the
 app opens a menu or an alert while a key is held, treat the keys held as released, and end what a held key started,
 such as a long-press timer.
+
+Mobile systems can also cancel one key that is still down. iOS calls `pressesCancelled` when the system takes a press
+it had delivered (a gesture or an alert takes over), and Android marks a key up `FLAG_CANCELED` when the system
+claims a long press, most often Back. NSH treats both like a lost focus: it clears the held state and sends no
+`onKeyUp`, on every platform. Desktop platforms and the web cancel no single key; only losing the window's focus ends
+held keys there. To follow a cancelled back gesture on Android 14 and later, listen to
+[`BackHandler`](../modules/nsh-mobile.md#backhandler)'s `"progress"` event: its `"cancel"` phase is the cancellation.
 
 The same typed props apply to host elements such as `Scroll`, `List` and `Overlay`. A listener or capture rule on
 one of these ancestors follows the focused descendant's logical ancestry, including children rendered in overlays.
@@ -268,7 +277,7 @@ before any default, so a dead key or an input method composes there as if the in
 types characters (`å`, and the U.S. layout's dead keys such as Option+E), so it moves with them. Space, which activates
 the focused button, and other keys are not captured, and `defaultPrevented` is set on the moved key. A chat screen puts it on the view holding a
 `selectable` transcript and the message `Input`, rather than focusing the input from `onKeyDown`, which runs after
-the platform already handled the key. Linux and macOS implement it today; other platforms treat it as `"none"`
+the platform already handled the key. Linux, macOS and Windows implement it today; other platforms treat it as `"none"`
 until they do.
 Inside the top overlay that closes on Escape (a `Popover`, a `Sheet`), a focused view whose rule, or an enabled
 ancestor's within that overlay, captures `escape` takes Escape before the overlay does: an editor in a popover
@@ -293,6 +302,22 @@ function Pad() {
 }
 ```
 
+### Input methods on custom views
+
+A focusable view that listens with `onTextInput` (`{ text }`; Rust `.on_text_input(..)`) takes text from an input method
+while it holds the keyboard focus. The backend activates its input context, places the candidate window at the view's
+top left where the platform supports positioning, delivers committed text — or characters a key types directly — as
+`onTextInput`, and reports the composition's start, changes and end (including cancellation on blur, view removal, or
+handler removal) as `onCompositionChange`, matching a focused `Input`. While composing, raw keys stay with the input
+method and do not reach `onKeyDown` or app keymap bindings. Without an `onTextInput` listener, a focusable view opens
+no composition, so stray typing stays inert.
+
+```tsx
+<View focusable onTextInput={(e) => jumpTo(e.text)} onKeyDown={(e) => move(e.key)}>
+  <Text>Type a name</Text>
+</View>
+```
+
 The Rust API is also exercised by the Linux-desktop headless driver; Rust UI sets can expose app-specific
 components and events to TSX. Input sources differ: a terminal that reports only strokes (legacy terminals) sends
 no synthetic releases, repeats or codes; a terminal speaking the kitty keyboard protocol reports releases and
@@ -303,7 +328,8 @@ DOM name) and `code` only from a real scan code, so a synthetic `adb shell input
 A `focusable` view takes the hardware keyboard's focus; Tab and Shift+Tab move between the stops and go to the
 embedding Android host at the first and last one, and while no view has the focus the first arrow key moves it to the
 first stop on screen. A `keymap` binding on that arrow keeps the key for the app, as does a `captureKeys` rule of a
-view that hears it. See `docs/dev/tooling.md` and each platform's development page
+view that hears it. On a page with nothing to focus the arrows scroll it, as do Space, Page Up, Page Down, Home and
+End. See `docs/dev/tooling.md` and each platform's development page
 for what its source reports.
 
 On iOS, a hardware keyboard reports `UIKey.characters` as `key` (its case and layout kept) and maps

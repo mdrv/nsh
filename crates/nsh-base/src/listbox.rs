@@ -8,20 +8,20 @@
 //! So the unstyled state machine is here:
 //!
 //! - **The model** (pure, tested on its own): the rows the items show for
-//!   a query ([`Shown`]: a case-insensitive substring of the titles, in
-//!   their order; adjacent items of one `group` form a section under a
-//!   header, and a section with no match goes), the moves of the highlight
-//!   between the enabled items ([`Shown::step`]: around the ends, by a
-//!   page, to the first or the last), typeahead ([`Typeahead`],
-//!   [`Shown::find_typed`]: the next enabled item whose title starts with
-//!   what was typed in the last second) and where the highlight goes when
-//!   the items change ([`Shown::follow`]).
-//! - **Its cost**: what every query needs of the items (their titles in
-//!   lower case, their sections, their rows' keys hashed) is made once per
-//!   change of the items ([`Index`]); a query that holds the last one (a
-//!   character typed) searches only its matches; a row's item and the
-//!   highlight's moves are looked up by bisection; a move of the highlight
-//!   notifies the two rows it leaves and reaches
+//!   a query ([`Shown`]: a case-insensitive substring of the titles or
+//!   keywords, in their order; adjacent items of one `group` form a
+//!   section under a header, and a section with no match goes), the moves
+//!   of the highlight between the enabled items ([`Shown::step`]: around
+//!   the ends, by a page, to the first or the last), typeahead
+//!   ([`Typeahead`], [`Shown::find_typed`]: the next enabled item whose
+//!   title starts with what was typed in the last second) and where the
+//!   highlight goes when the items change ([`Shown::follow`]).
+//! - **Its cost**: what every query needs of the items (their titles and
+//!   keywords in lower case, their sections, their rows' keys hashed) is
+//!   made once per change of the items ([`Index`]); a query that holds the
+//!   last one (a character typed) searches only its matches; a row's item
+//!   and the highlight's moves are looked up by bisection; a move of the
+//!   highlight notifies the two rows it leaves and reaches
 //!   ([`Listbox::is_highlighted`]).
 //! - **[`Listbox`]**: that state in signals, the keys bound while the list
 //!   is open ([`Listbox::bind_keys`]), revealing the highlighted row once
@@ -56,6 +56,8 @@
 //! combobox of several values toggles the item and stays open.
 
 use std::{
+    cmp::Reverse,
+    collections::BinaryHeap,
     hash::{Hash, Hasher},
     rc::Rc,
     time::Duration,
@@ -69,6 +71,7 @@ use nsh_core::{
     time::{Instant, now},
 };
 use rustc_hash::FxHasher;
+use unicode_width::UnicodeWidthStr;
 
 use crate::{
     popup::{self, DropdownFrame, OpenChangeReason, Presence},
@@ -106,7 +109,9 @@ pub(crate) enum Row {
 /// hashes no key.
 #[derive(Debug)]
 struct Index {
-    /// The titles in lower case, as queries and typeahead match them.
+    /// Each item's title, then each of its keywords on a line of its own,
+    /// in lower case: what queries match (a query is one line, so it never
+    /// spans two of them) and typeahead (which starts on the title).
     folded: Box<[Box<str>]>,
     /// The first item of each item's section (adjacent items of one
     /// `group`).
@@ -128,11 +133,19 @@ impl Index {
                 start
             })
             .collect();
+        let folded = items
+            .iter()
+            .map(|item| {
+                let mut text = crate::fold::fold(&item.title);
+                for keyword in &item.keywords {
+                    text.push('\n');
+                    crate::fold::push(&mut text, keyword);
+                }
+                text.into_boxed_str()
+            })
+            .collect();
         Self {
-            folded: items
-                .iter()
-                .map(|i| i.title.to_lowercase().into())
-                .collect(),
+            folded,
             section,
             keys: items.iter().map(|i| hash(&(1u8, &i.value))).collect(),
         }
@@ -156,7 +169,7 @@ fn hash(value: &impl Hash) -> u64 {
     h.finish()
 }
 
-/// The items whose folded title holds `query` (folded; every item for an
+/// The items whose folded text holds `query` (folded; every item for an
 /// empty one), in their order: among `among` when given (the matches of a
 /// query this one holds, which hold all of its matches).
 fn matching(index: &Index, query: &str, among: Option<&[u32]>) -> Vec<u32> {
@@ -179,10 +192,11 @@ struct Narrow {
 /// look up in them.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Shown {
-    /// The rows: the items whose title holds the query, ignoring case
-    /// (every item for an empty one), in their order; a header before the
-    /// first shown item of each section (adjacent items of the same
-    /// `group`), none for a section with no item shown or no group.
+    /// The rows: the items whose title or a keyword holds the query,
+    /// ignoring case (every item for an empty one), in their order; a
+    /// header before the first shown item of each section (adjacent items
+    /// of the same `group`), none for a section with no item shown or no
+    /// group.
     pub(crate) rows: Vec<Row>,
     /// The items shown, `(row, item)`, in order (both increase).
     items: Vec<(u32, u32)>,
@@ -236,7 +250,7 @@ impl Shown {
         Self::new(
             items,
             &index,
-            &matching(&index, &query.to_lowercase(), None),
+            &matching(&index, &crate::fold::fold(query), None),
         )
     }
 
@@ -309,10 +323,12 @@ pub(crate) fn step_among(order: &[(u32, u32)], at: Option<u32>, by: Move) -> Opt
         }
         (Move::Previous, Some(_)) => before.checked_sub(1).unwrap_or(last),
         (Move::PageDown(n), Some(_)) => {
-            let from = if on { before } else { before.saturating_sub(1) };
-            (from + n.max(1)).min(last)
+            // Off an item, the one before its place is one move back, so
+            // one fewer is left to go (none before the first: `before` is 0).
+            let moves = if on { n.max(1) } else { n.max(1) - 1 };
+            (before + moves).min(last)
         }
-        (Move::PageUp(n), Some(_)) => before.min(last).saturating_sub(n.max(1)),
+        (Move::PageUp(n), Some(_)) => before.saturating_sub(n.max(1)),
     };
     Some(order[k].1 as usize)
 }
@@ -389,7 +405,8 @@ impl Typeahead {
             return &self.typed;
         }
         self.at = Some(at);
-        self.typed.extend(c.to_lowercase());
+        self.typed
+            .extend(crate::fold::chars(c.encode_utf8(&mut [0; 4])));
         &self.typed
     }
 
@@ -521,16 +538,21 @@ fn query_of(props: Query, own: Signal<String>) -> String {
 }
 
 impl Listbox {
-    pub(crate) fn new(items: Prop<Vec<SelectItem>>, searchable: Prop<bool>, query: Query) -> Self {
+    pub(crate) fn new(
+        items: Prop<Vec<SelectItem>>,
+        searchable: Prop<bool>,
+        filterable: Prop<bool>,
+        query: Query,
+    ) -> Self {
         let own_query = signal(String::new());
         let index = computed(move || Indexed(Rc::new(items.with(|items| Index::new(items)))));
         let narrow = stored(None::<Narrow>);
         let shown = computed(move || {
             let index = index.get().0;
-            // Without a search field nothing filters: neither what the
-            // field held nor the app's query (as `Command`'s).
-            let query = match searchable.get() {
-                true => query_of(query, own_query).to_lowercase(),
+            // Without a search field or with filtering off, nothing filters:
+            // neither what the field held nor the app's query (as `Command`'s).
+            let query = match searchable.get() && filterable.get() {
+                true => crate::fold::fold(&query_of(query, own_query)),
                 false => String::new(),
             };
             items.with(|items| {
@@ -575,22 +597,33 @@ impl Listbox {
             listbox: element_ref(),
         };
         // Other items (or rows): the highlight follows its value while it
-        // is shown and enabled, else goes to the first enabled item.
+        // is shown and enabled, else goes to the first enabled item. With
+        // no highlight it stays none (a press opened the list, the pointer
+        // left its row), unless no item was enabled before: items that
+        // come to a list with none (a query that matched nothing until the
+        // app's search answered) highlight the first.
+        let was_empty = stored(None::<bool>);
         effect(move || {
             lb.items.with(|_| ());
             lb.shown.with(|_| ());
             untracked(|| {
-                let Some(value) = lb.highlighted.get() else {
+                let empty = lb.shown.with(|shown| shown.enabled.is_empty());
+                let value = lb.highlighted.get();
+                let was = was_empty.replace(Some(empty));
+                if value.is_none() && was != Some(true) {
                     return;
-                };
+                }
                 let next = lb.items.with(|items| {
                     lb.shown.with(|shown| {
+                        let Some(value) = &value else {
+                            return shown.step(None, Move::First);
+                        };
                         let here = lb
                             .highlight
                             .get_untracked()
                             .filter(|&i| shown.is_enabled(i))
-                            .filter(|&i| items[i].value == value);
-                        here.or_else(|| shown.follow(items, &value))
+                            .filter(|&i| items[i].value == *value);
+                        here.or_else(|| shown.follow(items, value))
                     })
                 });
                 if next != lb.highlight.get_untracked() {
@@ -994,7 +1027,21 @@ impl Listbox {
 /// changing (the list opening or closing, the focus moving) ends the
 /// string, as the components then start typeahead again.
 pub(crate) fn bind_typeahead(active: impl Fn() -> bool + 'static, typed: Rc<dyn Fn(char)>) {
+    bind_typeahead_when(active, || When::NotEditing, typed);
+}
+
+/// [`bind_typeahead`] taking the characters (and Space while a string is
+/// being typed) as `when` says: [`When::Always`] while a text input
+/// outside the list keeps editing under a list that takes its keys (a
+/// menu the pointer opened over a field), [`When::NotEditing`] otherwise.
+/// What `when` reads changing binds them again, with the string kept.
+pub(crate) fn bind_typeahead_when(
+    active: impl Fn() -> bool + 'static,
+    when: impl Fn() -> When + 'static,
+    typed: Rc<dyn Fn(char)>,
+) {
     let active = Rc::new(active);
+    let when = computed(when);
     let typing = signal(false);
     let pause = stored(None::<Spawned<()>>);
     {
@@ -1032,6 +1079,7 @@ pub(crate) fn bind_typeahead(active: impl Fn() -> bool + 'static, typed: Rc<dyn 
             let took = took.clone();
             on_key_char(
                 KeyOptions {
+                    when: when.get(),
                     repeat: false,
                     ..Default::default()
                 },
@@ -1051,7 +1099,7 @@ pub(crate) fn bind_typeahead(active: impl Fn() -> bool + 'static, typed: Rc<dyn 
         on_key_with(
             "space",
             KeyOptions {
-                when: When::NotEditing,
+                when: when.get(),
                 repeat: false,
                 // Over the focused control's press (a trigger's, an
                 // item's) and over the Space the components bind
@@ -1112,6 +1160,9 @@ pub(crate) struct Parts {
     pub(crate) render_item: Prop<Option<Renderer<SelectEntry>>>,
     pub(crate) render_group: Prop<Option<Renderer<SelectGroup>>>,
     pub(crate) empty: Prop<Option<Slot>>,
+    /// A search is under way: `empty` waits and the listbox is busy for
+    /// screen readers (`Combobox`'s `loading`).
+    pub(crate) loading: Prop<bool>,
     /// The content below the rows, in a part of its own (`Combobox`'s
     /// `footer`); none for `Select`.
     pub(crate) footer: Option<Footer>,
@@ -1161,6 +1212,8 @@ pub(crate) struct Hooks {
     /// The desktops: it closed and starts to go; where the keyboard focus
     /// goes from the popup it is given ([`Presence::back`]).
     pub(crate) back: Rc<dyn Fn(ElementRef)>,
+    /// As a popup: the popup was placed (`Overlay::on_position`).
+    pub(crate) position: Rc<dyn Fn(&OverlayPosition)>,
 }
 
 /// The list while it is open, in its component's dropdown
@@ -1188,23 +1241,27 @@ pub(crate) fn present(
             })
         },
         back: hooks.back.clone(),
+        position: Some(hooks.position.clone()),
     };
     popup::dropdown(
         anchor,
         width,
-        // As wide as the trigger (`gpui-component`'s default
-        // `menu_width`); the app's popup style may set another.
-        false,
         parts.cover,
         frame,
         presence,
-        Rc::new(move |sheet| content(lb, sheet, parts, hooks.clone())),
+        Rc::new(move |sheet| content(lb, width, sheet, parts, hooks.clone())),
     )
 }
 
 /// What the popup or sheet holds: the search field, the rows, the `empty`
-/// slot while no item shows, and the footer.
-fn content(lb: Listbox, sheet: bool, parts: Parts, hooks: Hooks) -> Vec<AnyElement> {
+/// slot while no item shows, and the footer. `width` is the trigger's.
+fn content(
+    lb: Listbox,
+    width: Signal<Option<Points>>,
+    sheet: bool,
+    parts: Parts,
+    hooks: Hooks,
+) -> Vec<AnyElement> {
     let query_changed = hooks.query_changed.clone();
     let field = parts.search;
     let search = when(
@@ -1228,6 +1285,8 @@ fn content(lb: Listbox, sheet: bool, parts: Parts, hooks: Hooks) -> Vec<AnyEleme
                 // The desktops type into it at once; a touch screen's
                 // keyboard comes when the user asks.
                 .auto_focus(!sheet)
+                // A filter matches what is typed, as in a combobox.
+                .auto_correct(false)
                 .app_class(field.class)
                 .inline_style(move || field.style.get())
                 .on_change(move |text: &str| {
@@ -1266,6 +1325,10 @@ fn content(lb: Listbox, sheet: bool, parts: Parts, hooks: Hooks) -> Vec<AnyEleme
     let list = scroll()
         .role(AccessibilityRole::Listbox)
         .element_ref(&lb.listbox)
+        .accessibility_state(move || AccessibilityState {
+            busy: parts.loading.get(),
+            ..AccessibilityState::default()
+        })
         .flex_shrink(1.0)
         .min_h(px(0.0))
         // An option acts on the first tap while the software keyboard is
@@ -1276,9 +1339,26 @@ fn content(lb: Listbox, sheet: bool, parts: Parts, hooks: Hooks) -> Vec<AnyEleme
         .app_class(parts.list_class)
         .inline_style(parts.list_style)
         .child(rows);
+    // A popup fits its items, not what else it holds: what `empty` and the
+    // footer say often follows the query (`Create "…"`), and the popup would
+    // change its width under the user's typing. They are as wide as the
+    // popup's inside, which a margin as wide takes back from what they ask
+    // of it.
+    let fitted = !is_terminal() && !sheet;
+    let inside = signal(None::<Points>);
+    let given = move || inside.get().or(width.get()).unwrap_or_default();
+    // While a search is under way no item showing is no answer yet, not
+    // no match.
     let empty = when(
-        move || lb.shown.with(|s| s.rows.is_empty()),
-        move || parts.empty.place(|e| e),
+        move || lb.shown.with(|s| s.rows.is_empty()) && !parts.loading.get(),
+        move || {
+            parts.empty.place(move |e| match fitted {
+                true => e
+                    .w(move || Length::from(given()))
+                    .me(move || Length::from(-given())),
+                false => e,
+            })
+        },
     );
     // A terminal draws a rule under the field, as `Command` does: its
     // border is no Cell there, and the query would run into the first row.
@@ -1286,12 +1366,14 @@ fn content(lb: Listbox, sheet: bool, parts: Parts, hooks: Hooks) -> Vec<AnyEleme
         move || field.is_some() && lb.searchable.get() && crate::terminal::is_terminal(),
         crate::terminal::rule_line,
     );
+    let sizer = fitted.then(|| sizer(lb, width, inside, parts));
     let mut content = vec![
         search.into_element(),
         rule.into_element(),
         list.into_element(),
         empty.into_element(),
     ];
+    content.extend(sizer);
     if let Some(footer) = parts.footer {
         let part = when(
             move || footer.content.with(Option::is_some),
@@ -1302,9 +1384,159 @@ fn content(lb: Listbox, sheet: bool, parts: Parts, hooks: Hooks) -> Vec<AnyEleme
                     .child(footer.content.place(|c| c))
             },
         );
-        content.push(part.into_element());
+        content.push(match fitted {
+            true => view()
+                .w(move || Length::from(given()))
+                .me(move || Length::from(-given()))
+                .child(part)
+                .into_element(),
+            false => part.into_element(),
+        });
     }
     content
+}
+
+/// What `renderItem` draws of `entry`, under a key of its own for `place`.
+/// In the row's content box: it fills the row and shrinks to it, so the
+/// app's `min-w-0` / `flex-1` / a clamped text hold.
+fn drawn_item(parts: Parts, place: &'static str, entry: Memo<Option<SelectEntry>>) -> AnyElement {
+    dynamic(move || {
+        let render = parts.render_item.get()?;
+        let entry = entry.get()?;
+        Some(
+            render
+                .render(format!("{place}:{}", entry.index), entry)
+                .flex_auto(),
+        )
+    })
+}
+
+/// What `renderGroup` draws of a section's title and its first item, under
+/// a key of its own for `place`. In the header's box, as a child of its
+/// own: it fills and shrinks to the header (a view's default is
+/// `shrink-0`).
+fn drawn_group(
+    parts: Parts,
+    place: &'static str,
+    group: Memo<Option<(SharedString, usize)>>,
+) -> AnyElement {
+    dynamic(move || {
+        let render = parts.render_group.get()?;
+        let (title, first) = group.get()?;
+        Some(
+            render
+                .render(format!("{place}:{first}"), SelectGroup { title })
+                .flex_auto(),
+        )
+    })
+}
+
+/// How many of the longest titles [`widest`] measures.
+const MEASURED: usize = 8;
+
+/// Which of `titles` is the widest: the longest few by columns (a CJK
+/// character is two), measured. A list of thousands shapes no more text
+/// than that.
+fn widest<'a>(titles: impl Iterator<Item = (usize, &'a str)>) -> Option<usize> {
+    let mut longest = BinaryHeap::with_capacity(MEASURED + 1);
+    for (at, title) in titles {
+        longest.push(Reverse((title.width(), Reverse(at), title)));
+        if longest.len() > MEASURED {
+            longest.pop();
+        }
+    }
+    longest
+        .into_iter()
+        .map(|Reverse((_, Reverse(at), title))| (measure_text("", title), Reverse(at)))
+        .max_by(|a, b| a.0.0.total_cmp(&b.0.0).then(a.1.cmp(&b.1)))
+        .map(|(_, Reverse(at))| at)
+}
+
+/// What gives a popup its width: its rows are made as they come into view,
+/// so they tell none. Rows of no height, unseen and unheard, drawn as the
+/// item with the widest title and the header with the widest are. Of all
+/// the items rather than the ones the query leaves: the list keeps its
+/// width while the user types, as it does while they scroll.
+///
+/// It is at least as wide as the trigger (`width`) too. The popup has that
+/// as its minimum already, unless the app's style sets another (`min-w-32`,
+/// meant as one more floor): then this makes up for it, inside the popup's
+/// padding and border. `inside` is told how wide the popup's inside is.
+fn sizer(
+    lb: Listbox,
+    width: Signal<Option<Points>>,
+    inside: Signal<Option<Points>>,
+    parts: Parts,
+) -> AnyElement {
+    let floor = signal(Points::ZERO);
+    let entry = computed(move || {
+        lb.items.with(|items| {
+            let at = widest(items.iter().map(|i| &*i.title).enumerate())?;
+            Some(SelectEntry::of(&items[at], at))
+        })
+    });
+    let group = computed(move || {
+        lb.items.with(|items| {
+            let at = widest(items.iter().enumerate().filter_map(|(at, item)| {
+                let title = item.group.as_ref()?;
+                let first = at == 0 || items[at - 1].group.as_ref() != Some(title);
+                first.then_some((at, &**title))
+            }))?;
+            Some((items[at].group.clone()?, at))
+        })
+    });
+    let custom_item = computed(move || parts.render_item.with(Option::is_some));
+    let custom_group = computed(move || parts.render_group.with(Option::is_some));
+    let grouped = computed(move || group.with(Option::is_some));
+    view()
+        .flex_col()
+        .h(px(0.0))
+        .overflow_hidden()
+        .pointer_events(PointerEvents::None)
+        .accessible(false)
+        .accessibility_elements_hidden(true)
+        .self_stretch()
+        .on_layout(move |frame: &Bounds<Points>| {
+            inside.set(Some(frame.size.width));
+            let sides = frame.origin.x * 2.0;
+            let trigger = width.get_untracked().unwrap_or_default();
+            if frame.size.width + sides + px(0.5) < trigger {
+                floor.set(trigger - sides);
+            }
+        })
+        .child(view().w(move || Length::from(floor.get())))
+        .child(
+            view()
+                .flex_shrink(0.0)
+                .focusable(false)
+                .app_class(parts.item_class)
+                .inline_style(move || parts.item_style.get())
+                .child(dynamic(move || match custom_item.get() {
+                    true => drawn_item(parts, "sizer", entry),
+                    false => text(move || {
+                        entry.with(|e| e.as_ref().map(|e| e.title.clone()).unwrap_or_default())
+                    })
+                    .into_element(),
+                })),
+        )
+        .child(when(
+            move || grouped.get(),
+            move || {
+                view()
+                    .flex_shrink(0.0)
+                    .focusable(false)
+                    .app_class(parts.group_class)
+                    .inline_style(parts.group_style)
+                    .child(dynamic(move || match custom_group.get() {
+                        true => drawn_group(parts, "sizer", group),
+                        false => text(move || {
+                            group.with(|g| g.as_ref().map(|g| g.0.clone()).unwrap_or_default())
+                        })
+                        .into_element(),
+                    }))
+            },
+        ))
+        .into_element()
 }
 
 /// The row the list shows at `at`: a section's header or an item.
@@ -1338,18 +1570,7 @@ fn header_row(entry: Memo<Option<Row>>, parts: Parts) -> AnyElement {
         })
         .child(dynamic(move || {
             if custom.get() {
-                let content = dynamic(move || {
-                    let render = parts.render_group.get()?;
-                    let (title, first) = group.get()?;
-                    // In the header's box, as a child of its own: it fills and
-                    // shrinks to the header (a view's default is `shrink-0`).
-                    Some(
-                        render
-                            .render(format!("group:{first}"), SelectGroup { title })
-                            .flex_auto(),
-                    )
-                });
-                return content;
+                return drawn_group(parts, "group", group);
             }
             // A terminal's header reads apart from the rows under it:
             // bold, in the muted foreground.
@@ -1461,17 +1682,7 @@ fn item_row(lb: Listbox, entry: Memo<Option<Row>>, parts: Parts, hooks: Hooks) -
         })
         .child(dynamic(move || {
             if custom.get() {
-                return dynamic(move || {
-                    let render = parts.render_item.get()?;
-                    let entry = entry.get()?;
-                    // In the row's content box: it fills the row and shrinks to
-                    // it, so the app's `min-w-0` / `flex-1` / a clamped text hold.
-                    Some(
-                        render
-                            .render(format!("item:{}", entry.index), entry)
-                            .flex_auto(),
-                    )
-                });
+                return drawn_item(parts, "item", entry);
             }
             let title = text(move || {
                 item.with(|i| i.as_ref().map(|i| i.title.clone()).unwrap_or_default())
@@ -1527,11 +1738,26 @@ pub(crate) fn selected_titles(
     items: &[SelectItem],
     values: &[SharedString],
 ) -> Option<AccessibilityValue> {
-    let titles = values
-        .iter()
-        .filter_map(|v| items.iter().find(|i| i.value == *v))
-        .map(|i| i.title.as_str())
-        .collect::<Vec<_>>();
+    let titles: Vec<&str> = match values {
+        [] => return None,
+        [single] => items
+            .iter()
+            .find(|i| i.value == *single)
+            .map(|i| vec![i.title.as_str()])
+            .unwrap_or_default(),
+        many => {
+            let mut by_value =
+                rustc_hash::FxHashMap::with_capacity_and_hasher(items.len(), Default::default());
+            for item in items {
+                by_value
+                    .entry(item.value.as_str())
+                    .or_insert(item.title.as_str());
+            }
+            many.iter()
+                .filter_map(|v| by_value.get(v.as_str()).copied())
+                .collect()
+        }
+    };
     if titles.is_empty() {
         return None;
     }
@@ -1630,6 +1856,59 @@ mod tests {
     }
 
     #[test]
+    fn a_query_matches_keywords_as_well_as_titles_and_never_spans_them() {
+        let items = vec![
+            item("apple", "Apple")
+                .group("Fruits")
+                .keywords(["orchard", "Honeycrisp"]),
+            item("carrot", "Carrot")
+                .group("Vegetables")
+                .keywords(["root", "orange"]),
+            item("rice", "Rice").keywords(["grain"]),
+        ];
+        // Case-insensitive match against keywords; empty sections go.
+        assert_eq!(
+            rows(&items, "ROOT"),
+            [header("Vegetables", 1), Row::Item(1)]
+        );
+        assert_eq!(rows(&items, "honey"), [header("Fruits", 0), Row::Item(0)]);
+        // Matches across both title ("Carrot") and keywords ("orchard") keep
+        // item order.
+        assert_eq!(
+            rows(&items, "ar"),
+            [
+                header("Fruits", 0),
+                Row::Item(0),
+                header("Vegetables", 1),
+                Row::Item(1),
+            ]
+        );
+        // A query never spans a title and a keyword, or two keywords.
+        assert!(rows(&items, "carrot root").is_empty());
+        assert!(rows(&items, "root orange").is_empty());
+        // Narrowing stays exact when matching keywords.
+        let index = Index::new(&items);
+        let first = matching(&index, "r", None);
+        assert_eq!(
+            matching(&index, "root", Some(&first)),
+            matching(&index, "root", None)
+        );
+        assert_eq!(matching(&index, "root", Some(&first)), [1]);
+    }
+
+    #[test]
+    fn typeahead_starts_on_the_title_and_ignores_keywords() {
+        let items = vec![
+            item("apple", "Apple").keywords(["orchard"]),
+            item("carrot", "Carrot").keywords(["root", "orange"]),
+        ];
+        let (shown, index) = (Shown::of(&items, ""), Index::new(&items));
+        assert_eq!(shown.find_typed(&index.folded, None, "c"), Some(1));
+        assert_eq!(shown.find_typed(&index.folded, None, "ro"), None);
+        assert_eq!(shown.find_typed(&index.folded, None, "or"), None);
+    }
+
+    #[test]
     fn moves_skip_disabled_items_and_wrap_around() {
         let items = items();
         let shown = Shown::of(&items, "");
@@ -1667,6 +1946,40 @@ mod tests {
         // From the disabled banana: as from its place.
         assert_eq!(go(Some(1), Move::PageDown(1)), Some(2));
         assert_eq!(go(Some(1), Move::PageUp(1)), Some(0));
+    }
+
+    #[test]
+    fn a_page_up_from_a_disabled_last_item_counts_from_its_place() {
+        let items = vec![
+            item("a", "A"),
+            item("b", "B"),
+            item("c", "C"),
+            item("d", "D").disabled(true),
+        ];
+        let shown = Shown::of(&items, "");
+        let go = |from, by| shown.step(from, by);
+        // Enabled: 0, 1, 2. The disabled item stands after all of them, so
+        // a page of one is what Previous is: the item before its place.
+        assert_eq!(go(Some(3), Move::Previous), Some(2));
+        assert_eq!(go(Some(3), Move::PageUp(1)), Some(2));
+        assert_eq!(go(Some(3), Move::PageUp(2)), Some(1));
+        assert_eq!(go(Some(3), Move::PageUp(10)), Some(0));
+    }
+
+    #[test]
+    fn a_page_down_from_before_the_first_enabled_item_counts_from_its_place() {
+        // A disabled first item: the first enabled one is one move on, as
+        // Next goes to it.
+        let items = vec![
+            item("a", "A").disabled(true),
+            item("b", "B"),
+            item("c", "C"),
+            item("d", "D"),
+        ];
+        let shown = Shown::of(&items, "");
+        assert_eq!(shown.step(Some(0), Move::Next), Some(1));
+        assert_eq!(shown.step(Some(0), Move::PageDown(1)), Some(1));
+        assert_eq!(shown.step(Some(0), Move::PageDown(2)), Some(2));
     }
 
     #[test]
@@ -1757,6 +2070,34 @@ mod tests {
         assert_eq!(all.len(), shown.rows.len());
     }
 
+    #[test]
+    fn search_matches_the_turkish_i_letters_as_case_pairs() {
+        let items = vec![
+            item("izmir", "İzmir"),
+            item("isparta", "Isparta"),
+            item("ilik", "ılık"),
+            item("istanbul", "İstanbul"),
+        ];
+        let titles = |query: &str| {
+            Shown::of(&items, query)
+                .rows
+                .iter()
+                .filter_map(|row| match row {
+                    Row::Item(i) => Some(items[*i].title.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let all = vec!["İzmir", "Isparta", "ılık", "İstanbul"];
+        assert_eq!(titles("i"), all);
+        assert_eq!(titles("ı"), all);
+        assert_eq!(titles("is"), ["Isparta", "İstanbul"]);
+        assert_eq!(titles("İs"), ["Isparta", "İstanbul"]);
+        // Typeahead folds what is typed the same way.
+        let mut t = Typeahead::default();
+        assert_eq!(t.push('İ', Instant::now()), "i");
+    }
+
     /// `cargo test --release -p nsh-base --lib bench_select_search --
     /// --ignored --nocapture`: a query typed a character at a time into a
     /// list of 10 000 items, against folding every title per keystroke as
@@ -1815,5 +2156,58 @@ mod tests {
         assert_eq!(text(&["kiwi", "celery"]).as_deref(), Some("Celery"));
         assert_eq!(text(&[]), None);
         assert_eq!(text(&["kiwi"]), None);
+        // Duplicate item values keep the first matching item's title.
+        let mut dup = items;
+        dup.push(item("apple", "Second Apple"));
+        let values = ["rice", "apple"]
+            .into_iter()
+            .map(Into::into)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            selected_titles(&dup, &values).and_then(|v| v.text.map(|t| t.to_string())),
+            Some("Rice, Apple".to_owned())
+        );
+    }
+
+    /// `cargo test --release -p nsh-base --lib bench_selected_titles --
+    /// --ignored --nocapture`: resolving selected item titles across 1 000 to
+    /// 10 000 items for single- and multi-select.
+    #[test]
+    #[ignore]
+    fn bench_selected_titles() {
+        use std::{hint::black_box, time::Instant};
+
+        for (n_items, n_selected) in [
+            (1_000usize, 1usize),
+            (1_000, 50),
+            (1_000, 200),
+            (5_000, 200),
+            (10_000, 200),
+        ] {
+            let items: Vec<SelectItem> = (0..n_items)
+                .map(|i| SelectItem::new(format!("val-{i:05}"), format!("Item {i:05}")))
+                .collect();
+            let step = (n_items / n_selected).max(1);
+            let values: Vec<_> = (0..n_selected)
+                .map(|k| format!("val-{:05}", (k * step) % n_items).into())
+                .collect();
+
+            for _ in 0..3 {
+                black_box(selected_titles(&items, &values));
+            }
+            let mut times = Vec::new();
+            for _ in 0..31 {
+                let t0 = Instant::now();
+                let out = selected_titles(&items, &values);
+                times.push(t0.elapsed());
+                black_box(out);
+            }
+            times.sort();
+            let med = times[times.len() / 2];
+            println!(
+                "selected_titles ({n_items} items, {n_selected} selected): median {:.4}ms",
+                med.as_secs_f64() * 1000.0,
+            );
+        }
     }
 }

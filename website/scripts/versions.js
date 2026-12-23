@@ -1,6 +1,8 @@
 // Builds the site with every version of the documentation, as GPUI Kit's
 // does: the latest release at /, `main` (this checkout) at /versions/main and
-// each earlier release at /versions/<tag>, all into website/dist.
+// each earlier release at /versions/<tag>, all into website/dist. Every
+// release stays published, so its links keep working; the version menu lists
+// only main and the newest patch of each minor from v0.5 (`LISTED`).
 //
 // Every version is built with this checkout's site (layouts, components,
 // styles, the version menu); only what a release documents comes from its
@@ -23,7 +25,7 @@ import { createHash } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { fetchReleases, releasesDigest } from '../src/lib/releases.js';
+import { fetchAllReleases, releasesDigest } from '../src/lib/releases.js';
 
 const website = fileURLToPath(new URL('..', import.meta.url));
 const root = resolve(website, '..');
@@ -35,7 +37,8 @@ const showcases = process.env.SHOWCASES_DIR ?? resolve(root, '..', 'nsh-showcase
 const CONTENT = ['docs', 'elements', 'modules', 'zh-CN', 'demos'];
 /** The first release whose site this one can build. */
 const FIRST = [0, 2, 0];
-const MAX_RELEASES = 20;
+/** The first minor release the version menu lists. */
+const LISTED = [0, 5];
 
 function run(command, args, options = {}) {
   const result = spawnSync(command, args, { stdio: 'inherit', ...options });
@@ -49,7 +52,7 @@ function git(...args) {
   return spawnSync('git', ['-C', root, ...args], { encoding: 'utf8' }).stdout.trim();
 }
 
-// Stable releases from FIRST on, newest first.
+// Stable releases from FIRST on, newest first: all of them are built.
 spawnSync('git', ['-C', root, 'fetch', '--quiet', '--tags', 'origin'], { stdio: 'inherit' });
 const releases = git('tag', '--list', 'v*', '--sort=-version:refname')
   .split('\n')
@@ -59,20 +62,30 @@ const releases = git('tag', '--list', 'v*', '--sort=-version:refname')
     const version = match.slice(1).map(Number);
     for (let i = 0; i < 3; i++) if (version[i] !== FIRST[i]) return version[i] > FIRST[i];
     return true;
-  })
-  .slice(0, MAX_RELEASES);
+  });
 const latest = releases[0] ?? 'main';
-const versions = ['main', ...releases].map((id) => ({ id, label: id }));
+// The menu's: from LISTED on, only the newest patch of each minor (a patch
+// replaces the one before it). The others' pages stay, out of the menu.
+const minors = new Set();
+const listed = releases.filter((tag) => {
+  const [major, minor] = tag.slice(1).split('.').map(Number);
+  if (major < LISTED[0] || (major === LISTED[0] && minor < LISTED[1])) return false;
+  if (minors.has(`${major}.${minor}`)) return false;
+  minors.add(`${major}.${minor}`);
+  return true;
+});
+const versions = ['main', ...listed].map((id) => ({ id, label: id }));
 const only = process.env.NSH_SITE_VERSIONS?.split(',').filter(Boolean);
 
-// The site's own files (all but the content and what is built): a change to
-// them rebuilds every release.
+// The site's own files (all but the content and what is built) and the
+// version menu: a change to them, or a new release, rebuilds every release's
+// pages (never its player).
 const siteDigest = (() => {
   const files = git('ls-files', '--', 'website', 'examples/nsh-gallery-ui')
     .split('\n')
     .filter((file) => file && !CONTENT.some((dir) => file.startsWith(`website/${dir}/`)))
     .sort();
-  const hash = createHash('sha256');
+  const hash = createHash('sha256').update(JSON.stringify({ latest, versions }));
   for (const file of files) {
     const path = join(root, file);
     if (existsSync(path)) hash.update(file).update(readFileSync(path));
@@ -88,7 +101,7 @@ if (!catalog && process.env.NSH_REQUIRE_SHOWCASES) {
 }
 
 // The release notes: an edited note has to reach the root's page too.
-const notes = releasesDigest(await fetchReleases());
+const notes = releasesDigest((await fetchAllReleases()).filter((item) => !item.draft));
 
 // Machine translations are the root's alone (`src/lib/locales.ts`).
 const translations = (() => {
@@ -159,10 +172,15 @@ function toolchainCargo(cwd) {
   return which.status === 0 ? which.stdout.trim() : 'cargo';
 }
 
-/** The tag's player and demos, built by its own `cargo xtask web` once. */
+/**
+ * The tag's player and demos: the cached one, else the one published with the
+ * release (`nsh-web-play.tar.gz`), else built here by the tag's own
+ * `cargo xtask web`.
+ */
 function releasePlayer(tag) {
   const dir = join(cache, tag, 'play');
   if (existsSync(join(dir, 'index.html'))) return dir;
+  if (publishedPlayer(tag, dir)) return dir;
   const checkout = join(work, `checkout-${tag}`);
   run('git', ['-C', root, 'worktree', 'add', '--detach', checkout, tag]);
   console.log(`[versions] building the player of ${tag}`);
@@ -172,7 +190,36 @@ function releasePlayer(tag) {
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(join(cache, tag), { recursive: true });
   cpSync(join(checkout, 'website', 'public', 'play'), dir, { recursive: true });
+  // The tag's target directory is gigabytes: building every release's player
+  // in one run fills the runner's disk unless each goes once copied.
+  run('git', ['-C', root, 'worktree', 'remove', '--force', checkout]);
   return dir;
+}
+
+/**
+ * The player published with the release, unpacked into `dir`; false when the
+ * release has none (or it can't be downloaded), so the tag's is built.
+ */
+function publishedPlayer(tag, dir) {
+  const download = join(work, `play-${tag}`);
+  rmSync(download, { recursive: true, force: true });
+  mkdirSync(download, { recursive: true });
+  const repo = process.env.GITHUB_REPOSITORY ?? 'longbridge/nsh';
+  const got = spawnSync('gh', ['release', 'download', tag, '-R', repo, '-p', 'nsh-web-play.tar.gz', '-D', download], {
+    stdio: 'inherit',
+  });
+  const archive = join(download, 'nsh-web-play.tar.gz');
+  if (got.status !== 0 || !existsSync(archive)) return false;
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(dir, { recursive: true });
+  const unpacked = spawnSync('tar', ['-xzf', archive, '-C', dir], { stdio: 'inherit' });
+  rmSync(download, { recursive: true, force: true });
+  if (unpacked.status !== 0 || !existsSync(join(dir, 'index.html'))) {
+    rmSync(dir, { recursive: true, force: true });
+    return false;
+  }
+  console.log(`[versions] using the player published with ${tag}`);
+  return true;
 }
 
 function build(version, copy, out) {
@@ -200,7 +247,7 @@ function build(version, copy, out) {
 
 rmSync(dist, { recursive: true, force: true });
 // The root first: its search index must not take in the versions below it.
-const order = [latest, ...versions.map((v) => v.id).filter((id) => id !== latest)];
+const order = [...new Set([latest, 'main', ...releases])];
 for (const version of order) {
   if (only && !only.includes(version)) continue;
   const out = version === latest ? dist : join(dist, 'versions', version);
@@ -222,6 +269,9 @@ for (const version of order) {
   // The root's build owns `dist`: keep what Astro would clear of the others.
   build(version, copy, version === latest ? out : join(work, `out-${version}`));
   if (version !== latest) cpSync(join(work, `out-${version}`), out, { recursive: true });
+  // Each version's copy and output are done with once in `dist`.
+  rmSync(join(work, version), { recursive: true, force: true });
+  rmSync(join(work, `out-${version}`), { recursive: true, force: true });
   if (version !== 'main') {
     // Builds of an earlier site go; the player (keyed by the tag alone) stays.
     mkdirSync(join(cache, version), { recursive: true });

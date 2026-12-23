@@ -352,11 +352,15 @@ impl Ctx {
         // Counted now, so JS values based on the text before it are stale.
         input.count.set(input.count.get() + 1);
         if !input.pending.replace(true) {
-            // Reported before the frame the key starts paints
-            // ([`flush_pending`]), or after the key's handlers: the edits of
-            // one key are reported together.
+            // Reported ahead of GDK's redraw (`GDK_PRIORITY_REDRAW`, 120) and
+            // before the frame the key starts paints ([`flush_pending`]): the
+            // edits of one key are reported together without waiting for
+            // default-idle (200) behind redraws.
             PENDING.with(|p| p.borrow_mut().push(self.clone()));
-            glib::idle_add_local_once(flush_pending);
+            glib::idle_add_local_full(glib::Priority::HIGH_IDLE, || {
+                flush_pending();
+                glib::ControlFlow::Break
+            });
         }
     }
 
@@ -1187,7 +1191,7 @@ pub(crate) fn editor(view: &NshView) -> Option<gtk::Widget> {
 }
 
 /// `Input`.
-pub(crate) fn config(_surface: &Rc<Surface>, view: &NshView, config: &InputConfig) {
+pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig) {
     let Some(input) = view.state().input.clone() else {
         return;
     };
@@ -1202,7 +1206,7 @@ pub(crate) fn config(_surface: &Rc<Surface>, view: &NshView, config: &InputConfi
             attach(cx, &editor, &input);
         }
         *input.editor.borrow_mut() = editor.clone();
-        crate::access::editor_replaced(view, &editor.widget());
+        crate::access::editor_replaced(surface, view, &editor.widget());
         input.replace_text(&text);
         place(view, &input);
         if focused {
@@ -1283,7 +1287,7 @@ pub(crate) fn config(_surface: &Rc<Surface>, view: &NshView, config: &InputConfi
         *input.css.borrow_mut() = css;
     }
     *input.config.borrow_mut() = config.clone();
-    report_scroll(_surface, view, &input);
+    report_scroll(surface, view, &input);
     input.update_placeholder();
     let first = !input.configured.replace(true);
     if first && config.auto_focus {
@@ -1698,6 +1702,25 @@ fn css(config: &InputConfig) -> String {
         if s.italic { "italic" } else { "normal" },
         s.letter_spacing.0,
     );
+    let mut features = s.font_feature_settings.effective(s.font_variant).peekable();
+    if features.peek().is_some() {
+        font.push_str(" font-feature-settings: ");
+        for (i, (tag, value)) in features.enumerate() {
+            if i != 0 {
+                font.push_str(", ");
+            }
+            let tag = std::str::from_utf8(&tag).expect("validated ASCII tag");
+            let _ = write!(font, "\"{tag}\" {value}");
+        }
+        font.push(';');
+    }
+    if s.font_variation_settings != Default::default() {
+        let _ = write!(
+            font,
+            " font-variation-settings: {};",
+            s.font_variation_settings.css()
+        );
+    }
     let caret = if config.caret_hidden {
         "transparent".to_owned()
     } else {
@@ -1719,15 +1742,19 @@ fn css(config: &InputConfig) -> String {
     );
     // Always set: GTK themes draw the selection with the background this
     // sheet clears, and hide it while the window is in the backdrop. iOS
-    // tints it with the system blue when there is no `selectionColor`.
-    let selection = config
-        .selection_color
-        .map_or_else(|| "#007aff".to_owned(), css_color);
+    // tints it with the system blue when there is no `selectionColor`; a
+    // translucent one is drawn as written.
+    let selection = css_color(nsh_core::selection::highlight_color(
+        config
+            .selection_color
+            .unwrap_or(nsh_core::Color(0x007a_ffff)),
+        nsh_core::geometry::percentage(0.3),
+    ));
     let _ = writeln!(
         css,
         "text > selection, textview > text > selection, \
          text > selection:backdrop, textview > text > selection:backdrop {{ \
-         background-color: alpha({selection}, 0.3); color: {color}; }}"
+         background-color: {selection}; color: {color}; }}"
     );
     if s.line_height.0 > 0.0 {
         let _ = writeln!(
@@ -1901,12 +1928,25 @@ pub(crate) fn native_preedit_for_test(view: &NshView) -> String {
     String::new()
 }
 
-#[cfg(all(test, feature = "dev"))]
-pub(crate) fn is_composing_for_test(view: &NshView) -> bool {
+/// Whether `view`'s input is multiline (false for a view with none).
+pub(crate) fn multiline(view: &NshView) -> bool {
+    view.state()
+        .input
+        .as_ref()
+        .is_some_and(|input| input.config.borrow().multiline)
+}
+
+/// Whether an input method is composing in `view`.
+pub(crate) fn is_composing(view: &NshView) -> bool {
     view.state()
         .input
         .as_ref()
         .is_some_and(|i| i.composition.borrow().is_some())
+}
+
+#[cfg(all(test, feature = "dev"))]
+pub(crate) fn is_composing_for_test(view: &NshView) -> bool {
+    is_composing(view)
 }
 
 /// `focus()`.
@@ -2003,6 +2043,29 @@ pub(crate) fn commit_composition(view: &NshView) {
     {
         input.replace_text(&text);
     }
+}
+
+/// Whether the input method of the field `focus` (an input's editor or a
+/// widget in it) takes the key `event`, offered before the app's bindings,
+/// which run in the capture phase and would otherwise take it from the
+/// field ([`crate::key_focus::press`]). False for a widget of no input, or
+/// a read-only one (whose editor has no input method).
+pub(crate) fn input_method_takes(focus: &gtk::Widget, event: &gtk::gdk::Event) -> bool {
+    let Some(view) = focus
+        .ancestor(NshView::static_type())
+        .and_downcast::<NshView>()
+    else {
+        return false;
+    };
+    let Some(input) = view.state().input.clone() else {
+        return false;
+    };
+    // Not borrowed while the input method runs: its signals come back here.
+    let editor = input.editor.borrow().widget();
+    if editor != *focus && !focus.is_ancestor(&editor) {
+        return false;
+    }
+    im_context(&editor).is_some_and(|im| im.filter_keypress(event))
 }
 
 /// The input method context of an editor (`gtk::Text`, `gtk::TextView`).
@@ -2410,6 +2473,19 @@ mod tests {
     }
 
     #[test]
+    fn input_font_features_override_variants_and_reset() {
+        let mut config = InputConfig::default();
+        config.style.font_variant = nsh_core::FontVariant(nsh_core::FontVariant::TABULAR_NUMS);
+        assert!(css(&config).contains("font-feature-settings: \"tnum\" 1;"));
+        config.style.font_feature_settings =
+            nsh_core::FontFeatureSettings::parse("'tnum' 0, 'ss01' 3").unwrap();
+        assert!(css(&config).contains("font-feature-settings: \"ss01\" 3, \"tnum\" 0;"));
+        config.style.font_feature_settings = Default::default();
+        config.style.font_variant = Default::default();
+        assert!(!css(&config).contains("font-feature-settings"));
+    }
+
+    #[test]
     fn alignment() {
         assert_eq!(xalign(TextAlign::Auto, false), 0.0);
         assert_eq!(xalign(TextAlign::Auto, true), 1.0);
@@ -2597,11 +2673,14 @@ mod tests {
 /// (`nsh-caret-off`, the input's style sheet): two repaints a blink, and a
 /// key paints at once.
 mod blink {
+    use std::{
+        cell::Cell,
+        time::{Duration, Instant},
+    };
+
+    use gtk4::{self as gtk, glib, prelude::*};
+
     use super::InputState;
-    use gtk4::prelude::*;
-    use gtk4::{self as gtk, glib};
-    use std::cell::Cell;
-    use std::time::{Duration, Instant};
 
     /// The blink GTK's settings ask for: the period, and how long after the
     /// last edit the caret blinks before it stays on.

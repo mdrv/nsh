@@ -55,6 +55,19 @@ pub(crate) struct Candidate {
     pub yanked: bool,
 }
 
+/// crates.io has no crate of this name: it was never published, which a
+/// caller can tell from a network error (`nsh compat check`).
+#[derive(Debug)]
+pub(crate) struct Unpublished(pub(crate) String);
+
+impl std::fmt::Display for Unpublished {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} is not on crates.io", self.0)
+    }
+}
+
+impl std::error::Error for Unpublished {}
+
 /// Lists and installs nshm: the network and Git, or a stand-in in tests.
 pub(crate) trait Fetch {
     /// The versions of `name` from `origin` (not a directory).
@@ -206,12 +219,23 @@ impl Fetch for Net {
                 let url = format!("{INDEX}/{}", index_path(name));
                 let body = self
                     .get(&url)?
-                    .with_context(|| format!("{name} is not on crates.io"))?;
+                    .ok_or_else(|| anyhow::Error::new(Unpublished(name.to_owned())))?;
                 let list = parse_index(&String::from_utf8_lossy(&body), name)?;
                 self.index.insert(name.to_owned(), list.clone());
                 Ok(list)
             }
             Origin::Git { url, reference } => {
+                if let Ref::Rev(rev) = reference
+                    && let Some(commit) =
+                        cached_commit(&self.root.join(".git").join(repo_dir(url)), rev)
+                {
+                    return Ok(vec![Candidate {
+                        version: None,
+                        commit: Some(commit),
+                        checksum: None,
+                        yanked: false,
+                    }]);
+                }
                 let repo = self.repository(url)?;
                 match reference {
                     Ref::Default => {
@@ -256,16 +280,8 @@ impl Fetch for Net {
                         }])
                     }
                     Ref::Rev(rev) => {
-                        let commit = git(
-                            Some(&repo),
-                            &[
-                                "rev-parse",
-                                "--verify",
-                                "--quiet",
-                                &format!("{rev}^{{commit}}"),
-                            ],
-                        )
-                        .with_context(|| format!("{url}: no commit or branch {rev}"))?;
+                        let commit = rev_commit(&repo, rev)
+                            .with_context(|| format!("{url}: no commit or branch {rev}"))?;
                         Ok(vec![Candidate {
                             version: None,
                             commit: Some(commit),
@@ -470,6 +486,39 @@ fn get(agent: &ureq::Agent, url: &str) -> anyhow::Result<Option<Vec<u8>>> {
     }
 }
 
+/// The commit `rev` names in `repo`.
+fn rev_commit(repo: &Path, rev: &str) -> anyhow::Result<String> {
+    git(
+        Some(repo),
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{rev}^{{commit}}"),
+        ],
+    )
+}
+
+/// `rev` as an immutable commit already in the bare clone `repo`, when it is
+/// one: a hexadecimal branch or tag of the same name can move, so it fetches.
+fn cached_commit(repo: &Path, rev: &str) -> Option<String> {
+    if !(7..=40).contains(&rev.len())
+        || !rev.bytes().all(|b| b.is_ascii_hexdigit())
+        || !repo.join("HEAD").is_file()
+    {
+        return None;
+    }
+    let is_ref = |kind: &str| {
+        let reference = format!("refs/{kind}/{rev}");
+        git(Some(repo), &["show-ref", "--verify", "--quiet", &reference]).is_ok()
+    };
+    if is_ref("heads") || is_ref("tags") {
+        return None;
+    }
+    let commit = rev_commit(repo, rev).ok()?;
+    (commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit())).then_some(commit)
+}
+
 /// The directory of nsh's own nshm `name` ([`rust_app::OWN_NSHM`]) in a
 /// repository of nsh that `origin` is: `crates/<name>`.
 fn own_crate(name: &str, origin: &Origin) -> Option<String> {
@@ -498,6 +547,15 @@ pub(crate) fn installed_dir(
             format!("{}/{at}", repo_dir(url))
         }
         Origin::Path(_) => bail!("a directory is not installed"),
+    })
+}
+
+/// Whether `rel`, relative to the installation root, is where
+/// [`Fetch::install`] puts `candidate` of `name` from `origin`: its
+/// [`installed_dir`] or, for one of nsh's own nshm, its crate there.
+pub(crate) fn installs_at(name: &str, origin: &Origin, candidate: &Candidate, rel: &str) -> bool {
+    installed_dir(name, origin, candidate).is_ok_and(|base| {
+        rel == base || own_crate(name, origin).is_some_and(|sub| rel == format!("{base}/{sub}"))
     })
 }
 
@@ -589,7 +647,7 @@ fn tag_versions(text: &str) -> Vec<Candidate> {
 }
 
 /// The version a tag names: `1.4.0` or `v1.4.0`.
-fn tag_version(tag: &str) -> Option<semver::Version> {
+pub(crate) fn tag_version(tag: &str) -> Option<semver::Version> {
     semver::Version::parse(tag.strip_prefix('v').unwrap_or(tag)).ok()
 }
 
@@ -667,6 +725,157 @@ mod tests {
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].commit.as_deref(), Some("bbb"));
         assert_eq!(list[1].version.as_ref().unwrap().to_string(), "1.3.0");
+    }
+
+    struct GitFixture {
+        base: PathBuf,
+        upstream: PathBuf,
+        cache: PathBuf,
+        url: String,
+    }
+
+    /// A repository `upstream` and an empty nshm cache beside it.
+    fn git_fixture(label: &str) -> Option<GitFixture> {
+        if git(None, &["--version"]).is_err() {
+            return None;
+        }
+        let base = std::env::temp_dir().join(format!("nsh-fetch-{label}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let upstream = base.join("upstream");
+        fs::create_dir_all(&upstream).unwrap();
+        git(Some(&upstream), &["init", "-q", "-b", "main"]).unwrap();
+        let url = format!("file://{}", upstream.display());
+        Some(GitFixture {
+            cache: base.join("nshms"),
+            base,
+            upstream,
+            url,
+        })
+    }
+
+    /// `file` in `repo` with `body`, committed.
+    fn commit_file(repo: &Path, body: &str, message: &str) -> String {
+        fs::write(repo.join("file"), body).unwrap();
+        git(Some(repo), &["add", "file"]).unwrap();
+        git(
+            Some(repo),
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-qm",
+                message,
+            ],
+        )
+        .unwrap();
+        git(Some(repo), &["rev-parse", "HEAD"]).unwrap()
+    }
+
+    /// The commit `rev` resolves to through `net`.
+    fn resolve_git_rev(net: &mut Net, url: &str, rev: &str) -> anyhow::Result<String> {
+        let candidates = net.candidates(
+            "acme",
+            &Origin::Git {
+                url: url.to_owned(),
+                reference: Ref::Rev(rev.to_owned()),
+            },
+        )?;
+        candidates
+            .into_iter()
+            .next()
+            .and_then(|c| c.commit)
+            .context("a commit")
+    }
+
+    /// A full or abbreviated commit already in the bare clone resolves
+    /// without fetching: the upstream can be gone.
+    #[test]
+    fn cached_commit_revisions_resolve_offline() {
+        let Some(f) = git_fixture("cached") else {
+            return;
+        };
+        let commit = commit_file(&f.upstream, "one", "one");
+        let mut net = Net::new(f.cache.clone());
+        assert_eq!(resolve_git_rev(&mut net, &f.url, &commit).unwrap(), commit);
+        assert!(
+            f.cache
+                .join(".git")
+                .join(repo_dir(&f.url))
+                .join("HEAD")
+                .is_file()
+        );
+
+        fs::remove_dir_all(&f.upstream).unwrap();
+        for rev in [commit.clone(), commit[..7].to_owned()] {
+            let mut offline = Net::new(f.cache.clone());
+            assert_eq!(resolve_git_rev(&mut offline, &f.url, &rev).unwrap(), commit);
+        }
+        fs::remove_dir_all(&f.base).unwrap();
+    }
+
+    /// A branch is mutable: resolving it fetches, and a cache never makes it
+    /// offline. (`Net` fetches a repository once, so each resolution here is
+    /// a new `Net` over the same cache.)
+    #[test]
+    fn branch_revisions_still_fetch_the_remote() {
+        let Some(f) = git_fixture("branch") else {
+            return;
+        };
+        let first = commit_file(&f.upstream, "one", "one");
+        let mut net = Net::new(f.cache.clone());
+        assert_eq!(resolve_git_rev(&mut net, &f.url, "main").unwrap(), first);
+
+        let second = commit_file(&f.upstream, "two", "two");
+        let mut next = Net::new(f.cache.clone());
+        assert_eq!(resolve_git_rev(&mut next, &f.url, "main").unwrap(), second);
+
+        fs::remove_dir_all(&f.upstream).unwrap();
+        let mut offline = Net::new(f.cache.clone());
+        let err = resolve_git_rev(&mut offline, &f.url, "main").unwrap_err();
+        assert!(err.to_string().contains("git fetch"), "{err}");
+        fs::remove_dir_all(&f.base).unwrap();
+    }
+
+    /// A branch whose name is also the prefix of a cached commit is still a
+    /// branch: resolving it fetches its new tip, not the cached commit.
+    #[test]
+    fn hexadecimal_branch_revisions_still_fetch_the_remote() {
+        let Some(f) = git_fixture("hex-branch") else {
+            return;
+        };
+        let first = commit_file(&f.upstream, "one", "one");
+        let branch = first[..8].to_owned();
+        git(Some(&f.upstream), &["branch", &branch]).unwrap();
+        let mut net = Net::new(f.cache.clone());
+        assert_eq!(resolve_git_rev(&mut net, &f.url, &first).unwrap(), first);
+
+        git(Some(&f.upstream), &["checkout", "-q", &branch]).unwrap();
+        let second = commit_file(&f.upstream, "two", "two");
+        let mut next = Net::new(f.cache.clone());
+        assert_eq!(resolve_git_rev(&mut next, &f.url, &branch).unwrap(), second);
+        fs::remove_dir_all(&f.base).unwrap();
+    }
+
+    /// A tag whose name is also the prefix of a cached commit can move:
+    /// resolving it fetches its new target, not the cached commit.
+    #[test]
+    fn hexadecimal_tag_revisions_still_fetch_the_remote() {
+        let Some(f) = git_fixture("hex-tag") else {
+            return;
+        };
+        let first = commit_file(&f.upstream, "one", "one");
+        let tag = first[..8].to_owned();
+        git(Some(&f.upstream), &["tag", &tag]).unwrap();
+        let mut net = Net::new(f.cache.clone());
+        assert_eq!(resolve_git_rev(&mut net, &f.url, &first).unwrap(), first);
+
+        let second = commit_file(&f.upstream, "two", "two");
+        git(Some(&f.upstream), &["tag", "--force", &tag]).unwrap();
+        let mut next = Net::new(f.cache.clone());
+        assert_eq!(resolve_git_rev(&mut next, &f.url, &tag).unwrap(), second);
+        fs::remove_dir_all(&f.base).unwrap();
     }
 
     /// nsh's own nshm from a repository of nsh: its crate, with the

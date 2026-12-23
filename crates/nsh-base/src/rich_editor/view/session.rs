@@ -22,10 +22,10 @@ use serde_json::{Value, json};
 use super::node_view::NodeView;
 use crate::rich_editor::{
     commands::{BoxCommand, helpers, tiptap::FOCUS_META},
-    formats::{DomParser, slice_from_text},
-    model::{Attrs, Slice},
+    formats::{DomParser, slice_from_text_with_marks},
+    model::{Attrs, Mark, Slice},
     state::{EditorState, StateError, Transaction, TransactionOrigin},
-    transform::Mapping,
+    transform::StepMap,
 };
 
 /// What a session tells its event listeners about ([`EditorSession::on`]),
@@ -95,8 +95,9 @@ pub type EventListener = Arc<dyn Fn(&SessionEvent) + Send + Sync>;
 /// the screen: what a view registers with [`EditorSession::attach_geometry`].
 /// Coordinates are the view's own.
 pub trait ViewGeometry: Send + Sync {
-    /// The caret's box at `pos`.
-    fn coords_at_pos(&self, pos: usize) -> Option<Bounds<Points>>;
+    /// The caret's box at `pos`; at a soft line break, `side < 0` gives the
+    /// end of the line before and `side >= 0` the start of the line after.
+    fn coords_at_pos(&self, pos: usize, side: i32) -> Option<Bounds<Points>>;
     /// The document position at `point`.
     fn pos_at_coords(&self, point: Point<Points>) -> Option<usize>;
     /// The box around the selection (a node selection's: its node's).
@@ -153,21 +154,27 @@ fn change_events(
             }),
         ));
         let count = tr.mapping.maps.len();
+        // The maps before a step, inverted once each and only when a step
+        // deletes: back from the document the step applied to, to the one
+        // before the transaction.
+        let mut inverted: Vec<StepMap> = Vec::new();
         for (i, map) in tr.mapping.maps.iter().enumerate() {
-            // `invert` takes every map of a mapping, whatever its slice
-            // (as ProseMirror's), so the maps before this one are copied.
-            let mut back = Mapping::new();
-            for earlier in (0..i).rev() {
-                back.append_map(tr.mapping.maps[earlier].invert(), None);
-            }
-            let forward = tr.mapping.slice(i + 1, count);
+            let forward = tr.mapping.slice_ref(i + 1, count);
             map.for_each(|old_start, old_end, new_start, new_end| {
                 if old_end > old_start {
+                    let done = inverted.len();
+                    inverted.extend(tr.mapping.maps[done..i].iter().map(StepMap::invert));
+                    let back = |pos: usize, assoc: i8| {
+                        inverted[..i]
+                            .iter()
+                            .rev()
+                            .fold(pos, |pos, map| map.map(pos, assoc))
+                    };
                     events.push(event(
                         SessionEventKind::Delete,
                         json!({
-                            "from": back.map(old_start, 1),
-                            "to": back.map(old_end, -1),
+                            "from": back(old_start, 1),
+                            "to": back(old_end, -1),
                             "newFrom": forward.map(new_start, -1),
                             "newTo": forward.map(new_end, 1),
                         }),
@@ -591,9 +598,11 @@ impl EditorSession {
     }
 
     /// The caret's box at `pos` in the view showing the session, if one
-    /// is (Tiptap's `coordsAtPos`).
-    pub fn coords_at_pos(&self, pos: usize) -> Option<Bounds<Points>> {
-        self.geometry()?.coords_at_pos(pos)
+    /// is (ProseMirror's `coordsAtPos(pos, side)`): at a soft line break,
+    /// `side < 0` gives the end of the line before and `side >= 0` the
+    /// start of the line after.
+    pub fn coords_at_pos(&self, pos: usize, side: i32) -> Option<Bounds<Points>> {
+        self.geometry()?.coords_at_pos(pos, side)
     }
 
     /// The document position at `point` in the view showing the session
@@ -625,7 +634,7 @@ impl EditorSession {
         let geometry = self.geometry()?;
         self.refresh_geometry();
         let shift = geometry.page_shift()?;
-        let b = geometry.coords_at_pos(pos)?;
+        let b = geometry.coords_at_pos(pos, 1)?;
         Some(Bounds::new(
             Point::new(b.origin.x - shift.x, b.origin.y - shift.y),
             b.size,
@@ -808,8 +817,10 @@ impl JsValue for EditorSession {
 /// What a paste of `text` and `html` is in `state`: HTML through the
 /// plugins' `transform_pasted_html` and the clipboard parser (the schema's
 /// parse rules), else text through `transform_pasted_text` and
-/// `clipboard_text_parser` (`plain`: a paste as plain text). Into code,
-/// HTML is skipped; HTML that parses to nothing falls back to the text.
+/// `clipboard_text_parser` (`plain`: a paste as plain text), and text no
+/// parser takes with the stored marks when set, else the marks at the
+/// selection. Into code, HTML is skipped; HTML that parses to nothing
+/// falls back to the text.
 pub(crate) fn parse_paste(
     state: &EditorState,
     text: &str,
@@ -841,7 +852,16 @@ pub(crate) fn parse_paste(
     Some(
         state
             .some_prop(|p| p.clipboard_text_parser(state, &text, &from, plain))
-            .unwrap_or_else(|| slice_from_text(state.schema(), &text, &from)),
+            .unwrap_or_else(|| {
+                // A format chosen with nothing selected (the stored marks)
+                // is what the next text gets, typed or pasted, as the
+                // toolbar shows it on. ProseMirror's paste takes only the
+                // marks at the selection, which drops it.
+                let marks = state
+                    .stored_marks()
+                    .map_or_else(|| from.marks(), <[Mark]>::to_vec);
+                slice_from_text_with_marks(state.schema(), &text, &from, marks)
+            }),
     )
 }
 
@@ -968,6 +988,31 @@ mod tests {
     }
 
     #[test]
+    fn a_deletion_between_other_steps_is_mapped_to_both_documents() {
+        let s = session();
+        let mut tr = s.state().tr();
+        tr.insert_text("abcdef", None, None);
+        s.dispatch(tr).unwrap();
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let h = heard.clone();
+        s.on(
+            SessionEventKind::Delete,
+            Arc::new(move |e: &SessionEvent| h.lock().unwrap().push(e.payload.clone())),
+        );
+        // "XYabcdef", then "cd" removed, then "Z" before it all.
+        let mut tr = s.state().tr();
+        tr.insert_text("XY", Some(1), None);
+        tr.delete(5, 7).unwrap();
+        tr.insert_text("Z", Some(1), None);
+        s.dispatch(tr).unwrap();
+        assert_eq!(s.state().doc().text_content(), "ZXYabef");
+        assert_eq!(
+            *heard.lock().unwrap(),
+            vec![json!({"from": 3, "to": 5, "newFrom": 6, "newTo": 6})]
+        );
+    }
+
+    #[test]
     fn a_focus_command_asks_the_views() {
         let s = session();
         let asked = Arc::new(AtomicUsize::new(0));
@@ -985,6 +1030,6 @@ mod tests {
         assert!(s.is_editable());
         s.set_editable(false);
         assert!(!s.is_editable());
-        assert!(s.coords_at_pos(0).is_none());
+        assert!(s.coords_at_pos(0, 1).is_none());
     }
 }

@@ -1,8 +1,8 @@
 ---
 title: 滚动
 description: TSX 和 Rust 中的滚动视图：分页与吸附、缩放、下拉刷新、滚动事件、用 scrollValue 实现滚动联动效果、滚动视图中的键盘，以及从代码滚动。
-order: 39
-group: ui
+order: 20
+group: interaction
 demo: guide-scrolling
 ---
 
@@ -15,6 +15,8 @@ demo: guide-scrolling
 ## 滚动视图
 
 滚动视图本身是视口，它的子元素是内容。视口需要父元素给出尺寸（通常是 `flex: 1`、`.flex_1()`）；内容按视口的宽度（纵向）或高度（横向）排版，长度按需延伸。
+
+在原生桌面应用中，Home 和 End 可移至纵向文档的开头或末尾。目标距离超过三个视口高度时会直接跳转。距离较近且系统允许动态效果时，视图会平滑滚动。
 
 ```tsx tabs
 import { mount, Scroll, Text, View } from "nsh";
@@ -111,6 +113,7 @@ scroll().horizontal().scrollbar(false).child(
 | `scrollbar` | `.scrollbar(..)` | `boolean` | `true` | 显示滚动条。 |
 | `contentInset` | `.content_inset(EdgeInsets { .. })` | `Partial<Edges>` | | 内容四周可以滚动进入的留白。 |
 | `scrollbarInset` | `.scrollbar_inset(EdgeInsets { .. })` | `Partial<Edges>` | | 滚动指示条与视图各边保持的距离。 |
+| `fadingEdgeLength` | `.fading_edge_length(FadingEdge { .. })` | `number \| { start?: number; end?: number }` | | 在还有更多内容的边缘，让内容在这段距离内渐隐（`start`：上或左，`end`：下或右）；滚动指示条不受影响。 |
 | `contentOffset` | `.content_offset(point(..))` | `{ x?, y? }` | | 初始位置。 |
 | `decelerationRate` | `.deceleration(rate)` | `"normal" \| "fast" \| number` | 平台默认 | 惯性滑动减速的快慢：`"normal"`、`"fast"`，或每毫秒保留的速度比例（`0.998` 为 normal，`0.99` 为 fast；`0` 表示平台默认）。 |
 
@@ -611,7 +614,7 @@ NSH 会自动让获得焦点的输入框保持可见：键盘出现时，输入�
 
 | 属性 | Rust | 类型 | 默认值 | 说明 |
 |---|---|---|---|---|
-| `keyboardDismissMode` | `.keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)` | `"none" \| "on-drag" \| "interactive"` | `"none"` | 拖动内容时是否收起键盘。iOS 上 `"interactive"` 让键盘随手指下移；Android 上它与 `"on-drag"` 相同。 |
+| `keyboardDismissMode` | `.keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)` | `"none" \| "on-drag" \| "interactive"` | `"none"` | 拖动内容时是否收起键盘。`"interactive"` 时，手指碰到键盘后键盘随手指上下移动，松手后收起或回到原位（iOS 以及 Android 11 及以上；更早的 Android 上与 `"on-drag"` 相同）。 |
 | `keyboardShouldPersistTaps` | `.keyboard_taps(KeyboardTaps::Handled)` | `"never" \| "always" \| "handled"` | `"never"` | 键盘弹出时点击的行为。 |
 
 `keyboardShouldPersistTaps`：
@@ -619,6 +622,8 @@ NSH 会自动让获得焦点的输入框保持可见：键盘出现时，输入�
 - `"never"`：点击输入框之外只会收起键盘，按钮接收下一次点击。用户要先点一次收起键盘，再点一次才能按下。里面的视图都不会响应这次点击：不触发 `onPress`（手指按下时 `onPressIn` / `onPressOut` 和 `active:` 样式照常显示），responder 的触摸以 `onResponderTerminate` 而不是 `onResponderRelease` 结束，web view 等原生视图收不到点击。只有点击会被拦下并收起键盘：长按（`onLongPress`、上下文菜单）、拖动和滚动与键盘未弹出时一样。
 - `"handled"`：点在会处理它的东西（按钮）上时，点击照常传递，键盘保持；点在空白处则收起键盘。表单通常应选它。
 - `"always"`：键盘在每次点击后都保持显示。
+
+iOS 连接实体键盘时，屏幕上没有要收起的软键盘：同样的点击会结束输入框的编辑，点到的内容也立即响应，`"never"` 也是如此。
 
 两者都在点击或拖动发生时由原生决定，无需等待你的代码。要从代码收起键盘，在 Rust 中调用 `dismiss_keyboard()`，在 TSX 中调用 [`nsh`](../modules/nsh.md#keyboard-and-keyboardframe) 的 `Keyboard.dismiss()`。
 
@@ -644,7 +649,7 @@ Rust 中在浮着的视图上调用 `.scroll_edge_element(Some(list), ScrollEdge
 
 ## 嵌套滚动视图
 
-纵向滚动视图里放横向滚动视图会如预期工作：各自接管自己方向上的拖动。同方向的两个滚动视图也可以嵌套（内层先滚动）。需要独占手指的响应者，比如滚动视图里的绘图画布，会阻止外层滚动视图接管触摸：Rust 中用 `.keep_touches(true)`，TSX 中在 `onResponderGrant` 中返回 `true`；见[触摸与手势](./touch-and-gestures.md#手势响应者系统)。
+纵向滚动视图里放横向滚动视图会如预期工作：各自接管自己方向上的拖动。同方向的两个滚动视图也可以嵌套：内层先滚动，在触屏上（iOS 和 Android）拖到内层边缘后，这次拖动会接着带动外层。比如横向分页里某一页的宽表格，一次滑动先滚完它的列，再翻到下一页。桌面端和 Web 上，一次滚动手势始终停留在开始时的那个视图上，与系统行为一致。需要独占手指的响应者，比如滚动视图里的绘图画布，会阻止外层滚动视图接管触摸：Rust 中用 `.keep_touches(true)`，TSX 中在 `onResponderGrant` 中返回 `true`；见[触摸与手势](./touch-and-gestures.md#手势响应者系统)。
 
 ## 相关内容
 

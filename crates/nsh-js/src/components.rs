@@ -58,7 +58,7 @@ pub(crate) struct Components {
     /// The events each component host has an `on<Event>` handler for, so
     /// an event nobody handles is not converted to JS (a component may
     /// report on every scroll frame).
-    handled: RefCell<FxHashMap<nsh_core::NodeId, Box<[&'static str]>>>,
+    handled: RefCell<FxHashMap<nsh_core::NodeId, Handlers>>,
     /// What the functions components hold themselves rendered
     /// (`JsEvent::Render` with a function), by (host, prop U+001F key).
     fn_renders: RefCell<FxHashMap<(nsh_core::NodeId, String), FnRender>>,
@@ -95,11 +95,20 @@ struct FnRender {
     holder: JsValue,
     root: u32,
     value: JsValue,
+    inline: bool,
+}
+
+/// The names supplied by this component and the props that resolve their
+/// current callbacks. A reactive handler prop can become undefined.
+struct Handlers {
+    names: Box<[&'static str]>,
+    props: Owned,
 }
 
 impl Components {
     /// Frees the values the components hold (the state is unregistered).
     pub(crate) fn free_all(&mut self, raw: *mut JsContext) {
+        self.handled.get_mut().clear();
         for (_, (resolve, reject)) in self.pending.borrow_mut().drain() {
             // SAFETY: values the table owned; no JS runs from here on.
             unsafe {
@@ -388,14 +397,25 @@ pub(crate) fn deliver(cx: *mut JsContext, event: JsEvent) -> Result<(), JsValue>
         JsEvent::Event(..) | JsEvent::LayoutListener { .. } => Ok(()),
         JsEvent::Component { host, event } => {
             let name = event.name();
-            let handled = components(cx)
-                .handled
-                .borrow()
-                .get(&host)
-                .is_some_and(|names| names.contains(&name));
-            if !handled {
-                // Dropped here, unconverted: no handler would read it.
-                return Ok(());
+            let props = components(cx).handled.borrow().get(&host).and_then(|h| {
+                // SAFETY: retain the props before running a JS getter, which
+                // may dispose the component and remove the table entry.
+                h.names
+                    .contains(&name)
+                    .then(|| Owned(cx, unsafe { qjs::JS_DupValue(cx, h.props.1) }))
+            });
+            let Some(props) = props else { return Ok(()) };
+            let handler = Owned(cx, get_atom(cx, props.1, handler_atom(cx, name)));
+            // SAFETY: the getter's result belongs to this context. Only a
+            // live callback is entitled to the native event's payload.
+            unsafe {
+                if qjs::JS_IsException(handler.1) {
+                    // Pending: the host reports it.
+                    return Err(qjs::JS_EXCEPTION);
+                }
+                if !qjs::JS_IsFunction(cx, handler.1) {
+                    return Ok(());
+                }
             }
             let host_js = crate::classes::host_outside_calls(cx);
             let data = catch_unwind(AssertUnwindSafe(move || {
@@ -419,8 +439,18 @@ pub(crate) fn deliver(cx: *mut JsContext, event: JsEvent) -> Result<(), JsValue>
                     return Ok(());
                 }
             };
-            let data = crate::classes::from_raw(data);
-            component_event(cx, host, name, data)
+            let data = Owned(cx, crate::classes::from_raw(data));
+            // One handler batch, as for a view's listener (#6525): the
+            // effects its writes queue run once, after it.
+            let threw = crate::reactive::call_listener(cx, handler.1, data.1);
+            // Its effects ran at the batch's end: what error boundaries
+            // caught shows now, an uncaught error becomes this call's.
+            let failed = crate::reactive::finish_listener(cx);
+            if threw || failed {
+                // Left pending: the host reports it.
+                return Err(qjs::JS_EXCEPTION);
+            }
+            Ok(())
         }
         JsEvent::Children { host, wanted } => {
             let data = if wanted { qjs::JS_TRUE } else { qjs::JS_FALSE };
@@ -431,7 +461,9 @@ pub(crate) fn deliver(cx: *mut JsContext, event: JsEvent) -> Result<(), JsValue>
             prop,
             key,
             value,
+            inline,
             func,
+            call,
         } => {
             let host_js = crate::classes::host_outside_calls(cx);
             let value_spread = value.spread();
@@ -455,8 +487,25 @@ pub(crate) fn deliver(cx: *mut JsContext, event: JsEvent) -> Result<(), JsValue>
                     return Ok(());
                 }
             };
+            // A function given in data, called as a prop's: the render
+            // event names it in place of the prop's.
+            let data_func = match func {
+                Some(ref func) if call => match func.value(&host_js) {
+                    Some(f) => Some(crate::classes::from_raw(f)),
+                    None => return Ok(()),
+                },
+                _ => None,
+            };
+            let func = func.filter(|_| !call);
             if let Some(func) = func {
-                return fn_render(cx, host, &format!("{prop}\u{1f}{key}"), value, &*func);
+                return fn_render(
+                    cx,
+                    host,
+                    &format!("{prop}\u{1f}{key}"),
+                    value,
+                    inline,
+                    &*func,
+                );
             }
             let data = render_data(cx, prop, &key);
             let spread = if value_spread {
@@ -464,10 +513,15 @@ pub(crate) fn deliver(cx: *mut JsContext, event: JsEvent) -> Result<(), JsValue>
             } else {
                 qjs::JS_FALSE
             };
+            let inline_js = if inline { qjs::JS_TRUE } else { qjs::JS_FALSE };
             // SAFETY: the object takes the value.
             unsafe {
                 qjs::JS_SetPropertyStr(cx, data, c"value".as_ptr(), value);
                 qjs::JS_SetPropertyStr(cx, data, c"spread".as_ptr(), spread);
+                qjs::JS_SetPropertyStr(cx, data, c"inline".as_ptr(), inline_js);
+                if let Some(f) = data_func {
+                    qjs::JS_SetPropertyStr(cx, data, c"func".as_ptr(), f);
+                }
             }
             component_event(cx, host, RENDER, data)
         }
@@ -515,13 +569,24 @@ fn fn_render(
     host: nsh_core::NodeId,
     slot: &str,
     value: JsValue,
+    inline: bool,
     func: &dyn nsh_core::element::CallbackHandle,
 ) -> Result<(), JsValue> {
     let value = Owned(cx, value);
     let key = (host, slot.to_owned());
-    if let Some(r) = components(cx).fn_renders.borrow().get(&key) {
-        reactive::set_signal(cx, r.value, value.take());
+    let reuse = components(cx)
+        .fn_renders
+        .borrow()
+        .get(&key)
+        .filter(|r| r.inline == inline)
+        .map(|r| r.value);
+    if let Some(signal) = reuse {
+        reactive::set_signal(cx, signal, value.take());
         return Ok(());
+    }
+    let old = components(cx).fn_renders.borrow_mut().remove(&key);
+    if let Some(old) = old {
+        fn_unrender(cx, host, old)?;
     }
     let js_host = crate::classes::host_outside_calls(cx);
     let Some(f) = func.value(&js_host) else {
@@ -533,6 +598,11 @@ fn fn_render(
     // Under the owner the host was made under: the content sees the
     // context around the component, as its children would.
     let owner = dom::owner_of_node(cx, host);
+    let holder_tag = if inline {
+        nsh_core::Tag::Text
+    } else {
+        nsh_core::Tag::View
+    };
     let (root, made) = reactive::untracked_with(cx, || {
         reactive::with_root_under(cx, owner, || -> Result<Owned, JsValue> {
             let props = Owned(
@@ -541,7 +611,7 @@ fn fn_render(
                     .map(|v| v.take())
                     .map_err(|_| qjs::JS_EXCEPTION)?,
             );
-            let holder = Owned(cx, dom::create_element(cx, nsh_core::Tag::View)?);
+            let holder = Owned(cx, dom::create_element(cx, holder_tag)?);
             let name = Owned(cx, new_string(cx, slot));
             dom::set_prop_value(cx, holder.1, "componentRender", name.1)?;
             let content = Owned(
@@ -569,6 +639,7 @@ fn fn_render(
             holder: holder.take(),
             root,
             value: signal.take(),
+            inline,
         },
     );
     Ok(())
@@ -729,17 +800,25 @@ fn settle(cx: *mut JsContext, call: u32, result: JsResult) -> Result<(), JsValue
 /// A function of a module: one that runs in the JS call, or one sending
 /// what it runs to the core.
 pub(crate) fn module_function(cx: *mut JsContext, module: &ModuleSpec, function: &str) -> JsValue {
-    let Some(spec) = module.functions.iter().find(|f| f.name == function) else {
+    let Some(spec) = module
+        .functions
+        .iter()
+        .find(|f| !f.getter && !f.setter && f.name == function)
+    else {
         return UNDEFINED;
     };
+    module_function_spec(cx, spec)
+}
+
+fn module_function_spec(cx: *mut JsContext, spec: &nsh_core::element::FunctionSpec) -> JsValue {
     let length = spec.params.len();
     let (f, opaque): (qjs::JSCClosure, *const ()) = match spec.call {
-        FunctionCall::Sync(f) => return crate::classes::sync_function(cx, function, f, length),
+        FunctionCall::Sync(f) => return crate::classes::sync_function(cx, spec.name, f, length),
         FunctionCall::Op(make) => (Some(call_op), make as *const ()),
         FunctionCall::Async(start) => (Some(call_task), start as *const ()),
         FunctionCall::Start(start) => (Some(call_start), start as *const ()),
     };
-    let name = CString::new(function).unwrap_or_default();
+    let name = CString::new(spec.name).unwrap_or_default();
     // SAFETY: the opaque is the function's conversion (a function pointer,
     // as large as a data pointer on every target), which needs no
     // finalizer; the magic says whether it returns a promise.
@@ -831,29 +910,48 @@ pub(crate) fn module(cx: *mut JsContext, module: &ModuleSpec) -> JsValue {
     obj
 }
 
-/// Puts `module`'s functions, getters and constants on `obj`.
+/// Puts `module`'s functions, accessors and constants on `obj`.
 pub(crate) fn add_functions(cx: *mut JsContext, obj: JsValue, module: &ModuleSpec) {
+    let mut accessors: Vec<(&'static str, JsValue, JsValue)> = Vec::new();
     for f in &module.functions {
-        let func = module_function(cx, module, f.name);
-        let name = CString::new(f.name).unwrap_or_default();
-        if f.getter {
-            // SAFETY: an accessor of the object, which takes the getter.
-            unsafe {
-                let atom = qjs::JS_NewAtom(cx, name.as_ptr());
-                qjs::JS_DefinePropertyGetSet(
-                    cx,
-                    obj,
-                    atom,
-                    func,
-                    UNDEFINED,
-                    (qjs::JS_PROP_ENUMERABLE | qjs::JS_PROP_CONFIGURABLE) as c_int,
-                );
-                qjs::JS_FreeAtom(cx, atom);
-            }
+        let func = module_function_spec(cx, f);
+        if f.getter || f.setter {
+            let at = match accessors.iter().position(|a| a.0 == f.name) {
+                Some(at) => at,
+                None => {
+                    accessors.push((f.name, UNDEFINED, UNDEFINED));
+                    accessors.len() - 1
+                }
+            };
+            let slot = if f.getter {
+                &mut accessors[at].1
+            } else {
+                &mut accessors[at].2
+            };
+            // SAFETY: frees a replaced accessor function, if any.
+            unsafe { qjs::JS_FreeValue(cx, *slot) };
+            *slot = func;
             continue;
         }
+        let name = CString::new(f.name).unwrap_or_default();
         // SAFETY: the object takes the function.
         unsafe { qjs::JS_SetPropertyStr(cx, obj, name.as_ptr(), func) };
+    }
+    for (name, getter, setter) in accessors {
+        let name = CString::new(name).unwrap_or_default();
+        // SAFETY: an accessor of the object, which takes the getter and setter.
+        unsafe {
+            let atom = qjs::JS_NewAtom(cx, name.as_ptr());
+            qjs::JS_DefinePropertyGetSet(
+                cx,
+                obj,
+                atom,
+                getter,
+                setter,
+                (qjs::JS_PROP_ENUMERABLE | qjs::JS_PROP_CONFIGURABLE) as c_int,
+            );
+            qjs::JS_FreeAtom(cx, atom);
+        }
     }
     for constant in &module.constants {
         use nsh_core::element::ConstantValue;
@@ -990,42 +1088,6 @@ fn prop_keys(cx: *mut JsContext, index: usize, spec: &ComponentSpec) -> Option<R
     Some(keys)
 }
 
-/// A function returning `props[key]` (read when the renderer calls it).
-fn prop_reader(cx: *mut JsContext, props: JsValue, key: &str) -> JsValue {
-    let mut data = [props, new_string(cx, key)];
-    // SAFETY: the function keeps dups of `data`; our string is freed.
-    unsafe {
-        let f = qjs::JS_NewCFunctionData(cx, Some(read_prop), 0, 0, 2, data.as_mut_ptr());
-        qjs::JS_FreeValue(cx, data[1]);
-        f
-    }
-}
-
-unsafe extern "C" fn read_prop(
-    cx: *mut JsContext,
-    _this: JsValue,
-    _argc: c_int,
-    _argv: *mut JsValue,
-    _magic: c_int,
-    data: *mut JsValue,
-) -> JsValue {
-    // SAFETY: two data values (`prop_reader`): the props and the key, a
-    // string; the atom is freed.
-    unsafe {
-        let (props, key) = (*data, *data.add(1));
-        if !qjs::JS_IsObject(props) {
-            return UNDEFINED;
-        }
-        let atom = qjs::JS_ValueToAtom(cx, key);
-        if atom == qjs::JS_ATOM_NULL {
-            return qjs::JS_EXCEPTION;
-        }
-        let v = qjs::JS_GetProperty(cx, props, atom);
-        qjs::JS_FreeAtom(cx, atom);
-        v
-    }
-}
-
 /// Renders a Rust component: `render(props)` is the component's function.
 unsafe extern "C" fn render(
     cx: *mut JsContext,
@@ -1067,7 +1129,7 @@ fn render_component(
         let r = dom::set_prop_value(cx, holder.1, "componentSlot", slot_name);
         unsafe { qjs::JS_FreeValue(cx, slot_name) };
         r?;
-        let reader = Owned(cx, prop_reader(cx, props, slot));
+        let reader = Owned(cx, dom::prop_reader(cx, props, slot));
         dom::insert_value_at(cx, holder.1, reader.1, None)?;
         dom::insert_node(cx, node, holder.1, None)?;
         if anchor.is_none() {
@@ -1084,7 +1146,7 @@ fn render_component(
             if !has(cx, props, key) {
                 continue;
             }
-            let getter = prop_reader(cx, props, key);
+            let getter = dom::prop_reader(cx, props, key);
             let k = CString::new(*key).unwrap_or_default();
             unsafe {
                 let atom = qjs::JS_NewAtom(cx, k.as_ptr());
@@ -1155,7 +1217,24 @@ fn render_component(
     let handles_events = !handled.is_empty();
     if handles_events {
         let id = dom::node_id(cx, node).unwrap_or(0);
-        components(cx).handled.borrow_mut().insert(id, handled);
+        // SAFETY: this table owns its reference until the host or VM is disposed.
+        let props = Owned(cx, unsafe { qjs::JS_DupValue(cx, props) });
+        components(cx).handled.borrow_mut().insert(
+            id,
+            Handlers {
+                names: handled,
+                props,
+            },
+        );
+        // The core's presence record (Scope::has_listeners) must see TSX
+        // handlers too, not only Rust-parent registrations.
+        crate::dom::shared(cx)
+            .ops
+            .borrow_mut()
+            .push(nsh_core::Op::SetListened {
+                host: id,
+                listened: true,
+            });
         let mut cdata = [qjs::JS_NewFloat64(id as f64)];
         // SAFETY: the function keeps a dup of `cdata`; the owner takes it.
         let cleanup = unsafe {
@@ -1168,10 +1247,13 @@ fn render_component(
     let lazy = (spec.lazy_children && spec.takes_children() && has(cx, props, "children"))
         .then(|| Owned(cx, reactive::new_signal(cx, qjs::JS_FALSE)));
     // Render functions: what they rendered, by (prop, key): `[holder,
-    // root]`, the roots disposed with the component.
+    // root]`, the roots disposed with the component. Made for a component
+    // with render props even when the app passes none: a function in a
+    // prop's data (a table column's `renderCell`) renders through it too.
     let renders = spec
         .renderers()
-        .any(|r| has(cx, props, r))
+        .next()
+        .is_some()
         // SAFETY: a new object.
         .then(|| Owned(cx, unsafe { qjs::JS_NewObject(cx) }));
     if let Some(renders) = &renders {
@@ -1241,7 +1323,7 @@ fn render_component(
     // Before the slots' holders: clearing the children must not remove
     // them.
     if spec.takes_children() && has(cx, props, "children") {
-        let reader = Owned(cx, prop_reader(cx, props, "children"));
+        let reader = Owned(cx, dom::prop_reader(cx, props, "children"));
         let children = match &lazy {
             Some(shown) => {
                 let c = Owned(cx, dom::cond_value(cx, shown.1, reader.1));
@@ -1283,7 +1365,8 @@ impl Drop for Owned {
     }
 }
 
-/// A run of a component's props effect: sends the props that changed.
+/// A run of a component's props effect: sends the props that changed. The
+/// ops it queues are one run, which the core applies in one batch.
 unsafe extern "C" fn props_run(
     cx: *mut JsContext,
     _this: JsValue,
@@ -1292,6 +1375,18 @@ unsafe extern "C" fn props_run(
     _magic: c_int,
     data: *mut JsValue,
 ) -> JsValue {
+    dom::begin_prop_run(cx);
+    // SAFETY: the same data values.
+    let result = unsafe { send_props(cx, data) };
+    dom::end_prop_run(cx);
+    result
+}
+
+/// The body of [`props_run`].
+///
+/// # Safety
+/// `data` holds the four data values of `render_component`.
+unsafe fn send_props(cx: *mut JsContext, data: *mut JsValue) -> JsValue {
     // SAFETY: four data values (`render_component`).
     let (node, props, prev, index) = unsafe { (*data, *data.add(1), *data.add(2), data.add(3)) };
     let index = spec_index(cx, index);
@@ -1438,6 +1533,10 @@ unsafe extern "C" fn call_method(
     // SAFETY: QuickJS passes `argc` live arguments.
     let args = unsafe { crate::web::js::Args::new(argc, argv) };
     let make = method.call;
+    // What the running listener wrote reaches the component first: its
+    // props follow the app's signals through effects, which a listener's
+    // batch runs only at its end.
+    nsh_core::reactive::flush(crate::reactive::Js::new(cx));
     // A wrong argument's error names the component (`Stepper.setValue`).
     crate::classes::send(cx, this, args, method.promises(), |host| {
         make(host)
@@ -1580,13 +1679,23 @@ impl Renders {
         ) else {
             return Ok(());
         };
-        let f = Owned(ctx, get(ctx, self.props, &prop));
+        // A function given in data (`func`), else the prop's.
+        let given = Owned(ctx, get(ctx, data, "func"));
+        // SAFETY: a live value.
+        let f = if unsafe { qjs::JS_IsFunction(ctx, given.1) } {
+            given
+        } else {
+            Owned(ctx, get(ctx, self.props, &prop))
+        };
         // SAFETY: a live value.
         if !unsafe { qjs::JS_IsFunction(ctx, f.1) } {
             return Ok(());
         }
         let value = Owned(ctx, get(ctx, data, "value"));
         let spread = Owned(ctx, get(ctx, data, "spread"));
+        let inline_val = Owned(ctx, get(ctx, data, "inline"));
+        // SAFETY: `inline_val` is a live JS value.
+        let inline = unsafe { qjs::JS_ToBool(ctx, inline_val.1) } > 0;
         // The function as the prop holds it now, with the value (and
         // whether the value is its arguments: an `InContext`'s).
         let call = Owned(
@@ -1606,23 +1715,41 @@ impl Renders {
         let entry = Owned(ctx, get(ctx, self.renders, &slot));
         // SAFETY: a live value.
         if unsafe { qjs::JS_IsObject(entry.1) } {
-            // SAFETY: an entry made below; the signal is its third item.
-            let signal = Owned(ctx, unsafe { qjs::JS_GetPropertyUint32(ctx, entry.1, 2) });
-            reactive::set_signal(ctx, signal.1, call.take());
-            // A throw in the content's effect is the render's error.
-            let r = reactive::finish_value(ctx, UNDEFINED);
-            // SAFETY: an inline tag check.
-            return if unsafe { qjs::JS_IsException(r) } {
-                Err(r)
-            } else {
-                Ok(())
+            // SAFETY: an entry made below; item 2 is the signal and item 3 is `inline`.
+            let was_inline = unsafe {
+                let prev = Owned(ctx, qjs::JS_GetPropertyUint32(ctx, entry.1, 3));
+                qjs::JS_ToBool(ctx, prev.1) > 0
             };
+            if was_inline == inline {
+                // SAFETY: an entry made below; the signal is its third item.
+                let signal = Owned(ctx, unsafe { qjs::JS_GetPropertyUint32(ctx, entry.1, 2) });
+                reactive::set_signal(ctx, signal.1, call.take());
+                // A throw in the content's effect is the render's error.
+                let r = reactive::finish_value(ctx, UNDEFINED);
+                // SAFETY: an inline tag check.
+                return if unsafe { qjs::JS_IsException(r) } {
+                    Err(r)
+                } else {
+                    Ok(())
+                };
+            }
+            drop(entry);
+            if let Some((old_holder, old_root)) = self.take(ctx, &slot) {
+                reactive::dispose_owner(ctx, old_root);
+                let node = Owned(ctx, dom::node_value(ctx, self.host));
+                dom::remove_node(ctx, node.1, old_holder.1)?;
+            }
         }
         let signal = Owned(ctx, reactive::new_signal(ctx, call.1));
         let call_of = call_of(ctx)?;
+        let holder_tag = if inline {
+            nsh_core::Tag::Text
+        } else {
+            nsh_core::Tag::View
+        };
         let (root, made) = reactive::untracked_with(ctx, || {
             reactive::with_root_under(ctx, self.owner, || -> Result<Owned, JsValue> {
-                let holder = Owned(ctx, dom::create_element(ctx, nsh_core::Tag::View)?);
+                let holder = Owned(ctx, dom::create_element(ctx, holder_tag)?);
                 let name = Owned(ctx, new_string(ctx, &slot));
                 dom::set_prop_value(ctx, holder.1, "componentRender", name.1)?;
                 let content = Owned(
@@ -1650,6 +1777,7 @@ impl Renders {
                 V::dup(ctx, holder.1),
                 V::num(f64::from(root)),
                 V::dup(ctx, signal.1),
+                V::bool(inline),
             ],
         )
         .map_err(|_| qjs::JS_EXCEPTION)?;
@@ -1718,6 +1846,14 @@ unsafe extern "C" fn forget_handled(
         .handled
         .borrow_mut()
         .remove(&(id as nsh_core::NodeId));
+    // Best effort from a cleanup: the op queue may be borrowed meanwhile,
+    // and a stale `true` only keeps the component reporting (the safe side).
+    if let Ok(mut ops) = crate::dom::shared(ctx).ops.try_borrow_mut() {
+        ops.push(nsh_core::Op::SetListened {
+            host: id as nsh_core::NodeId,
+            listened: false,
+        });
+    }
     UNDEFINED
 }
 

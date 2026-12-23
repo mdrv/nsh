@@ -22,8 +22,9 @@ use std::{
 };
 
 use super::{
-    Answer, Component,
+    Answer, Component, ReadSignal, cleanup,
     reactive::Kept,
+    signal,
     task::{Action, Executor},
 };
 use crate::{
@@ -47,6 +48,7 @@ pub(crate) struct Target {
     /// The node, 0 while none carries it.
     node: Cell<NodeId>,
     executor: Weak<Executor>,
+    watches_direction: Cell<bool>,
 }
 
 /// What the element carrying a ref holds, to tell the ref where it is.
@@ -55,13 +57,28 @@ pub(crate) struct RefTarget(Rc<Target>);
 
 impl RefTarget {
     pub(crate) fn attach(&self, node: NodeId) {
-        self.0.node.set(node);
+        if self.0.node.replace(node) != node {
+            self.direction_changed();
+        }
     }
 
     /// Forgets `node` when it is the one carrying the ref.
     pub(crate) fn detach(&self, node: NodeId) {
         if self.0.node.get() == node {
             self.0.node.set(0);
+            self.direction_changed();
+        }
+    }
+
+    pub(crate) fn node(&self) -> Option<NodeId> {
+        Some(self.0.node.get()).filter(|&node| node != 0)
+    }
+
+    fn direction_changed(&self) {
+        if self.0.watches_direction.get()
+            && let Some(executor) = self.0.executor.upgrade()
+        {
+            executor.watches.borrow_mut().directions_dirty = true;
         }
     }
 }
@@ -89,7 +106,7 @@ pub struct FollowTarget(pub(crate) RefTarget);
 impl FollowTarget {
     /// The node carrying the ref now.
     pub(crate) fn node(&self) -> Option<NodeId> {
-        Some(self.0.0.node.get()).filter(|&n| n != 0)
+        self.0.node()
     }
 
     /// A target carried by `node`, with no ref behind it (the core's
@@ -99,6 +116,7 @@ impl FollowTarget {
         Self(RefTarget(Rc::new(Target {
             node: Cell::new(node),
             executor: Weak::new(),
+            watches_direction: Cell::new(false),
         })))
     }
 }
@@ -161,6 +179,170 @@ impl super::JsValue for ElementTarget {
     }
 }
 
+/// Ordered elements another one names for assistive technologies
+/// ([`super::Accessible::accessibility_controls`]): built from a single
+/// [`ElementRef`], an `Option<ElementRef>`, or a list (`Vec`, array,
+/// slice). Empty names none.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct ElementTargets(pub(crate) Vec<ElementTarget>);
+
+impl From<ElementRef> for ElementTargets {
+    fn from(element: ElementRef) -> Self {
+        Self(element.element_target().into_iter().collect())
+    }
+}
+
+impl From<Option<ElementRef>> for ElementTargets {
+    fn from(element: Option<ElementRef>) -> Self {
+        Self(
+            element
+                .and_then(|e| e.element_target())
+                .into_iter()
+                .collect(),
+        )
+    }
+}
+
+impl From<Vec<ElementRef>> for ElementTargets {
+    fn from(elements: Vec<ElementRef>) -> Self {
+        Self(
+            elements
+                .iter()
+                .filter_map(ElementRef::element_target)
+                .collect(),
+        )
+    }
+}
+
+impl From<&Vec<ElementRef>> for ElementTargets {
+    fn from(elements: &Vec<ElementRef>) -> Self {
+        Self::from(elements.as_slice())
+    }
+}
+
+impl<const N: usize> From<[ElementRef; N]> for ElementTargets {
+    fn from(elements: [ElementRef; N]) -> Self {
+        Self::from(elements.as_slice())
+    }
+}
+
+impl<const N: usize> From<&[ElementRef; N]> for ElementTargets {
+    fn from(elements: &[ElementRef; N]) -> Self {
+        Self::from(elements.as_slice())
+    }
+}
+
+impl From<&[ElementRef]> for ElementTargets {
+    fn from(elements: &[ElementRef]) -> Self {
+        Self(
+            elements
+                .iter()
+                .filter_map(ElementRef::element_target)
+                .collect(),
+        )
+    }
+}
+
+impl FromIterator<ElementRef> for ElementTargets {
+    fn from_iter<I: IntoIterator<Item = ElementRef>>(iter: I) -> Self {
+        Self(
+            iter.into_iter()
+                .filter_map(|e| e.element_target())
+                .collect(),
+        )
+    }
+}
+
+crate::static_reactive!(
+    ElementTargets: ElementTargets,
+    ElementRef,
+    Option<ElementRef>,
+    Vec<ElementRef>,
+);
+
+impl super::reactive::IntoReactive<ElementTargets> for &Vec<ElementRef> {
+    fn into_reactive(self) -> super::reactive::Reactive<ElementTargets> {
+        super::reactive::Reactive::Static(ElementTargets::from(self))
+    }
+}
+
+impl<const N: usize> super::reactive::IntoReactive<ElementTargets> for [ElementRef; N] {
+    fn into_reactive(self) -> super::reactive::Reactive<ElementTargets> {
+        super::reactive::Reactive::Static(ElementTargets::from(self))
+    }
+}
+
+impl<const N: usize> super::reactive::IntoReactive<ElementTargets> for &[ElementRef; N] {
+    fn into_reactive(self) -> super::reactive::Reactive<ElementTargets> {
+        super::reactive::Reactive::Static(ElementTargets::from(self))
+    }
+}
+
+impl super::reactive::IntoReactive<ElementTargets> for &[ElementRef] {
+    fn into_reactive(self) -> super::reactive::Reactive<ElementTargets> {
+        super::reactive::Reactive::Static(ElementTargets::from(self))
+    }
+}
+
+macro_rules! reactive_element_targets {
+    ($($source:ty),* $(,)?) => {$(
+        impl super::reactive::IntoReactive<ElementTargets> for super::reactive::Reactive<$source> {
+            fn into_reactive(self) -> super::reactive::Reactive<ElementTargets> {
+                self.map(ElementTargets::from)
+            }
+        }
+        impl super::reactive::IntoReactive<ElementTargets> for super::reactive::Signal<$source> {
+            fn into_reactive(self) -> super::reactive::Reactive<ElementTargets> {
+                super::reactive::Reactive::Bound(Rc::new(move || ElementTargets::from(self.get())))
+            }
+        }
+        impl super::reactive::IntoReactive<ElementTargets> for super::reactive::Memo<$source> {
+            fn into_reactive(self) -> super::reactive::Reactive<ElementTargets> {
+                super::reactive::Reactive::Bound(Rc::new(move || ElementTargets::from(self.get())))
+            }
+        }
+        impl super::reactive::IntoReactive<ElementTargets> for super::reactive::ReadSignal<$source> {
+            fn into_reactive(self) -> super::reactive::Reactive<ElementTargets> {
+                super::reactive::Reactive::Bound(Rc::new(move || ElementTargets::from(self.get())))
+            }
+        }
+    )*};
+}
+
+reactive_element_targets!(ElementRef, Option<ElementRef>, Vec<ElementRef>);
+
+impl<const N: usize> super::reactive::IntoReactive<ElementTargets>
+    for super::reactive::Reactive<[ElementRef; N]>
+{
+    fn into_reactive(self) -> super::reactive::Reactive<ElementTargets> {
+        self.map(ElementTargets::from)
+    }
+}
+
+impl<const N: usize> super::reactive::IntoReactive<ElementTargets>
+    for super::reactive::Signal<[ElementRef; N]>
+{
+    fn into_reactive(self) -> super::reactive::Reactive<ElementTargets> {
+        super::reactive::Reactive::Bound(Rc::new(move || ElementTargets::from(self.get())))
+    }
+}
+
+impl<const N: usize> super::reactive::IntoReactive<ElementTargets>
+    for super::reactive::Memo<[ElementRef; N]>
+{
+    fn into_reactive(self) -> super::reactive::Reactive<ElementTargets> {
+        super::reactive::Reactive::Bound(Rc::new(move || ElementTargets::from(self.get())))
+    }
+}
+
+impl<const N: usize> super::reactive::IntoReactive<ElementTargets>
+    for super::reactive::ReadSignal<[ElementRef; N]>
+{
+    fn into_reactive(self) -> super::reactive::Reactive<ElementTargets> {
+        super::reactive::Reactive::Bound(Rc::new(move || ElementTargets::from(self.get())))
+    }
+}
+
 impl ElementTarget {
     /// Node `node` (JS's ref).
     pub(crate) fn of_node(node: NodeId) -> Self {
@@ -207,6 +389,7 @@ impl ElementRef {
         Self(Kept::new(Rc::new(Target {
             node: Cell::new(0),
             executor: Rc::downgrade(executor),
+            watches_direction: Cell::new(false),
         })))
     }
 
@@ -214,6 +397,30 @@ impl ElementRef {
     /// lives).
     pub fn node(&self) -> Option<NodeId> {
         self.0.with(|t| t.node.get()).filter(|&n| n != 0)
+    }
+
+    /// Watches whether the element carrying the ref lays out right to left.
+    /// A ref without an element has no direction.
+    #[doc(hidden)]
+    pub fn layout_rtl(&self) -> ReadSignal<Option<bool>> {
+        let rtl = signal(None);
+        if let Some(target) = self.target()
+            && let Some(executor) = target.0.executor.upgrade()
+        {
+            target.0.watches_direction.set(true);
+            let watches = executor.watches.clone();
+            let id = watches.borrow_mut().add_direction(target, rtl);
+            let weak = Rc::downgrade(&watches);
+            cleanup(move || {
+                if let Some(watches) = weak.upgrade() {
+                    watches
+                        .borrow_mut()
+                        .directions
+                        .retain(|watch| watch.id != id);
+                }
+            });
+        }
+        rtl.read_only()
     }
 
     /// What an element carrying the ref holds; `None` once its owner is
@@ -245,6 +452,15 @@ impl ElementRef {
     /// disabled or hidden stays unfocused.
     pub fn focus(&self) {
         self.send(Command::Focus);
+    }
+
+    /// [`Self::focus`] for a view the pointer moved onto, without
+    /// scrolling it into view: it is where the pointer is, and a list
+    /// scrolled under a still pointer would otherwise go on scrolling as
+    /// the pointer meets the next row (a menu's items).
+    #[doc(hidden)]
+    pub fn focus_in_place(&self) {
+        self.send(Command::FocusInPlace);
     }
 
     /// [`Self::focus`] as `from` closes, given way to any other move of the
@@ -407,6 +623,19 @@ impl ElementRef {
         });
     }
 
+    /// Moves a scroll view's content by `delta` (along its axis), keeping a
+    /// drag, a glide or an animation going on: they move along, where
+    /// [`ElementRef::scroll_to`] ends them. For a component that changes
+    /// the size of what is above the rows the user sees and must keep them
+    /// where they are. A list ignores it: it keeps its rows in place itself.
+    #[doc(hidden)]
+    pub fn scroll_by(&self, delta: Point<Points>) {
+        self.send(Command::ScrollBy {
+            x: delta.x,
+            y: delta.y,
+        });
+    }
+
     /// Scrolls a list to `offset` along its axis.
     pub fn scroll_to_offset(&self, offset: Points, animated: bool) {
         self.send(Command::ScrollTo {
@@ -521,8 +750,8 @@ impl ElementRef {
     }
 
     /// Gives a web view's page `input` as the user's own: its events are
-    /// trusted. Needs the `webview.input` capability; macOS delivers it,
-    /// the other platforms ignore it for now
+    /// trusted. Needs the `webview.input` capability; macOS, Windows and
+    /// Android deliver it, the other platforms ignore it for now
     /// ([`web_input_available`](super::web_input_available) tells).
     pub fn send_input(&self, input: crate::WebInput) {
         self.send(Command::SendInput(input));
@@ -591,10 +820,12 @@ impl ElementRef {
     /// Passes a press on into the element: the innermost, topmost view in
     /// it under `press.page_position` (in its root view, as a pointer's)
     /// that hears presses gets `onPress`, its `position` in that view, with
-    /// the layout of the commit this call goes out with. Answers whether a
-    /// view took it. For a component whose own hit layer lies over content
-    /// the app renders (a table's cells): that content's pressable views
-    /// get the presses on them. The element's own `pointerEvents` do not
+    /// the layout of the commit this call goes out with; an input there
+    /// takes the focus with its caret at the press instead, as under a
+    /// pointer (where the platform can place it). Answers whether a view
+    /// took it. For a component whose own hit layer lies over content the
+    /// app renders (a table's cells): that content's pressable views and
+    /// inputs get the presses on them. The element's own `pointerEvents` do not
     /// count; press states stay the hit layer's, hovers are passed on with
     /// [`Self::hover_at`]. Await it in a task.
     pub fn press_at(&self, press: crate::PressEvent) -> Answer<bool> {
@@ -619,18 +850,31 @@ impl ElementRef {
     /// pointer left the element. For a component whose own hit layer lies
     /// over content the app renders (a table's cells), from the hit layer's
     /// `onMouseMove` and `onMouseLeave`. The element's own `pointerEvents`
-    /// do not count.
-    pub fn hover_at(&self, mouse: Option<crate::MouseEvent>) {
-        self.reach(|node, executor| executor.act(Action::HoverAt(node, mouse)));
+    /// do not count. Answers the cursor of the innermost view under the
+    /// pointer that sets one ([`crate::Cursor::Auto`] for none, or when the
+    /// pointer left), for the hit layer to show: the platforms pick the
+    /// cursor from the view under the pointer, which is the hit layer's.
+    pub fn hover_at(&self, mouse: Option<crate::MouseEvent>) -> Answer<crate::Cursor> {
+        let (answer, slot) = Answer::new();
+        let pending = slot.clone();
+        if self
+            .reach(|node, executor| executor.act(Action::HoverAt(node, mouse, pending)))
+            .is_none()
+        {
+            slot.borrow_mut().deliver(crate::Cursor::Auto);
+        }
+        answer
     }
 
-    /// How long the element's transitions run (`transition*`: the
-    /// longest duration plus its delay), with the styles of the commit
-    /// this call goes out with, so a class or style set before it counts;
-    /// zero when it has none or no rendered element carries the ref. The
-    /// platforms run transitions without reporting their end: a component
-    /// that keeps an element through its exit (a popup's ending style)
-    /// waits this long. Await it in a task.
+    /// How long the element's transitions run (`transition*`: the longest
+    /// duration plus its delay) and its keyframe animation with an end
+    /// (`animation*`: its delay and iterations; an endless one counts none),
+    /// whichever ends last, with the styles of the commit this call goes out
+    /// with, so a class or style set before it counts; zero when it has none or
+    /// no rendered element carries the ref. An animation still set then counts
+    /// in full, even one that has already run. The platforms run transitions
+    /// without reporting their end: a component that keeps an element through
+    /// its exit (a popup's ending style) waits this long. Await it in a task.
     pub fn transition_time(&self) -> Answer<std::time::Duration> {
         let (answer, slot) = Answer::new();
         let pending = slot.clone();
@@ -707,6 +951,8 @@ impl<C: Component> ComponentRef<C> {
     /// ([`super::Scope::methods`]), while one is mounted: Rust calls its
     /// methods directly (`stepper.api::<StepperApi>()?.set_value(5.0)`).
     pub fn api<A: super::Api>(&self) -> Option<Rc<A>> {
+        // Before the node: the handler's writes may have remounted it.
+        crate::reactive::flush(super::reactive::Rust);
         super::reactive::api_of::<A>(self.node()?)
     }
 }

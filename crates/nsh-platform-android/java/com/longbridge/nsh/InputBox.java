@@ -53,6 +53,11 @@ final class InputBox extends FrameLayout implements Node {
     /** The text as last reported or set. */
     private String known = "";
     private boolean multiline;
+
+    boolean multiline() {
+        return multiline;
+    }
+
     /** Not `readOnly`: the user (and `insertText`) can edit it. */
     private boolean editable = true;
     /** What return does (`submitBehavior`, resolved by the core; encode.rs's codes). */
@@ -60,6 +65,8 @@ final class InputBox extends FrameLayout implements Node {
     private int submit = SUBMIT_AND_BLUR;
     private boolean applying;
     private boolean configured;
+    /** The input type of the last props ({@link InputType}). */
+    private int inputType;
     /** {@link #configure} gives the focus back to the EditText, which has kept it for the app. */
     private boolean refocusing;
 
@@ -183,6 +190,15 @@ final class InputBox extends FrameLayout implements Node {
                 else if (code == android.view.KeyEvent.KEYCODE_ENTER) key("Enter");
                 else if (event.getUnicodeChar() != 0) key(String.valueOf((char) event.getUnicodeChar()));
                 return super.onKeyDown(code, event);
+            }
+
+            @Override
+            public void getFocusedRect(android.graphics.Rect r) {
+                // Android's directional search measures the views it could go to by this too, and TextView answers
+                // with the caret, a sliver at one side: a wide control beyond the field came out nearer, so an arrow
+                // skipped the field. Only a focused field is where its caret is.
+                if (isFocused()) super.getFocusedRect(r);
+                else getDrawingRect(r);
             }
 
             @Override
@@ -481,13 +497,24 @@ final class InputBox extends FrameLayout implements Node {
         return text.toString();
     }
 
+    /**
+     * {@code type} on the field. A number type gets {@link NumberKeys} rather than TextView's own listener, which
+     * drops a decimal comma (#6271).
+     */
+    private void setInputType(int type) {
+        edit.setInputType(type);
+        if ((type & InputType.TYPE_MASK_CLASS) == InputType.TYPE_CLASS_NUMBER) {
+            edit.setKeyListener(new NumberKeys(type, edit.getTextLocale()));
+        }
+    }
+
     void configure(float fontSizeDp, int weight, boolean italic, int color, String family, float letterSpacingDp,
                    int align, String placeholder, boolean hasPlaceholderColor, int placeholderColor,
                    boolean secure, int keyboard, int returnKey, int capitalize, boolean autoCorrect,
                    boolean multiline, int maxLength, boolean editable, boolean autoFocus, boolean selectOnFocus,
                    boolean hasSelectionColor, int selectionColor, boolean hasCaretColor, int caretColor,
-                   int submit, boolean rtl, int fontVariant) {
-        boolean wasEditable = this.editable;
+                   int submit, boolean rtl, String fontFeatures, String fontAxes) {
+        boolean wasEditable = this.editable, wasMultiline = this.multiline;
         boolean restart = ((this.submit != submit && multiline) || (!wasEditable && editable)) && configured;
         this.multiline = multiline;
         this.editable = editable;
@@ -495,7 +522,6 @@ final class InputBox extends FrameLayout implements Node {
         edit.setTextSize(TypedValue.COMPLEX_UNIT_PX, fontSizeDp * mounter.density);
         edit.setTextColor(color);
         edit.setLetterSpacing(TextLayouts.letterSpacing(letterSpacingDp, fontSizeDp));
-        edit.setFontFeatureSettings(TextLayouts.features(fontVariant));
         int horizontal = TextLayouts.horizontalGravity(align, rtl);
         edit.setGravity(horizontal | (multiline ? Gravity.TOP : Gravity.CENTER_VERTICAL));
         edit.setHint(placeholder);
@@ -534,13 +560,21 @@ final class InputBox extends FrameLayout implements Node {
             type |= InputType.TYPE_NUMBER_VARIATION_PASSWORD;
         }
         int selectionStart = edit.getSelectionStart(), selectionEnd = edit.getSelectionEnd();
-        // Before the input type: setSingleLine replaces a password's
-        // transformation (the text would show).
-        edit.setSingleLine(!multiline);
-        if (multiline) edit.setMaxLines(Integer.MAX_VALUE);
-        edit.setInputType(type);
+        // Only as they change: each of these restarts the input method, which ends the word it is composing (the
+        // pinyin typed so far stays as letters). A field that turns red as its text changes keeps the composition.
+        boolean retyped = !configured || type != inputType || multiline != wasMultiline || editable != wasEditable;
+        inputType = type;
+        if (retyped) {
+            // Before the input type: setSingleLine replaces a password's
+            // transformation (the text would show).
+            edit.setSingleLine(!multiline);
+            if (multiline) edit.setMaxLines(Integer.MAX_VALUE);
+            setInputType(type);
+        }
         // After the input type: password types reset the typeface to monospace.
-        edit.setTypeface(TextLayouts.typeface(family, weight, italic));
+        edit.setTypeface(TextLayouts.typeface(family, weight, italic, fontAxes));
+        edit.setFontFeatureSettings(fontFeatures);
+        edit.setFontVariationSettings(TextLayouts.paintAxes(weight, fontAxes));
         // The whole selection, not only its end: an update while the text is
         // selected (`selectTextOnFocus`, then a prop set from `onFocus`) keeps it.
         if (selectionStart >= 0 && selectionEnd >= 0 && Math.max(selectionStart, selectionEnd) <= edit.length()) {
@@ -555,13 +589,14 @@ final class InputBox extends FrameLayout implements Node {
             case 5: ime = EditorInfo.IME_ACTION_SEND; break;
             default: ime = multiline && submit == NEWLINE ? EditorInfo.IME_ACTION_NONE : EditorInfo.IME_ACTION_DONE;
         }
+        restart |= configured && ime != edit.getImeOptions();
         edit.setImeOptions(ime);
         edit.setFilters(maxLength >= 0 ? new InputFilter[] {new CharLengthFilter(maxLength)} : new InputFilter[0]);
         // `readonly` keeps focus and selection, as the docs say: the text selects as a selectable TextView's does (a
         // long press on a word, the handles, Copy) while no key listener edits it and no keyboard comes up. Disabling
         // the EditText instead, as before, took the selection away too.
-        // Every time: the input type set above brings back a key listener.
-        if (!editable) edit.setKeyListener(null);
+        // The input type set above brings back a key listener.
+        if (!editable && retyped) edit.setKeyListener(null);
         if (editable == edit.isTextSelectable()) {
             // Either way TextView sets the text again, which puts the caret at 0: the selection stays where it was
             // (an editor's hidden input keeps the caret its editor has), and the move there and back is not one to
@@ -579,9 +614,9 @@ final class InputBox extends FrameLayout implements Node {
                     edit.setTextIsSelectable(true);
                 } else {
                     edit.setTextIsSelectable(false);
-                    edit.setInputType(type);
+                    setInputType(type);
                     // As above: a password type set again resets the typeface.
-                    edit.setTypeface(TextLayouts.typeface(family, weight, italic));
+                    edit.setTypeface(TextLayouts.typeface(family, weight, italic, fontAxes));
                     edit.setMovementMethod(ArrowKeyMovementMethod.getInstance());
                     edit.setFocusableInTouchMode(true);
                     edit.setClickable(true);
@@ -610,7 +645,7 @@ final class InputBox extends FrameLayout implements Node {
         // TextView's own `selectAllOnFocus`: any focus (a tap, a key, `requestFocus`) selects the text; a tap that
         // focuses keeps that selection rather than placing the caret, and one on the focused field places it.
         edit.setSelectAllOnFocus(selectOnFocus);
-        edit.setHighlightColor(hasSelectionColor ? (selectionColor & 0x00ffffff) | 0x55000000 : 0x5533b5e5);
+        edit.setHighlightColor(hasSelectionColor ? TextBox.highlightColor(selectionColor) : 0x5533b5e5);
         tintHandles(hasSelectionColor ? selectionColor : null);
         boolean first = !configured;
         configured = true;
@@ -643,7 +678,7 @@ final class InputBox extends FrameLayout implements Node {
             // the others still take the color.
             if (d == null) continue;
             d = d.mutate();
-            if (color != null) d.setTint(color);
+            if (color != null) d.setTint(SelectionColors.handle(color));
             if (i == 0) edit.setTextSelectHandleLeft(d);
             else if (i == 1) edit.setTextSelectHandleRight(d);
             else edit.setTextSelectHandle(d);
@@ -693,7 +728,7 @@ final class InputBox extends FrameLayout implements Node {
         };
         if (java.util.Arrays.equals(now, caret)) return;
         System.arraycopy(now, 0, caret, 0, 4);
-        mounter.eventMap(id, Native.CARET_MOVE, new String[] {"caretX", "caretY", "caretWidth", "caretHeight"},
+        mounter.eventMap(id, Native.CARET_MOVE, new String[] {"boundsX", "boundsY", "boundsWidth", "boundsHeight"},
                 new Object[] {(double) now[0], (double) now[1], (double) now[2], (double) now[3]});
     }
 
@@ -1203,6 +1238,9 @@ final class InputBox extends FrameLayout implements Node {
     @Override
     protected void onDetachedFromWindow() {
         cancelPendingFocus();
+        // The edit menu is started from the root view, so it outlives the field: end it with the field.
+        closeEditMenu();
+        finishTextActions();
         super.onDetachedFromWindow();
     }
 

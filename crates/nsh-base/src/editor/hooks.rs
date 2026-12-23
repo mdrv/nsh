@@ -9,14 +9,23 @@
 //!
 //! Where the text is in the root view: the editor measures its box and the
 //! rows' box (`ElementRef::measure`) when they are laid out, and each
-//! pointer event over the rows tells where they are exactly then. The
-//! offset of the rows in the editor moves only with the editor's own
-//! scrolling, which it knows; so a box of the text is placed with what was
-//! last seen and the scrolling since.
+//! pointer event over the rows tells where they are exactly then. Its box
+//! in the root view is also watched (`watch_measure`): scrolling or moving
+//! a view around the editor changes the editor's place without changing
+//! its frame in its parent, and without any pointer event reaching a hit
+//! layer that lets them through. The offset of the rows in the editor
+//! moves only with the editor's own scrolling, which it knows; so a box of
+//! the text is placed with what was last seen and the scrolling since.
 
-use std::{cell::RefCell, ops::Range, rc::Rc, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    ops::Range,
+    rc::Rc,
+    time::Duration,
+};
 
 use nsh_core::{
+    element::watch_measure,
     keymap::Modifiers,
     prelude::*,
     time::{Instant, now},
@@ -146,6 +155,9 @@ pub(crate) struct Hooks {
     /// The rows' box.
     pub(crate) rows: ElementRef,
     place: Rc<RefCell<Option<Place>>>,
+    /// The editor's outer view's top left in the root view, as the
+    /// measure watch last saw it.
+    outer_page: Rc<Cell<Option<Point<Points>>>>,
     /// Changes when `place` is measured again.
     placed: Signal<u64>,
     hover: Rc<RefCell<Hover>>,
@@ -157,6 +169,7 @@ impl Hooks {
             outer: element_ref(),
             rows: element_ref(),
             place: Rc::default(),
+            outer_page: Rc::new(Cell::new(None)),
             placed: signal(0),
             hover: Rc::default(),
         }
@@ -265,6 +278,16 @@ pub(crate) fn utf16_offset(buffer: &Buffer, offset: usize) -> u32 {
     u32::try_from(units).unwrap_or(u32::MAX)
 }
 
+/// The primary selection's start and end as UTF-16 code unit offsets into
+/// the text.
+pub(crate) fn selection_utf16(st: &State) -> (u32, u32) {
+    let selection = st.selections.primary();
+    (
+        utf16_offset(&st.buffer, selection.start()),
+        utf16_offset(&st.buffer, selection.end()),
+    )
+}
+
 /// The byte offset of UTF-16 offset `units`: past the end, the end; inside
 /// a surrogate pair, the start of its character.
 pub(crate) fn byte_offset(buffer: &Buffer, units: u32) -> usize {
@@ -349,32 +372,103 @@ impl Ed {
             ed.scroll_y.get();
             ed.end_hover();
         });
+        // The horizontal scroll view is made or gone with the wrap, and starts
+        // at 0: what the signal last held does not carry over.
+        let ed = self.clone();
+        let first = Cell::new(true);
+        effect(move || {
+            ed.props.soft_wrap.get();
+            if !first.replace(false) {
+                untracked(|| ed.scroll_x.set(px(0.0)));
+            }
+        });
         let ed = self.clone();
         let gutter = computed(move || {
             ed.text_rev.get();
-            let digits = ed.st.borrow().buffer.line_count().max(1).ilog10();
-            (ed.props.line_numbers.get(), ed.props.folding.get(), digits)
+            let st = ed.st.borrow();
+            let digits = st.buffer.line_count().max(1).ilog10();
+            (
+                ed.props.line_numbers.get(),
+                ed.props.folding.get(),
+                st.has_gutter_marks(),
+                digits,
+            )
         });
         let ed = self.clone();
         effect(move || {
             gutter.get();
             ed.measure_place();
         });
+        // The editor can move in its root view without a layout of its own
+        // (an ancestor scroll view or an animated view around it), and its
+        // own hit layer may let pointer events through: keep the origin
+        // from the watch, in the batch that moves it.
+        let ed = self.clone();
+        watch_measure(
+            move || ed.hooks.outer.node(),
+            move |m: &Measurement, _: Size<Points>| {
+                ed.outer_measured(m.page);
+            },
+        );
+    }
+
+    /// The editor's outer view's top left in the root view: the last
+    /// `place` written keeps this origin, and one measured earlier does
+    /// not overwrite it when it answers after a later layout.
+    fn outer_measured(&self, page: Point<Points>) {
+        self.hooks.outer_page.set(Some(page));
+        if let Some(place) = self.hooks.place.borrow_mut().as_mut() {
+            place.page = page;
+        }
     }
 
     /// Measures where the editor and its rows are (after a layout).
     pub(crate) fn measure_place(&self) {
         let ed = self.clone();
-        spawn(async move {
+        self.spawn(async move {
+            let wrap = ed.props.soft_wrap.get_untracked();
             let outer = ed.hooks.outer.measure();
             let rows = ed.hooks.rows.measure();
-            let (Some(outer), Some(rows)) = (outer.await, rows.await) else {
+            let vertical = ed.vscroll.measure();
+            // Wrapped text has no horizontal scroll view.
+            let horizontal = (!wrap).then(|| ed.hscroll.measure());
+            let (Some(outer), Some(rows), Some(vertical)) =
+                (outer.await, rows.await, vertical.await)
+            else {
                 return;
             };
+            let viewport_x = match horizontal {
+                Some(horizontal) => {
+                    let Some(horizontal) = horizontal.await else {
+                        return;
+                    };
+                    horizontal.page.x - outer.page.x
+                }
+                None => px(0.0),
+            };
+            // The rows' place in the editor is where the scroll views really
+            // have them, so the scroll is the one that put them there: the
+            // rows' top left in the scroll content (laid out with them, in
+            // the content part: `rows_left`, `rows_top`) plus where the
+            // scroll content's viewport starts in the editor (past the
+            // gutter, inside a border), less that place. The scroll signal
+            // can run ahead of the view (`set_scroll_offset`), so it is not
+            // read here.
+            let rows_in_editor = rows.page - outer.page;
+            let viewport = Point::new(viewport_x, vertical.page.y - outer.page.y);
+            let content = Point::new(ed.rows_left.get_untracked(), ed.rows_top.get_untracked());
+            let mut scroll = viewport + content - rows_in_editor;
+            if wrap {
+                // The text does not scroll sideways.
+                scroll.x = px(0.0);
+            }
+            // A measurement can answer after a later layout moved the
+            // editor in its root view: the watch has the newest origin.
+            let page = ed.hooks.outer_page.get().unwrap_or(outer.page);
             *ed.hooks.place.borrow_mut() = Some(Place {
-                page: outer.page,
-                rows: rows.page - outer.page,
-                scroll: ed.scroll_offset(),
+                page,
+                rows: rows_in_editor,
+                scroll,
             });
             ed.hooks.placed.update(|n| *n += 1);
         });
@@ -473,7 +567,7 @@ impl Ed {
             hover.waiting = true;
         }
         let ed = self.clone();
-        spawn(async move {
+        self.spawn(async move {
             loop {
                 let moved = ed.hooks.hover.borrow().pointer.map(|p| p.moved);
                 let Some(moved) = moved else { break };
@@ -591,7 +685,7 @@ impl Ed {
 
     pub(crate) fn set_scroll_offset(&self, offset: Point<Points>) {
         // The last scroll asked for wins over a reveal still waiting.
-        self.drop_pending_reveal();
+        self.drop_owed();
         let y = offset.y.max(px(0.0));
         self.scroll_y.set(y);
         self.vscroll.scroll_to(Point::new(px(0.0), y), false);
@@ -623,6 +717,13 @@ impl Ed {
     pub(crate) fn offset_to_position(&self, offset: u32) -> EditorPosition {
         let st = self.st.borrow();
         st.position(byte_offset(&st.buffer, offset))
+    }
+
+    pub(crate) fn offset_at(&self, page: Point<Points>) -> Option<u32> {
+        let place = (*self.hooks.place.borrow())?;
+        let local = page - place.page - place.rows_at(self.scroll_offset());
+        let st = self.st.borrow();
+        Some(utf16_offset(&st.buffer, st.offset_at(local)))
     }
 
     pub(crate) fn position_to_offset(&self, position: EditorPosition) -> u32 {
@@ -671,6 +772,7 @@ mod tests {
         let font = Font {
             family: "monospace".into(),
             size: px(13.0),
+            weight: FontWeight::NORMAL,
             line_height: px(20.0),
         };
         let measure: Rc<dyn Fn(&str) -> Points> =
@@ -807,6 +909,40 @@ mod tests {
         for offset in [0, 1, 5, 6, 7, buffer.len()] {
             assert_eq!(byte_offset(&buffer, utf16_offset(&buffer, offset)), offset);
         }
+    }
+
+    #[test]
+    fn selection_utf16_uses_the_primary_selection() {
+        let mut st = state("aé中😀z");
+        assert_eq!(selection_utf16(&st), (0, 0));
+        st.selections = Selections::single(Selection::new(0, 1));
+        assert_eq!(selection_utf16(&st), (0, 1));
+        st.selections = Selections::single(Selection::new(1, 3));
+        assert_eq!(selection_utf16(&st), (1, 2));
+        st.selections = Selections::single(Selection::new(3, 6));
+        assert_eq!(selection_utf16(&st), (2, 3));
+        st.selections = Selections::single(Selection::new(6, 10));
+        assert_eq!(selection_utf16(&st), (3, 5));
+        st.selections = Selections::single(Selection::new(10, 3));
+        assert_eq!(selection_utf16(&st), (2, 5));
+        st.selections = Selections::new(
+            vec![
+                Selection::new(0, 1),
+                Selection::new(10, 6),
+                Selection::new(1, 6),
+            ],
+            2,
+        );
+        assert_eq!(selection_utf16(&st), (1, 3));
+        st.selections = Selections::new(
+            vec![
+                Selection::new(0, 1),
+                Selection::new(10, 6),
+                Selection::new(1, 6),
+            ],
+            1,
+        );
+        assert_eq!(selection_utf16(&st), (3, 5));
     }
 
     #[test]

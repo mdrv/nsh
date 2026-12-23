@@ -15,7 +15,9 @@ use nsh_core::{
 };
 
 use super::{
-    compat, protocol,
+    compat,
+    handles::{Callbacks, Instances},
+    protocol,
     values::{Value, invoke},
 };
 
@@ -36,11 +38,13 @@ pub(super) struct Bindings {
     own: Weak<Self>,
     frames: RefCell<Vec<Frame>>,
     pub(super) ops: RefCell<Vec<Op>>,
+    /// Where in `ops` each run of one component's props begins and ends.
+    pub(super) prop_runs: RefCell<nsh_core::PropRuns>,
     pub(super) posts: RefCell<Posts>,
     pub(super) system: RefCell<System>,
     pub(super) classes: RefCell<Vec<&'static ClassDef>>,
-    instances: RefCell<Vec<Option<Rc<dyn ClassInstance>>>>,
-    callbacks: RefCell<HashMap<u32, Weak<BrowserCallback>>>,
+    instances: RefCell<Instances<dyn ClassInstance>>,
+    callbacks: RefCell<Callbacks<BrowserCallback>>,
     pending: RefCell<HashMap<u32, JsCall>>,
     primitive_callbacks: RefCell<Vec<Weak<BrowserCallback>>>,
     /// The Rust behind the functions `new_function` made, until their
@@ -76,6 +80,7 @@ impl Bindings {
             own: own.clone(),
             frames: RefCell::default(),
             ops: RefCell::default(),
+            prop_runs: RefCell::default(),
             posts: RefCell::new(Posts::new()),
             system: RefCell::default(),
             classes: RefCell::default(),
@@ -125,31 +130,19 @@ impl Bindings {
         }
     }
     fn keep_instance(&self, instance: Rc<dyn ClassInstance>) -> u32 {
-        let mut instances = self.instances.borrow_mut();
-        if let Some(id) = instances
-            .iter()
-            .position(|old| old.as_ref().is_some_and(|old| Rc::ptr_eq(old, &instance)))
-        {
-            return id as u32 + 1;
-        }
-        let id = instances.len() as u32 + 1;
-        instances.push(Some(instance));
-        id
+        self.instances.borrow_mut().keep(instance)
     }
     pub(super) fn release_instance(&self, id: u32) {
-        let instance = self
-            .instances
-            .borrow_mut()
-            .get_mut(id.wrapping_sub(1) as usize)
-            .and_then(Option::take);
+        // Dropped once the table is no longer borrowed: its drop may reach
+        // back into the bindings.
+        let instance = self.instances.borrow_mut().release(id);
         drop(instance);
     }
     /// Match the native collector's conservative Trace contract. A Rust
     /// task or another instance retaining this value is an external root.
     pub(super) fn trace_edges(&self, edges: &mut Vec<(u32, u32, u32, u32)>) {
         let instances = self.instances.borrow();
-        for (index, instance) in instances.iter().enumerate() {
-            let Some(instance) = instance else { continue };
+        for (id, instance) in instances.iter() {
             if Rc::strong_count(instance) != 1 {
                 continue;
             }
@@ -161,7 +154,7 @@ impl Bindings {
                     && let Ok(value) = callback.value.try_borrow()
                     && let Some(value) = &*value
                 {
-                    edges.push((0, index as u32 + 1, 0, value.0));
+                    edges.push((0, id, 0, value.0));
                 }
             }));
         }
@@ -178,12 +171,13 @@ impl Bindings {
         let instances = self.instances.take();
         let functions = self.functions.take();
         let ops = self.ops.take();
+        self.prop_runs.borrow_mut().forget();
         // Externally retained callbacks may outlive this app. Release their
         // arena handles now, before a later run installs a different arena.
         let callbacks = self.callbacks.take();
         let primitives = self.primitive_callbacks.take();
         for callback in callbacks
-            .into_values()
+            .into_weak()
             .chain(primitives)
             .filter_map(|c| c.upgrade())
         {
@@ -207,16 +201,14 @@ impl Bindings {
             return callback;
         }
         let id = invoke(33, id(raw), 0, 0, 0.0) as u32;
-        if let Some(callback) = self.callbacks.borrow().get(&id).and_then(Weak::upgrade) {
+        if let Some(callback) = self.callbacks.borrow().get(id) {
             return callback;
         }
         let callback = Rc::new(BrowserCallback {
             host: self.own.clone(),
             value: RefCell::new(Some(Value::borrowed(id_raw(raw)))),
         });
-        self.callbacks
-            .borrow_mut()
-            .insert(id, Rc::downgrade(&callback));
+        self.callbacks.borrow_mut().insert(id, &callback);
         callback
     }
     pub(super) fn run_call(&self, mut call: JsCall) {
@@ -433,12 +425,18 @@ impl JsHost for Bindings {
     fn node_value(&self, node: u32) -> JsRaw {
         raw(invoke(15, node, 0, 0, 0.0) as u32)
     }
+    fn animated_value(&self, value: JsRaw) -> Option<nsh_core::animation::NodeId> {
+        let v = Value::borrowed(id(value));
+        let node = v.get("__av").ok()?.as_number()?;
+        if !node.is_finite() || node <= 0.0 || node.fract() != 0.0 || node > u32::MAX as f64 {
+            return None;
+        }
+        let set = v.get("set").ok()?;
+        (invoke(0, set.0, 0, 0, 0.0) as u32 == 6).then_some(node as u32)
+    }
     fn instance(&self, value: JsRaw) -> Option<Rc<dyn ClassInstance>> {
-        let index = invoke(29, id(value), 0, 0, 0.0) as u32;
-        self.instances
-            .borrow()
-            .get(index.wrapping_sub(1) as usize)
-            .and_then(Clone::clone)
+        let id = invoke(29, id(value), 0, 0, 0.0) as u32;
+        self.instances.borrow().get(id).cloned()
     }
     fn callback(&self, value: JsRaw) -> Option<Rc<dyn CallbackHandle>> {
         (self.kind(value) == JsKind::Function)
@@ -501,19 +499,11 @@ impl JsHost for Bindings {
             J::Bool(v) => self.new_bool(*v),
             J::Number(v) => self.new_number(v.as_f64().unwrap_or(f64::NAN)),
             J::String(v) => self.new_string(v)?,
-            J::Array(items) => {
-                let mut out = Vec::new();
-                for item in items {
-                    out.push(Value(id(self.json(item)?)));
-                }
-                owned(Value::array(out)?)
-            }
-            J::Object(fields) => {
-                let out = Value::object()?;
-                for (key, value) in fields {
-                    out.set(key, &Value(id(self.json(value)?)))?;
-                }
-                owned(out)
+            J::Array(items) if items.is_empty() => owned(Value::array([])?),
+            J::Object(fields) if fields.is_empty() => owned(Value::object()?),
+            J::Array(_) | J::Object(_) => {
+                let encoded = serde_json::to_string(value).map_err(|e| PropError(e.to_string()))?;
+                owned(Value::from_json(&encoded)?)
             }
         })
     }

@@ -165,6 +165,9 @@ pub struct Function {
     /// A getter of the module's object (`#[getter]`: `process.env`), read
     /// as a property and never a named export of a flat module.
     pub getter: bool,
+    /// A setter of the module's object (`#[setter]`: `MediaSession.metadata`),
+    /// written as a property and never a named export of a flat module.
+    pub setter: bool,
     /// The signatures TypeScript sees instead of the one above, when the
     /// result's type depends on the arguments (`#[overload(..)]`).
     pub overloads: &'static [Overload],
@@ -202,6 +205,8 @@ pub struct FunctionSpec {
     pub call: FunctionCall,
     /// A getter of the module's object ([`Function::getter`]).
     pub getter: bool,
+    /// A setter of the module's object ([`Function::setter`]).
+    pub setter: bool,
     /// The signatures TypeScript sees instead ([`Function::overloads`]).
     pub overloads: Vec<OverloadSpec>,
 }
@@ -252,24 +257,44 @@ impl ModuleSpec {
                 params: f
                     .params
                     .iter()
-                    .map(|(n, ts, optional)| (*n, ts(&mut types), *optional))
+                    .map(|(n, ts, optional)| {
+                        (
+                            *n,
+                            if super::DECLARATIONS {
+                                ts(&mut types)
+                            } else {
+                                String::new()
+                            },
+                            *optional,
+                        )
+                    })
                     .collect(),
-                returns: f.returns.map(|ts| ts(&mut types)),
+                returns: f.returns.map(|ts| {
+                    if super::DECLARATIONS {
+                        ts(&mut types)
+                    } else {
+                        String::new()
+                    }
+                }),
                 kind: f.call.kind(),
                 call: f.call,
                 getter: f.getter,
-                overloads: f
-                    .overloads
-                    .iter()
-                    .map(|o| {
-                        let params = o
-                            .params
-                            .iter()
-                            .map(|(n, ts, optional)| (*n, ts(&mut types), *optional))
-                            .collect();
-                        (params, o.returns.map(|ts| ts(&mut types)))
-                    })
-                    .collect(),
+                setter: f.setter,
+                overloads: if super::DECLARATIONS {
+                    f.overloads
+                        .iter()
+                        .map(|o| {
+                            let params = o
+                                .params
+                                .iter()
+                                .map(|(n, ts, optional)| (*n, ts(&mut types), *optional))
+                                .collect();
+                            (params, o.returns.map(|ts| ts(&mut types)))
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                },
             })
             .collect();
         Self {

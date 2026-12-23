@@ -47,6 +47,52 @@ fn lines(engine: &WebTextEngine, t: &AttributedText, width: f32, indent: f32) ->
         .collect()
 }
 
+#[test]
+fn feature_changes_do_not_reuse_plain_widths() {
+    let engine = WebTextEngine::default();
+    let measure = |features| {
+        let mut t = AttributedText::default();
+        t.push(
+            // Both styles must measure the same whole word, not digit pairs.
+            "office",
+            ResolvedTextStyle {
+                font_feature_settings: features,
+                ..Default::default()
+            },
+        );
+        engine.measure(&engine.prepare(&t), None).width.0
+    };
+    let plain = measure(Default::default());
+    let enabled = nsh_core::FontFeatureSettings::parse("\"liga\" 1").unwrap();
+    assert_eq!(measure(enabled), plain + 18.0);
+    assert_eq!(measure(Default::default()), plain);
+    assert_eq!(measure(enabled), plain + 18.0);
+}
+
+#[test]
+fn font_axes_do_not_reuse_plain_widths() {
+    let engine = WebTextEngine::default();
+    let measure = |axes| {
+        let mut t = AttributedText::default();
+        t.push(
+            "office",
+            ResolvedTextStyle {
+                font_variation_settings: axes,
+                ..Default::default()
+            },
+        );
+        engine.measure(&engine.prepare(&t), None);
+    };
+    measure(Default::default());
+    let axes = nsh_core::FontVariationSettings::parse("'wdth' 75").unwrap();
+    crate::ffi::reset_measure_counts();
+    measure(axes);
+    assert_eq!(crate::ffi::measure_counts(), (1, 0, 0));
+    measure(axes);
+    measure(Default::default());
+    assert_eq!(crate::ffi::measure_counts(), (1, 0, 0));
+}
+
 /// The width of one character (the stub measures them all alike).
 fn char_width(engine: &WebTextEngine) -> f32 {
     engine

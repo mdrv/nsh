@@ -83,7 +83,7 @@ fn transcript(replies: Signal<Vec<SharedString>>) -> impl IntoElement {
 
 ## 读取选中的文字
 
-在可选择视图上设置 `onSelectionChange`（Rust 中为 `.on_text_selection_change(..)`），每次选区变化时都会收到选中的文字：`{ text, start, bounds, pageBounds, anchor, focus, dragging }`，即复制会得到的内容、它在整个视图文字中的起始位置、它在视图中和所在根视图中的外框（macOS 和 Windows；锚定在 `pageBounds` 的 `Overlay` 就是选区上方的操作栏）、两端所在的列表项（见下文），以及指针或选区手柄是否仍在拖拽中（`dragging`，松手后翻为 `false`，方便操作栏在拖拽稳定后再弹出而不闪烁）；不再有选中内容时（点击别处、按 Escape、另一个视图开始选择）收到 `""`。只在文字、外框、两端或 `dragging` 变化时报告。可选择视图嵌套时由外层视图报告，因为选区只有一个。设置了 `selectable` 的 [`TextView`](./text-view.md) 也以同样方式报告自己的选区（`onSelectionChange`，Rust 中为 `.on_selection_change(..)`）。聊天应用可以用它引用读者在回答中选中的部分：
+在可选择视图上设置 `onSelectionChange`（Rust 中为 `.on_text_selection_change(..)`），每次选区变化时都会收到选中的文字：`{ text, start, bounds, pageBounds, anchor, focus, dragging }`，即复制会得到的内容、它在整个视图文字中的起始位置、它在视图中和所在根视图中的外框（macOS 和 Windows；锚定在 `pageBounds` 的 `Overlay` 就是选区上方的操作栏）、两端所在的列表项（见下文），以及指针或选区手柄是否仍在拖拽中（`dragging`，松手后翻为 `false`，方便操作栏在拖拽稳定后再弹出而不闪烁）；不再有选中内容时（点击别处、按 Escape、另一个视图开始选择）收到 `""`。按下可选择视图之外的按钮或其他控件会保留选区，因此按钮的操作可以使用选中的文字。只在文字、外框、两端或 `dragging` 变化时报告。可选择视图嵌套时由外层视图报告，因为选区只有一个。设置了 `selectable` 的 [`TextView`](./text-view.md) 也以同样方式报告自己的选区（`onSelectionChange`，Rust 中为 `.on_selection_change(..)`）。聊天应用可以用它引用读者在回答中选中的部分：
 
 ```tsx tabs
 import { signal, View } from "nsh";
@@ -201,7 +201,7 @@ Web 之外，一个词是一串字母、数字和 `_`，双击只选择这个词
 - **嵌套的视图**：一个可选择视图放在另一个之中时，属于外层视图，一个选区覆盖两者。
 - **TextView**：设置了 `selectable` 的 [`TextView`](./text-view.md) 自己作为一体选择：它的段落、列表项、单元格和代码块一起选择。放在可选择视图中时，它加入外层的选区。
 - **单独的文字**：不在任何可选择视图中、设置了 `userSelect: "text"` 的文字单独选择，见 [Text](./text.md#属性)。
-- **外观**是平台的高亮，颜色为每段文字的 `selectionColor`（`selection:bg-*`）。没有设置颜色的文字取外层最近的视图上设置的颜色：视图的 `selection:bg-*` 类，或 Rust 中的 `.selection_color(..)`（优先于类）。在可选择视图上设置一次就能给整个选区着色；Android 上选择手柄也用这个颜色。
+- **外观**是平台的高亮，颜色为每段文字的 `selectionColor`（`selection:bg-*`）：不透明的颜色是着色，按系统自身高亮的不透明度绘制；半透明的颜色按原样作为高亮。没有设置颜色的文字取外层最近的视图上设置的颜色：视图的 `selection:bg-*` 类，或 Rust 中的 `.selection_color(..)`（优先于类）。在可选择视图上设置一次就能给整个选区着色；手机上的选择柄用起点文字的颜色去掉透明度后的不透明色，和系统的一样醒目。
 - **分成多段文字的一行**：把一行排成多段文字的 Rust 组件（软换行的代码行）给后面的各段设置 `.continues_text(true)`；复制时这一行完整给出，断开处没有换行，三击会选中它的所有部分。[`DiffView`](./diff-view.md) 的换行就是这样处理的。
 - **列表**：在虚拟化的 [List](./list.md) 中，选区覆盖已挂载的行；回收到视野之外的行会离开选区。
 

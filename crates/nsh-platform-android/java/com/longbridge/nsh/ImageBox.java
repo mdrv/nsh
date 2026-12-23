@@ -14,7 +14,11 @@ import android.graphics.Rect;
 import android.graphics.Shader;
 import android.graphics.drawable.Animatable;
 import android.graphics.drawable.Drawable;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
 import android.view.View;
+import java.lang.ref.WeakReference;
 
 /** An image drawn inside the view's rounded shape (always clipped). */
 @SuppressLint("ViewConstructor")
@@ -25,11 +29,24 @@ final class ImageBox extends View implements Node {
     // children, only inside it (`Decor.drawClipped`, `Decor.clipsOut`).
     @Override
     public void draw(android.graphics.Canvas canvas) {
-        decor.drawClipped(canvas, this, () -> super.draw(canvas));
+        decor.drawClipped(canvas, this, () -> {
+            decor.drawUnder(canvas, this);
+            super.draw(canvas);
+        });
+    }
+
+    /** `pointerEvents` (`Box`'s codes): none and box-none let touches through to the views below (#6144). */
+    int pointerEvents;
+
+    /** Hovers follow pointerEvents as touches do: none and box-none pass them to the views below. */
+    @Override
+    protected boolean dispatchHoverEvent(android.view.MotionEvent e) {
+        return pointerEvents != 1 && pointerEvents != 2 && super.dispatchHoverEvent(e);
     }
 
     @Override
     public boolean dispatchTouchEvent(android.view.MotionEvent e) {
+        if (pointerEvents == 1 || pointerEvents == 2) return false;
         // Under a sibling that takes touches there, the touch is that one's (Box.covered).
         if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN && Box.covered(this)) return false;
         if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN && decor.clipsOut(this, e.getX(), e.getY())) {
@@ -60,13 +77,32 @@ final class ImageBox extends View implements Node {
      */
     float positionX = 0.5f, positionY = 0.5f;
     int positionFlags = 2 | (2 << 2);
+    /** {@code imageRendering: "pixelated"}: enlarged pixels stay sharp squares (no bitmap filtering). */
+    private boolean pixelated;
+
+    /** Sets how the image's pixels are scaled. */
+    void setRendering(boolean pixelated) {
+        if (this.pixelated == pixelated) return;
+        this.pixelated = pixelated;
+        paint.setFilterBitmap(!pixelated);
+        if (previousPaint != null) previousPaint.setFilterBitmap(!pixelated);
+        invalidate();
+    }
     String uri;
-    /** Size the pending load decodes at (0: none pending; {@link Images#UNSIZED} for a box with no size). */
+    /** Size the pending load decodes at (0: none pending; {@link Images#UNSIZED} for a box with no size, {@link
+     * Images#NATURAL} for {@code center}). */
     int requestedPx;
+    /** The cover box the pending load decodes for (both 0: none), as {@link Images#request} takes it. */
+    int coverWidth, coverHeight;
     final Images.Callback callback;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
     private final Matrix matrix = new Matrix();
-    private final Path path = new Path();
+    private Path path;
+
+    private Path path() {
+        if (path == null) path = new Path();
+        return path;
+    }
     private final android.graphics.RectF dest = new android.graphics.RectF();
 
     ImageBox(Context context, int id, Images.Callback callback, Images.Callback placeholderCallback) {
@@ -75,7 +111,7 @@ final class ImageBox extends View implements Node {
         this.callback = callback;
         this.placeholderCallback = placeholderCallback;
         decor.bordersAbove = true;
-        setBackground(decor);
+        decor.decorate(this);
     }
 
     Mounter mounter;
@@ -88,6 +124,8 @@ final class ImageBox extends View implements Node {
     @Override
     public void onVisibilityAggregated(boolean isVisible) {
         super.onVisibilityAggregated(isVisible);
+        hidden = !isVisible;
+        if (hidden) expireHiddenFade();
         if (mounter != null) mounter.keyframeVisibility(id, isVisible);
     }
 
@@ -119,53 +157,115 @@ final class ImageBox extends View implements Node {
     int fadeMs = -1;
     /** Size the pending placeholder load decodes at, as {@link #requestedPx}. */
     int placeholderPx;
+    /** The cover box the pending placeholder load decodes for, as {@link #coverWidth}. */
+    int placeholderCoverWidth, placeholderCoverHeight;
     /** The image (not its placeholder) is shown. */
     boolean imageShown;
+    /** The size the layout gave it, which a layout animation is still growing it to ({@link Mounter#sharpenImage}). */
+    int laidWidth, laidHeight;
+    /** The pending source load decodes the shown image again, larger ({@link Mounter#sharpenImage}). */
+    boolean sharpening;
+    /** The side the image was last decoded again at (0: it was not): decoded again only for a larger one. */
+    int sharpenedSide;
     /** The current source load settled (either succeeded or failed): unrelated frames do not retry it. */
     boolean imageSettled;
     /** The current placeholder load settled (either succeeded or failed): unrelated frames do not retry it. */
     boolean placeholderSettled;
-    /** Unique pixel-buffer sources (`ImageSrc::rgba`): skip decoded LRU caching. */
-    boolean transientSource, transientPlaceholder;
+    /** The source or the placeholder is a pixel buffer (`ImageSrc::rgba`): copied into a bitmap, not decoded. */
+    boolean pixelSource, pixelPlaceholder;
     final Images.Callback placeholderCallback;
 
     private int tint;
     /** What is shown: a Bitmap or an animated Drawable. */
-    private Object content;
+    private Images.Image current;
     /** What it fades in over (a placeholder). */
-    private Object previous;
+    private Images.Image previous;
     /**
      * The size {@code center} shows an SVG's bitmap at, in pixels: its intrinsic size at the display's density, bounded by the decoded raster (0:
      * a bitmap, shown a pixel per pixel).
      */
     private float contentWidth, contentHeight, previousWidth, previousHeight;
-    private final Paint previousPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+    private Paint previousPaint;
+
+    private Paint previousPaint() {
+        if (previousPaint == null) {
+            previousPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+            previousPaint.setColorFilter(paint.getColorFilter());
+        }
+        return previousPaint;
+    }
     private long fadeStart;
     private int fading;
+    // A child attached under an invisible parent can miss the initial visibility callback.
+    // Rely on a last draw only after Android has reported this view visible.
+    private boolean hidden = true;
+    private Handler fadeExpiry;
+
+    /**
+     * A covered screen or a background window may never draw the last frame of a fade. Keep the placeholder
+     * until the normal deadline in case the screen returns sooner. Only a hidden fade holding a bitmap needs a
+     * callback, including when a download finishes after the screen was covered.
+     */
+    private void expireHiddenFade() {
+        if (previous == null || fadeExpiry != null) return;
+        long end = fadeStart + fading;
+        if (end <= SystemClock.uptimeMillis()) {
+            finishFade();
+            return;
+        }
+        // An app can choose a long fade. Its deadline must not keep a detached window alive.
+        WeakReference<ImageBox> target = new WeakReference<>(this);
+        fadeExpiry = new Handler(Looper.getMainLooper());
+        fadeExpiry.postAtTime(() -> {
+            ImageBox view = target.get();
+            if (view != null) {
+                view.fadeExpiry = null;
+                view.finishFade();
+            }
+        }, end);
+    }
+
+    private void finishFade() {
+        if (fadeExpiry != null) {
+            fadeExpiry.removeCallbacksAndMessages(null);
+            fadeExpiry = null;
+        }
+        fading = 0;
+        if (previous != null) {
+            previous.release();
+            previous = null;
+            // The shader itself holds the bitmap too.
+            previousPaint.setShader(null);
+        }
+    }
 
     /** `tintColor`: draws the image's opaque pixels in one color (0: none). */
     void setTint(int color) {
         tint = color;
         PorterDuffColorFilter filter = (color >>> 24) == 0 ? null : new PorterDuffColorFilter(color, PorterDuff.Mode.SRC_IN);
         paint.setColorFilter(filter);
-        previousPaint.setColorFilter(filter);
-        if (content instanceof Drawable) ((Drawable) content).setColorFilter(filter);
+        if (previousPaint != null) previousPaint.setColorFilter(filter);
+        if (current != null && current.content instanceof Drawable) ((Drawable) current.content).setColorFilter(filter);
         invalidate();
     }
 
     /** Shows {@code decoded} (a Bitmap or an animated Drawable, or nothing), fading in over {@code fadeMs}. */
     void setImage(Images.Image decoded, int fadeMs) {
         Object image = decoded == null ? null : decoded.content;
+        Object content = current == null ? null : current.content;
         if (content instanceof Drawable && content != image) {
             Drawable old = (Drawable) content;
             if (old instanceof Animatable) ((Animatable) old).stop();
             old.setCallback(null);
         }
-        previous = fadeMs > 0 && content instanceof Bitmap ? content : null;
+        Images.Image next = decoded == null ? null : decoded.retain();
+        finishFade();
+        previous = fadeMs > 0 && content instanceof Bitmap ? current : null;
+        if (previous == null && current != null) current.release();
+        current = next;
         previousWidth = contentWidth;
         previousHeight = contentHeight;
-        previousPaint.setShader(previous == null ? null : shader((Bitmap) previous));
-        content = image;
+        if (previous != null) previousPaint().setShader(shader((Bitmap) previous.content));
         boolean vector = decoded != null && decoded.vector;
         float density = getResources().getDisplayMetrics().density;
         contentWidth = vector ? decoded.intrinsicWidth * density : 0;
@@ -178,29 +278,68 @@ final class ImageBox extends View implements Node {
             if (d instanceof Animatable) ((Animatable) d).start();
         }
         fading = image == null ? 0 : fadeMs;
-        fadeStart = android.os.SystemClock.uptimeMillis();
+        fadeStart = SystemClock.uptimeMillis();
+        if (hidden) expireHiddenFade();
         invalidate();
+    }
+
+    /** What is shown (an image or its placeholder), or null. */
+    Images.Image shown() {
+        return current;
+    }
+
+    /**
+     * Whether it plays an animated image: an `AnimatedImageDrawable` on a hardware canvas is advanced by the
+     * RenderThread, invalidating nothing on the UI thread ({@link BackdropWatch}).
+     */
+    boolean playsAnimation() {
+        Object content = current == null ? null : current.content;
+        return content instanceof Animatable && ((Animatable) content).isRunning();
     }
 
     private static BitmapShader shader(Bitmap bitmap) {
         return new BitmapShader(bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
     }
 
+    /**
+     * The animated image asks for its next frame: out of sight ({@link Mounter#inSight}) it pauses instead, held
+     * until it comes into sight ({@link #showHeld}). HWUI draws a window frame for any view invalidated, seen or not,
+     * and a GIF scrolled away below a page kept redrawing all of it.
+     */
+    @Override
+    public void invalidateDrawable(Drawable who) {
+        if (mounter != null && current != null && who == current.content && who instanceof Animatable
+                && !mounter.inSight(this)) {
+            ((Animatable) who).stop();
+            mounter.holdImage(this);
+            return;
+        }
+        super.invalidateDrawable(who);
+    }
+
+    /** Plays the animation paused out of sight ({@link #invalidateDrawable}) again, from the frame it stopped at. */
+    void showHeld() {
+        if (current != null && current.content instanceof Animatable && isAttachedToWindow()) {
+            ((Animatable) current.content).start();
+        }
+        invalidate();
+    }
+
     @Override
     protected boolean verifyDrawable(Drawable who) {
-        return who == content || super.verifyDrawable(who);
+        return who == decor || (current != null && who == current.content) || super.verifyDrawable(who);
     }
 
     @Override
     protected void onDetachedFromWindow() {
         super.onDetachedFromWindow();
-        if (content instanceof Animatable) ((Animatable) content).stop();
+        if (current != null && current.content instanceof Animatable) ((Animatable) current.content).stop();
     }
 
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
-        if (content instanceof Animatable) ((Animatable) content).start();
+        if (current != null && current.content instanceof Animatable) ((Animatable) current.content).start();
     }
 
     @Override
@@ -208,16 +347,12 @@ final class ImageBox extends View implements Node {
         if (getWidth() == 0 || getHeight() == 0) return;
         float alpha = 1;
         if (fading > 0) {
-            alpha = Math.min(1, (android.os.SystemClock.uptimeMillis() - fadeStart) / (float) fading);
+            alpha = Math.min(1, (SystemClock.uptimeMillis() - fadeStart) / (float) fading);
             if (alpha < 1) postInvalidateOnAnimation();
-            else {
-                // The fade is over: its shader would keep the old bitmap.
-                previous = null;
-                previousPaint.setShader(null);
-            }
+            else finishFade();
         }
-        if (previous != null) draw(canvas, previous, previousWidth, previousHeight, previousPaint, 255);
-        if (content != null) draw(canvas, content, contentWidth, contentHeight, paint, Math.round(alpha * 255));
+        if (previous != null) draw(canvas, previous.content, previousWidth, previousHeight, previousPaint(), 255);
+        if (current != null) draw(canvas, current.content, contentWidth, contentHeight, paint, Math.round(alpha * 255));
         decor.drawBorders(canvas);
     }
 
@@ -277,14 +412,27 @@ final class ImageBox extends View implements Node {
         matrix.mapRect(dest);
         canvas.save();
         canvas.clipRect(dest);
-        Path shape = decor.shape(new Rect(0, 0, getWidth(), getHeight()), 0, path);
-        if (image instanceof Bitmap) {
+        if (decor.rounded()) {
+            Path shape = decor.shape(new Rect(0, 0, getWidth(), getHeight()), 0, path());
+            if (image instanceof Bitmap) {
+                paint.getShader().setLocalMatrix(matrix);
+                paint.setAlpha(alpha);
+                canvas.drawPath(shape, paint);
+            } else {
+                Drawable d = (Drawable) image;
+                canvas.clipPath(shape);
+                canvas.concat(matrix);
+                d.setBounds(0, 0, (int) bw, (int) bh);
+                d.setAlpha(alpha);
+                d.draw(canvas);
+            }
+        } else if (image instanceof Bitmap) {
             paint.getShader().setLocalMatrix(matrix);
             paint.setAlpha(alpha);
-            canvas.drawPath(shape, paint);
+            canvas.drawRect(0, 0, w, h, paint);
         } else {
             Drawable d = (Drawable) image;
-            canvas.clipPath(shape);
+            canvas.clipRect(0, 0, w, h);
             canvas.concat(matrix);
             d.setBounds(0, 0, (int) bw, (int) bh);
             d.setAlpha(alpha);

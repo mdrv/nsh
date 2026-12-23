@@ -1,8 +1,8 @@
 ---
 title: Accessibility
 description: Making apps work with VoiceOver and TalkBack - labels, roles, states, values, custom actions, grouping and hiding, announcements and focus, text size, and reduced motion.
-order: 48
-group: ui
+order: 120
+group: interaction
 ---
 
 # Accessibility
@@ -13,7 +13,7 @@ NSH renders with native views, so the platforms' assistive technologies (VoiceOv
 
 - **Text is read.** A text element is an accessibility element whose label is its text. A view without a label is read as the texts inside it.
 - **Links and inline views inside text are reached one by one.** With VoiceOver on iOS and macOS, each span of a text that takes presses (a nested `<Text onPress>`, a Markdown link) is a link of its own that activating presses, and the Links rotor moves between them; each inline view inside a text is an element of its own, read in its place in the sentence. On iOS, a text you give a label, a role or a press of its own stays one element.
-- **Pressable views are elements.** A view with a press or long press handler (`.on_press`, `onPress`) is an accessibility element by default, and activating it (double tap with VoiceOver or TalkBack) presses it.
+- **Pressable views are elements.** A view with a press or long press handler (`.on_press`, `onPress`) is an accessibility element by default, and activating it (double tap with VoiceOver or TalkBack) presses it. `.accessible(false)` (`accessible={false}`) makes such a view no element when its presses are reached another way, such as a text area drawn by the app that places a caret: what it holds is still read.
 - **Inputs are text fields**, with their placeholder, value and keyboard.
 - **Text follows the user's size setting.** See [Text size](#text-size).
 
@@ -54,7 +54,7 @@ view()
 | `.accessibility_level(..)` | `accessibilityLevel` | `number` | The level of a heading (1 the top), the depth of a tree item (1 at the top). |
 | `.accessibility_value(..)` | `accessibilityValue` | `{ min?, max?, now?, text? }` | The value of a range or textual element. |
 | `.accessibility_active_descendant(..)` | `accessibilityActiveDescendant` | `ViewRef \| null` | The item that is active inside the focused element: a combo box's highlighted option, a list's cursor row. |
-| `.accessibility_controls(..)` | `accessibilityControls` | `ViewRef \| null` | The element whose content this one controls: a combo box's list. |
+| `.accessibility_controls(..)` | `accessibilityControls` | `ViewRef \| readonly ViewRef[] \| null` | The elements this control operates, such as the direct rows a disclosure expands. |
 | `.accessibility_described_by(..)` | `accessibilityDescribedBy` | `ViewRef \| null` | The element whose text describes this one: a field's error line. |
 | `.accessibility_actions(..)` | `accessibilityActions` | `{ name, label? }[]` | Actions offered to assistive technologies. |
 | `.on_accessibility_action(..)` | `onAccessibilityAction` | `(e: { actionName }) => void` | An action was performed (Rust: its name). |
@@ -65,11 +65,11 @@ view()
 
 Give every icon-only control a label: a screen reader cannot read a glyph or an image. Keep labels short and do not include the role ("Play", not "Play button"): the role is announced on its own.
 
-A component (`<Switch>`, `switch()`) takes these on its own element, with no view around it. In TSX they are its props, as `tooltip` and `focusable` are; in Rust its element has `.test_id(..)`, `.accessibility_label(..)`, `.accessibility_description(..)`, `.accessibility_value(..)`, `.accessibility_actions(..)` with `.on_accessibility_action(..)`, `.accessibility_active_descendant(..)` and `.accessibility_controls(..)`, and also `.tooltip(..)` and `.focusable(..)`. They go on the element the component draws as its root, over what the component says of it, the outermost first where components nest; actions add to the component's own, and one left unset (`None`) keeps the component's. The role and state stay the component's: they say what it is. A component that declares a prop of the same name (a `Switch`'s `accessibilityLabel`) takes it as that prop: its meaning is the component's, and in Rust its setter comes before the element's method.
+A component (`<Switch>`, `switch()`) takes these on its own element, with no view around it. In TSX they are its props, as `tooltip` and `focusable` are; in Rust its element has `.test_id(..)`, `.accessibility_label(..)`, `.accessibility_description(..)`, `.accessibility_value(..)`, `.accessibility_actions(..)` with `.on_accessibility_action(..)`, `.accessibility_active_descendant(..)` and `.accessibility_controls(..)`, and also `.tooltip(..)` and `.focusable(..)`. They go on the element the component draws as its root, over what the component says of it, the outermost first where components nest; actions add to the component's own, and one left unset (`None` or an empty target list) keeps the component's. The role and state stay the component's: they say what it is. A component that declares a prop of the same name (a `Switch`'s `accessibilityLabel`) takes it as that prop: its meaning is the component's, and in Rust its setter comes before the element's method.
 
 ### Roles
 
-The role (`.role(AccessibilityRole::Header)`, `role="header"`) tells the user what kind of element this is and how to operate it. In Rust it is an `AccessibilityRole` variant (`Button`, `Header`, `Switch`, ...); the TSX values are `"none"`, `"button"`, `"link"`, `"search"`, `"textbox"`, `"image"`, `"imagebutton"`, `"keyboardkey"`, `"text"`, `"adjustable"`, `"header"`, `"summary"`, `"alert"`, `"checkbox"`, `"combobox"`, `"menu"`, `"menubar"`, `"menuitem"`, `"progressbar"`, `"radio"`, `"radiogroup"`, `"scrollbar"`, `"spinbutton"`, `"switch"`, `"tab"`, `"tablist"`, `"timer"`, `"toolbar"`, `"list"`, `"grid"`, `"table"`, `"rowgroup"`, `"row"`, `"columnheader"` and `"cell"` (the roles of [`Table`](../elements/table.md)'s parts), `"listbox"` and `"option"` (a list of options to choose from, such as [`Select`](../elements/select.md)'s list, and its options, the chosen one marked by `accessibilityState.selected`), `"group"` (related elements that belong together), `"region"` (a section worth reaching on its own, such as an accordion's panel), `"navigation"` (links that move around the app, such as a pagination), `"tree"` and `"treeitem"` (items that expand and collapse, each at its `accessibilityLevel`), `"menuitemcheckbox"` and `"menuitemradio"` (menu items that are checked, alone or as one choice of a group), `"dialog"` and `"alertdialog"` (a dialog over the rest of the app, named by its `accessibilityLabel`, and one that asks the user to confirm something; [`Dialog`](../elements/dialog.md) is a `"dialog"` unless its `role` says otherwise), `"tabpanel"` (the content a tab list's selected tab shows, which its tabs name with `accessibilityControls`; each group of a [`DockArea`](../elements/dock.md) is one).
+The role (`.role(AccessibilityRole::Header)`, `role="header"`) tells the user what kind of element this is and how to operate it. In Rust it is an `AccessibilityRole` variant (`Button`, `Header`, `Switch`, ...); the TSX values are `"none"`, `"button"`, `"link"`, `"search"`, `"textbox"`, `"image"`, `"imagebutton"`, `"keyboardkey"`, `"text"`, `"adjustable"`, `"header"`, `"summary"`, `"alert"`, `"status"`, `"checkbox"`, `"combobox"`, `"menu"`, `"menubar"`, `"menuitem"`, `"progressbar"`, `"radio"`, `"radiogroup"`, `"scrollbar"`, `"spinbutton"`, `"switch"`, `"tab"`, `"tablist"`, `"timer"`, `"toolbar"`, `"list"`, `"grid"`, `"table"`, `"rowgroup"`, `"row"`, `"columnheader"` and `"cell"` (the roles of [`Table`](../elements/table.md)'s parts), `"listbox"` and `"option"` (a list of options to choose from, such as [`Select`](../elements/select.md)'s list, and its options, the chosen one marked by `accessibilityState.selected`), `"group"` (related elements that belong together), `"region"` (a section worth reaching on its own, such as an accordion's panel), `"navigation"` (links that move around the app, such as a pagination), `"tree"` and `"treeitem"` (items that expand and collapse, each at its `accessibilityLevel`), `"menuitemcheckbox"` and `"menuitemradio"` (menu items that are checked, alone or as one choice of a group), `"dialog"` and `"alertdialog"` (a dialog over the rest of the app, named by its `accessibilityLabel`, and one that asks the user to confirm something; [`Dialog`](../elements/dialog.md) is a `"dialog"` unless its `role` says otherwise), `"tabpanel"` (the content a tab list's selected tab shows, which its tabs name with `accessibilityControls`; each group of a [`DockArea`](../elements/dock.md) is one).
 
 The most useful ones:
 
@@ -150,6 +150,8 @@ On iOS and Android, NSH supplies the words read for the states the system has no
 ### The active item of a focused element
 
 A control can keep the keyboard focus while the user moves through items inside it: a combo box's field stays focused as the arrow keys walk its list, a list moves a cursor row. `accessibilityActiveDescendant` names the item that is active now, and `accessibilityControls` names the element the control drives, so a screen reader reads each item as it becomes active while the focus stays where the user types. Both take a ref of the element named (a `ViewRef` in TSX, an `ElementRef` in Rust), which may be rendered later than the control, as a virtualized list's rows are; while the element named is not on screen, the relation names nothing.
+
+A disclosure can name its direct rows with an array of mounted refs, such as `accessibilityControls={[design(), docs()].filter((row): row is ViewRef => row != null)}` from `signal<ViewRef>()` refs in TSX, or `.accessibility_controls(vec![design, docs])` in Rust. Web, macOS, Windows and Linux expose the mounted targets in the given order. Each target appears once. An empty array or `null` clears the relation on a view.
 
 ```tsx tabs
 // A list that keeps the focus and moves a cursor row.
@@ -347,6 +349,8 @@ view()
 
 A labelled container stays a container: the label of a `"list"`, `"listbox"`, `"group"`, `"toolbar"`, `"radiogroup"`, `"tablist"`, `"navigation"`, `"region"` or `"dialog"` names what the screen reader moves into, and the elements inside are still reached one by one. VoiceOver also says where a list starts and ends. Make the container accessible only when it should be read as a whole.
 
+A button is read as one element, as on the web, where a button's content is presentational. A view with the `"button"` role (or one that takes presses) reads the texts inside it as its name; with an `accessibilityLabel`, the label is its name and those texts are not read at all. Buttons nested inside it stay elements of their own. So in a clickable card that holds other buttons, either leave out the label, so its texts name it, or put everything the user needs to hear in the label.
+
 Hide what adds nothing: decorative images, dividers, an icon next to a text that already says the same.
 
 ```tsx
@@ -361,7 +365,7 @@ In Rust, the prelude reports the user's settings and talks to the screen reader:
 
 | Member | Description |
 |---|---|
-| `screenReaderEnabled()` | Whether VoiceOver or TalkBack runs (reactive). |
+| `screenReaderEnabled()` | Whether a screen reader runs (reactive): VoiceOver, TalkBack, and on Windows one that sets the system's screen reader flag (Narrator, NVDA, JAWS). |
 | `reduceMotion()` | Whether the user asked for less motion (reactive). |
 | `announce(message)` | The screen reader reads `message`. |
 | `setAccessibilityFocus(ref)` | Moves the screen reader's focus to a view. |

@@ -2,9 +2,6 @@
 //! their text (`"mod+k"`, `"ctrl+shift+p"`, `"escape"`, `"f5"`) and the
 //! table of a surface's bindings.
 //!
-//! The syntax is the one `nsh_core::desktop::Shortcut` (menus, `nsh/desktop`)
-//! is moving to; the two will share this parser ([`Keystroke::parse`]).
-//!
 //! The main thread never waits for JS: JS sends the whole table to the
 //! platform ([`crate::Prop::Keymap`] on the root, mounted as
 //! [`crate::MountItem::Keymap`]), the platform matches each key against it
@@ -38,6 +35,21 @@ pub struct Modifiers {
     /// held to type text rather than for a shortcut. Only key events set
     /// it; shortcuts never name or match it.
     pub alt_graph: bool,
+}
+
+impl Modifiers {
+    /// Whether a key pressed with these modifiers is a shortcut rather
+    /// than the keyboard navigating or typing: Command (Super), Control or
+    /// Alt (Option) is held, and the key does not type from the layout's
+    /// AltGr level. Such a key does not report
+    /// [`crate::platform::InputModality::Keyboard`], so a shortcut (Copy, a
+    /// command palette's binding) leaves `focus-visible:` as the last
+    /// pointer or key decided, as CSS's `:focus-visible` does in
+    /// browsers. Shift alone is navigation (Shift+Tab, a selection's
+    /// Shift+arrows).
+    pub fn holds_shortcut(&self) -> bool {
+        (self.cmd || self.ctrl || self.alt) && !self.alt_graph
+    }
 }
 
 /// A key, by what it is on the US layout.
@@ -165,7 +177,8 @@ impl Key {
 
     /// The key of USB HID keyboard usage `usage` (usage page 7, which
     /// UIKit's `UIKey.keyCode` is): the key's place on the US layout,
-    /// whatever layout types on it; the keypad's digits and Enter too.
+    /// whatever layout types on it; the keypad's digits, operators and
+    /// Enter too.
     pub fn from_hid_usage(usage: u16) -> Option<Key> {
         Some(match usage {
             4..=29 => Key::Char(char::from(b'a' + (usage - 4) as u8)),
@@ -187,8 +200,15 @@ impl Key {
             80 => Key::Left,
             81 => Key::Down,
             82 => Key::Up,
+            // The keypad's operators.
+            84 => Key::Char('/'),
+            85 => Key::Char('*'),
+            86 => Key::Char('-'),
+            87 => Key::Char('+'),
             89..=97 => Key::Char(char::from(b'1' + (usage - 89) as u8)),
             98 => Key::Char('0'),
+            // The keypad's decimal point.
+            99 => Key::Char('.'),
             104..=115 => Key::F((usage - 91) as u8),
             _ => {
                 return HID_KEYS
@@ -229,7 +249,8 @@ impl Key {
     }
 
     /// The key of Android key code `code` (`KeyEvent.KEYCODE_*`); the
-    /// keypad's digits and Enter, and the D-pad's center (Enter), too.
+    /// keypad's digits, operators and Enter, and the D-pad's center
+    /// (Enter), too.
     pub fn from_android_keycode(code: i32) -> Option<Key> {
         Some(match code {
             7..=16 => Key::Char(char::from(b'0' + (code - 7) as u8)),
@@ -251,6 +272,12 @@ impl Key {
             124 => Key::Insert,
             131..=142 => Key::F((code - 130) as u8),
             144..=153 => Key::Char(char::from(b'0' + (code - 144) as u8)),
+            // The keypad's operators and decimal point.
+            154 => Key::Char('/'),
+            155 => Key::Char('*'),
+            156 => Key::Char('-'),
+            157 => Key::Char('+'),
+            158 => Key::Char('.'),
             _ => {
                 return ANDROID_KEYS
                     .iter()
@@ -416,22 +443,8 @@ impl Keystroke {
     /// (`mod` is Command) or not: a browser decides by the platform it runs
     /// on ([`apple_keys`]).
     pub fn parse_with(text: &str, apple: bool) -> Result<Keystroke, KeystrokeError> {
-        // Case does not matter (lowercase is the style); messages quote
-        // the text as written and suggest lowercase.
-        let lower = text.to_ascii_lowercase();
-        let (mods, key) = split(text, &lower)?;
-        let mut modifiers = Modifiers::default();
-        for name in mods {
-            let flag = modifier(&mut modifiers, name, apple).map_err(|why| error(text, why))?;
-            if *flag {
-                return Err(error(text, format_args!("{name:?} twice")));
-            }
-            *flag = true;
-        }
-        Ok(Keystroke {
-            modifiers,
-            key: parse_key(text, key)?,
-        })
+        let (modifiers, key) = parse_keystroke(text, apple, parse_key)?;
+        Ok(Keystroke { modifiers, key })
     }
 
     /// Why the platform keeps this keystroke for itself on `os` (quitting,
@@ -485,7 +498,14 @@ impl Keystroke {
 }
 
 /// The modifiers and the key of `text` (`"mod+shift+k"`).
-fn split<'a>(text: &str, lower: &'a str) -> Result<(Vec<&'a str>, &'a str), KeystrokeError> {
+pub(crate) fn parse_keystroke<K>(
+    text: &str,
+    apple: bool,
+    parse_key: impl FnOnce(&str, &str) -> Result<K, KeystrokeError>,
+) -> Result<(Modifiers, K), KeystrokeError> {
+    // Case does not matter (lowercase is the style); messages quote
+    // the text as written and suggest lowercase.
+    let lower = text.to_ascii_lowercase();
     if text.is_empty() {
         return Err(error(text, "empty"));
     }
@@ -507,14 +527,19 @@ fn split<'a>(text: &str, lower: &'a str) -> Result<(Vec<&'a str>, &'a str), Keys
             format_args!("write the plus key as \"plus\": {plus:?}"),
         ));
     }
-    let (mods, key) = match lower.rsplit_once('+') {
-        Some((mods, key)) => (mods.split('+').collect(), key),
-        None => (Vec::new(), lower),
-    };
-    if key.is_empty() {
+    let mut parts = lower.split('+');
+    let Some(key) = parts.next_back().filter(|key| !key.is_empty()) else {
         return Err(error(text, "no key after the modifiers"));
+    };
+    let mut modifiers = Modifiers::default();
+    for name in parts {
+        let flag = modifier(&mut modifiers, name, apple).map_err(|why| error(text, why))?;
+        if *flag {
+            return Err(error(text, format_args!("{name:?} twice")));
+        }
+        *flag = true;
     }
-    Ok((mods, key))
+    Ok((modifiers, parse_key(text, key)?))
 }
 
 /// The flag of modifier `name` in `modifiers`, or why it is none.
@@ -539,7 +564,7 @@ fn modifier<'a>(
     })
 }
 
-fn parse_key(text: &str, key: &str) -> Result<Key, KeystrokeError> {
+pub(crate) fn parse_key(text: &str, key: &str) -> Result<Key, KeystrokeError> {
     if let Some(&(_, named)) = NAMED.iter().find(|(name, _)| *name == key) {
         return Ok(named);
     }
@@ -937,13 +962,15 @@ impl Keymap {
     /// key types on the layout in use, in their case (the DOM's `key` of a
     /// printable key, AppKit's `characters`, `WM_CHAR`, the GDK keyval's
     /// character), with `modifiers` held. The newest binding of typed
-    /// characters of `window` (or of no window) takes it while no text
-    /// input edits, when it is text: printable characters, not Space
-    /// alone (it presses the focused control, and its bindings are keys'),
-    /// typed without Command, and without Control or Alt unless AltGr typed
-    /// it ([`Modifiers::alt_graph`]) or `apple` (Option types characters
-    /// on Apple platforms). Keys an input method composes are never text
-    /// here: the platform does not ask while one composes.
+    /// characters of `window` (or of no window) takes it when it is text:
+    /// printable characters, not Space alone (it presses the focused
+    /// control, and its bindings are keys'), typed without Command, and
+    /// without Control or Alt unless AltGr typed it
+    /// ([`Modifiers::alt_graph`]) or `apple` (Option types characters on
+    /// Apple platforms). While a text input edits, only a binding that
+    /// fires in text ([`KeyBinding::in_text`]: [`When::Always`]) takes it,
+    /// as [`Self::find_with`] matches keys. Keys an input method composes
+    /// are never text here: the platform does not ask while one composes.
     #[doc(hidden)]
     pub fn find_typed(
         &self,
@@ -954,14 +981,14 @@ impl Keymap {
         repeat: bool,
         apple: bool,
     ) -> KeyMatch {
-        if self.typed.is_empty() || focus.editing || !is_typed_text(text, modifiers, apple) {
+        if self.typed.is_empty() || !is_typed_text(text, modifiers, apple) {
             return KeyMatch::None;
         }
         let found = self
             .typed
             .iter()
             .rev()
-            .find(|b| b.window.is_none_or(|w| w == window));
+            .find(|b| b.window.is_none_or(|w| w == window) && (b.in_text || !focus.editing));
         match found {
             None => KeyMatch::None,
             Some(b) if repeat && !b.repeat => KeyMatch::Held,
@@ -1025,7 +1052,7 @@ impl Keymap {
 
     /// No bindings: the platform need not look at keys.
     pub fn is_empty(&self) -> bool {
-        self.bindings.is_empty()
+        self.bindings.is_empty() && self.typed.is_empty()
     }
 
     /// The bindings, oldest first.
@@ -1205,6 +1232,58 @@ mod tests {
             Keymap::new(vec![]).find_typed(7, "a", none, focus, false, false),
             KeyMatch::None
         );
+    }
+
+    #[test]
+    fn typed_text_reaches_a_binding_that_fires_in_text_while_an_input_edits() {
+        let any = Keystroke::parse_with("a", false).unwrap();
+        // The newest binding does not fire in text; an older one does.
+        let table = Keymap::new(vec![]).with_typed(vec![
+            KeyBinding::new(1, any, When::Always, false),
+            KeyBinding::new(2, any, When::NotEditing, false),
+        ]);
+        let none = Modifiers::default();
+        let editing = KeyFocus {
+            editing: true,
+            ..KeyFocus::default()
+        };
+        assert_eq!(
+            table.find_typed(7, "s", none, editing, false, false),
+            KeyMatch::Fire(1)
+        );
+        assert_eq!(
+            table.find_typed(7, "s", none, KeyFocus::default(), false, false),
+            KeyMatch::Fire(2)
+        );
+        assert_eq!(
+            table.find_typed(7, "s", none, editing, true, false),
+            KeyMatch::Held
+        );
+    }
+
+    #[test]
+    fn is_empty_includes_typed_bindings() {
+        let key = Keystroke::parse_with("a", false).unwrap();
+        let binding = KeyBinding::new(1, key, When::NotEditing, false);
+        let typed = KeyBinding::new(2, key, When::NotEditing, false);
+
+        let empty = Keymap::new(vec![]);
+        assert!(empty.is_empty());
+        assert!(!empty.takes_typed());
+        assert!(Keymap::default().is_empty());
+        assert!(Keymap::new(vec![]).with_typed(vec![]).is_empty());
+
+        let typed_only = Keymap::new(vec![]).with_typed(vec![typed]);
+        assert!(!typed_only.is_empty());
+        assert!(typed_only.takes_typed());
+
+        let keystroke_only = Keymap::new(vec![binding]);
+        assert!(!keystroke_only.is_empty());
+        assert!(!keystroke_only.takes_typed());
+
+        let both = Keymap::new(vec![binding]).with_typed(vec![typed]);
+        assert!(!both.is_empty());
+        assert!(both.takes_typed());
     }
 
     #[test]
@@ -1415,8 +1494,14 @@ mod tests {
         assert_eq!(Key::from_hid_usage(88), Some(Key::Enter));
         assert_eq!(Key::from_hid_usage(104), Some(Key::F(13)));
         assert_eq!(Key::from_hid_usage(225), None);
-        // The keypad's keys have the main keyboard's usages back.
-        for usage in (0..=0xFF).filter(|u| !(88..=98).contains(u)) {
+        assert_eq!(Key::from_hid_usage(84), Some(Key::Char('/')));
+        assert_eq!(Key::from_hid_usage(85), Some(Key::Char('*')));
+        assert_eq!(Key::from_hid_usage(86), Some(Key::Char('-')));
+        assert_eq!(Key::from_hid_usage(87), Some(Key::Char('+')));
+        assert_eq!(Key::from_hid_usage(99), Some(Key::Char('.')));
+        // The keypad's keys share the main keyboard's characters; a key
+        // turns back into the main keyboard's usage.
+        for usage in (0..=0xFF).filter(|u| !(84..=99).contains(u)) {
             if let Some(key) = Key::from_hid_usage(usage) {
                 assert_eq!(key.hid_usage(), Some(usage), "{key:?}");
             }
@@ -1428,7 +1513,14 @@ mod tests {
         assert_eq!(Key::from_android_keycode(160), Some(Key::Enter));
         assert_eq!(Key::from_android_keycode(23), Some(Key::Enter));
         assert_eq!(Key::from_android_keycode(59), None);
-        for code in (0..=300).filter(|c| *c != 23 && *c != 160 && !(144..=153).contains(c)) {
+        assert_eq!(Key::from_android_keycode(154), Some(Key::Char('/')));
+        assert_eq!(Key::from_android_keycode(155), Some(Key::Char('*')));
+        assert_eq!(Key::from_android_keycode(156), Some(Key::Char('-')));
+        assert_eq!(Key::from_android_keycode(157), Some(Key::Char('+')));
+        assert_eq!(Key::from_android_keycode(158), Some(Key::Char('.')));
+        // The keypad's keys share the main keyboard's characters; a key
+        // turns back into the main keyboard's code.
+        for code in (0..=300).filter(|c| *c != 23 && *c != 160 && !(144..=158).contains(c)) {
             if let Some(key) = Key::from_android_keycode(code) {
                 assert_eq!(key.android_keycode(), Some(code), "{key:?}");
             }

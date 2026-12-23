@@ -5,10 +5,10 @@ import { colors, TERMINAL_ROW, terminal } from "./theme";
 import { segmentedLook } from "./look/tabs";
 
 /**
- * Segments with a raised thumb that springs to the selected one (`count`
+ * Segments with a thumb that springs to the selected one (`count`
  * shows a quiet number after a label): `nsh/base`'s `Tabs`, a tab per
  * segment, in `segmentedLook`. With a pointer it is as wide as its labels
- * (30 points high, 12-point type, the thumb's corners 6 and the track's 9);
+ * (30 points high, 12-point type, the thumb's corners 6 and the track's 8);
  * on a touch screen, or with `fill`, it spans the row and its segments
  * share it equally, their labels centered. The terminal shows the segments
  * on one row as wide as their words (`fill` too), the selected one as its
@@ -69,7 +69,7 @@ export function Segmented<T extends string>(props: {
             }}
             {...look.segment({ selected: () => props.value === option().value })}
           >
-            <Text style={look.label(props.value === option().value)}>{option().label}</Text>
+            <Text {...look.label(() => props.value === option().value)}>{option().label}</Text>
             <If when={option().count !== undefined}>
               <Text style={look.count}>{option().count}</Text>
             </If>

@@ -19,7 +19,7 @@ use quick_xml::{
     name::ResolveResult,
 };
 
-use super::{Apk, MIN_SDK, xml_attribute};
+use super::{Apk, xml_attribute};
 
 const ANDROID: &str = "http://schemas.android.com/apk/res/android";
 const TOOLS: &str = "http://schemas.android.com/tools";
@@ -298,11 +298,13 @@ const CLASSES: &[&str] = &[
 ];
 
 /// The manifest `root` of the library `from`, checked and resolved: what
-/// it adds to the app's. Attributes of its `<application>` other than a
+/// it adds to the app's, which runs on API level `min_sdk` and later
+/// ([`Apk::min_sdk`]). Attributes of its `<application>` other than a
 /// class of its own are left out, with a warning.
 pub(super) fn resolve(
     root: &Element,
     from: &str,
+    min_sdk: u32,
     placeholders: &Placeholders<'_>,
     warnings: &mut Vec<String>,
 ) -> anyhow::Result<Parts> {
@@ -324,10 +326,11 @@ pub(super) fn resolve(
                 let level: u32 = min.parse().map_err(|_| {
                     anyhow::anyhow!("{from}: its minSdkVersion `{min}` is no API level")
                 })?;
-                if level > MIN_SDK {
+                if level > min_sdk {
                     bail!(
                         "{from} runs on Android API level {level} and later (its minSdkVersion), \
-                         NSH apps on {MIN_SDK}: list a version of it for API level {MIN_SDK}"
+                         the app on {min_sdk}: set nsh.json `android.minSdk` to {level}, or list \
+                         a version of it for API level {min_sdk}"
                     );
                 }
             }
@@ -541,8 +544,26 @@ fn join(have: &mut Element, more: Element, have_from: &str, more_from: &str) -> 
             }
         }
     }
+    if permission {
+        let (a, b) = (
+            have.attribute("android:usesPermissionFlags"),
+            more.attribute("android:usesPermissionFlags"),
+        );
+        if a != b {
+            bail!(
+                "{have_from} and {more_from} both declare {} with different \
+                 `android:usesPermissionFlags` ({} and {}): set it in the app's nsh.json \
+                 `android.permissions` to choose",
+                have.describe(),
+                crate::package::describe_android_permission_flags(a),
+                crate::package::describe_android_permission_flags(b),
+            );
+        }
+    }
     for (key, value) in &more.attributes {
-        if widest.is_some_and(|(wide, _)| wide == key) {
+        if widest.is_some_and(|(wide, _)| wide == key)
+            || (permission && key == "android:usesPermissionFlags")
+        {
             continue;
         }
         match have.attribute(key) {
@@ -577,8 +598,13 @@ fn set(element: &mut Element, key: &str, value: String) {
 /// What [`super::manifest_xml`] adds to the manifest, as text.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Additions {
-    /// After NSH's permissions: the libraries' permissions and features.
+    /// After NSH's and the app's explicit permissions: merged crate and
+    /// library permissions and features.
     pub(super) top: String,
+    /// Whether crate-owned permissions from `apk.permissions` were merged
+    /// into `top` alongside AAR libraries (so `manifest_xml` emits only NSH
+    /// built-ins and explicit app permissions before `top`).
+    pub(super) merged_crate_permissions: bool,
     /// In `<queries>`, after NSH's text actions.
     pub(super) queries: String,
     /// In `<application>`, after NSH's activity.
@@ -635,9 +661,30 @@ pub(super) fn additions(
         }
         Ok(out)
     };
+    let fixed = super::fixed_permissions(apk);
+    let receiver = super::receiver_permission(apk.package);
     let mut top = Vec::new();
     let mut queries = Vec::new();
     let mut application = Vec::new();
+    // Crate-owned permissions merge as peer dependencies alongside AAR
+    // libraries: `maxSdkVersion` widens across crates and AARs, and differing
+    // `usesPermissionFlags` fail until the app chooses in `nsh.json`.
+    for (permission, owner) in super::crate_permissions(apk) {
+        let mut attributes = vec![("android:name".to_owned(), permission.name.clone())];
+        if let Some(max_sdk) = permission.max_sdk_version {
+            attributes.push(("android:maxSdkVersion".to_owned(), max_sdk.to_string()));
+        }
+        if let Some(flags) = &permission.uses_permission_flags {
+            attributes.push(("android:usesPermissionFlags".to_owned(), flags.clone()));
+        }
+        let element = Element {
+            name: "uses-permission".to_owned(),
+            attributes,
+            children: Vec::new(),
+        };
+        let from = format!("{owner} (`[package.metadata.nsh]` `android.permissions`)");
+        add(&mut top, element, &from)?;
+    }
     for element in crates(apk.queries)? {
         add(&mut queries, element, CRATES)?;
     }
@@ -646,6 +693,15 @@ pub(super) fn additions(
     }
     for (parts, from) in libraries {
         for element in parts.top {
+            // NSH built-ins and explicit app (`nsh.json`) permissions take
+            // precedence over AAR libraries and settle clashes between them.
+            if element.name == "uses-permission"
+                && element
+                    .attribute("android:name")
+                    .is_some_and(|name| name == receiver || fixed.iter().any(|d| d.name == name))
+            {
+                continue;
+            }
             add(&mut top, element, &from)?;
         }
         for element in parts.queries {
@@ -655,26 +711,20 @@ pub(super) fn additions(
             add(&mut application, element, &from)?;
         }
     }
-    let declared = super::declared_permissions(apk);
-    let receiver = super::receiver_permission(apk.package);
-    let mut additions = Additions::default();
+    let mut additions = Additions {
+        merged_crate_permissions: true,
+        ..Additions::default()
+    };
     for merging in &top {
         let element = &merging.element;
         let name = element.attribute("android:name");
-        let nsh_declares = match element.name.as_str() {
-            "uses-permission" => {
-                name.is_some_and(|name| name == receiver || declared.iter().any(|d| d == name))
-            }
-            // androidx's receiver permission, as NSH declares it; one
-            // declared otherwise stays, a conflict rather than a guess.
-            "permission" => {
-                name == Some(receiver.as_str())
-                    && element.attributes.len() == 2
-                    && element.attribute("android:protectionLevel") == Some("signature")
-                    && element.children.is_empty()
-            }
-            _ => false,
-        };
+        // androidx's receiver permission, as NSH declares it; one
+        // declared otherwise stays, a conflict rather than a guess.
+        let nsh_declares = element.name == "permission"
+            && name == Some(receiver.as_str())
+            && element.attributes.len() == 2
+            && element.attribute("android:protectionLevel") == Some("signature")
+            && element.children.is_empty();
         if !nsh_declares {
             element.write(&mut additions.top, 4);
         }
@@ -682,15 +732,30 @@ pub(super) fn additions(
     for merging in &queries {
         merging.element.write(&mut additions.queries, 8);
     }
+    let updater_authority = format!("{}.nsh-updater", apk.package);
     for merging in &application {
-        merging.element.write(&mut additions.application, 8);
+        let element = &merging.element;
+        if element.name == "provider" {
+            let name = element.attribute("android:name");
+            let authorities = element.attribute("android:authorities");
+            if name == Some("com.longbridge.nsh.UpdateApkProvider")
+                || authorities.is_some_and(|a| a.split(';').any(|one| one == updater_authority))
+            {
+                bail!(
+                    "{}: `{}` is reserved for NSH's own APK update provider",
+                    merging.from,
+                    element.describe()
+                );
+            }
+        }
+        element.write(&mut additions.application, 8);
     }
     Ok(additions)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::MIN_SDK, *};
 
     const FROM: &str = "push.aar (nsh.json `android.libraries`)";
 
@@ -713,12 +778,17 @@ mod tests {
     /// The parts of a library manifest with `body`, written as the app's
     /// manifest has them, or the error.
     fn parts(body: &str) -> Result<(String, String, String, Vec<String>), String> {
+        parts_on(MIN_SDK, body)
+    }
+
+    /// [`parts`] for an app that runs on API level `min_sdk` and later.
+    fn parts_on(min_sdk: u32, body: &str) -> Result<(String, String, String, Vec<String>), String> {
         let values = placeholders();
         let placeholders = Placeholders::new("com.example.app", Some(&values));
         let root = parse(&manifest(body)).map_err(|e| e.to_string())?;
         let mut warnings = Vec::new();
-        let parts =
-            resolve(&root, FROM, &placeholders, &mut warnings).map_err(|e| e.to_string())?;
+        let parts = resolve(&root, FROM, min_sdk, &placeholders, &mut warnings)
+            .map_err(|e| e.to_string())?;
         let write = |elements: &[Element], indent: usize| {
             let mut out = String::new();
             for element in elements {
@@ -839,7 +909,8 @@ mod tests {
             ),
             (
                 r#"<uses-sdk android:minSdkVersion="28" />"#,
-                "runs on Android API level 28 and later (its minSdkVersion), NSH apps on 26",
+                "runs on Android API level 28 and later (its minSdkVersion), the app on 26: \
+                 set nsh.json `android.minSdk` to 28, or list a version of it for API level 26",
             ),
             (
                 r#"<instrumentation android:name="x.Runner" android:targetPackage="x" />"#,
@@ -865,6 +936,7 @@ mod tests {
         let error = resolve(
             &root,
             FROM,
+            MIN_SDK,
             &Placeholders::new("a", Some(&BTreeMap::new())),
             &mut Vec::new(),
         )
@@ -873,6 +945,31 @@ mod tests {
         assert!(error.contains("is no manifest"), "{error}");
         assert!(parse("<manifest><application></manifest>").is_err());
         assert!(parse("<manifest>text</manifest>").is_err());
+    }
+
+    #[test]
+    fn a_library_may_need_up_to_the_apps_minimum_api_level() {
+        let uses_sdk = |level: u32| format!(r#"<uses-sdk android:minSdkVersion="{level}" />"#);
+        // An app that raises its minimum (`android.minSdk`) takes libraries
+        // up to that level; `<uses-sdk>` itself adds nothing to its manifest.
+        for level in [21, 26, 28] {
+            let (top, queries, application, warnings) = parts_on(28, &uses_sdk(level)).unwrap();
+            assert_eq!(
+                (top.as_str(), queries.as_str(), application.as_str()),
+                ("", "", ""),
+                "{level}"
+            );
+            assert!(warnings.is_empty(), "{warnings:?}");
+        }
+        let error = parts_on(28, &uses_sdk(29)).unwrap_err();
+        assert!(
+            error.starts_with(FROM)
+                && error.contains(
+                    "runs on Android API level 29 and later (its minSdkVersion), the app on 28: \
+                     set nsh.json `android.minSdk` to 29"
+                ),
+            "{error}"
+        );
     }
 
     #[test]
@@ -1144,25 +1241,79 @@ mod tests {
         );
     }
 
+    #[test]
+    fn libraries_cannot_declare_nsh_update_apk_provider_or_authority() {
+        let placeholders = Placeholders::new("com.example.app", None);
+        let provider = |name: &str, authority: &str| Parts {
+            application: vec![Element {
+                name: "provider".to_owned(),
+                attributes: vec![
+                    ("android:name".to_owned(), name.to_owned()),
+                    ("android:authorities".to_owned(), authority.to_owned()),
+                    ("android:exported".to_owned(), "false".to_owned()),
+                ],
+                children: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        let err = additions(
+            &test_apk(),
+            &placeholders,
+            vec![(
+                provider("com.longbridge.nsh.UpdateApkProvider", "com.example.other"),
+                FROM.to_owned(),
+            )],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("reserved for NSH's own APK update provider"),
+            "{err}"
+        );
+
+        let err = additions(
+            &test_apk(),
+            &placeholders,
+            vec![(
+                provider("com.example.OtherProvider", "com.example.app.nsh-updater"),
+                FROM.to_owned(),
+            )],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("reserved for NSH's own APK update provider"),
+            "{err}"
+        );
+    }
+
     /// An app's package without anything else.
     fn test_apk() -> super::super::Apk<'static> {
+        static NO_LABELS: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
         super::super::Apk {
             package: "com.example.app",
             label: "App",
+            localized_labels: &NO_LABELS,
             version_name: "1.0",
             version_code: 1,
             target_sdk: super::super::DEFAULT_TARGET_SDK,
+            min_sdk: MIN_SDK,
+            screen_orientation: None,
             activity: "com.example.Main",
             dev: false,
-            cleartext: false,
+            cleartext: super::super::Cleartext::Default,
             backup: true,
+            extract_native_libs: None,
             notifications: false,
             microphone: false,
             camera: false,
+            request_install_packages: false,
             libraries: &[],
             library_cache: std::path::Path::new("."),
             manifest_placeholders: None,
             permissions: &[],
+            permission_owners: None,
             queries: &[],
             application: &[],
             schemes: &[],
@@ -1180,5 +1331,169 @@ mod tests {
             res: None,
             signing: super::super::Signing::Debug,
         }
+    }
+
+    #[test]
+    fn library_permission_is_not_duplicated_when_declared_with_attributes() {
+        let mut parts = Parts::default();
+        parts.top.push(element(
+            r#"<uses-permission android:name="android.permission.BLUETOOTH_SCAN" />"#,
+        ));
+        parts.top.push(element(
+            r#"<uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />"#,
+        ));
+        // App provenance (`permission_owners: None`): app's explicit declaration
+        // wins over the AAR library and avoids duplicating BLUETOOTH_SCAN.
+        let permissions = [crate::package::AndroidPermission {
+            name: "android.permission.BLUETOOTH_SCAN".into(),
+            max_sdk_version: None,
+            uses_permission_flags: Some("neverForLocation".into()),
+        }];
+        let mut apk = test_apk();
+        apk.permissions = &permissions;
+        let placeholders = Placeholders::new(apk.package, None);
+        let added = additions(&apk, &placeholders, vec![(parts, FROM.into())]).unwrap();
+        assert!(!added.top.contains("BLUETOOTH_SCAN"), "{}", added.top);
+        assert!(added.top.contains("BLUETOOTH_CONNECT"), "{}", added.top);
+    }
+
+    #[test]
+    fn crate_and_aar_permissions_widen_bounds_and_require_app_choice_on_flag_conflict() {
+        use std::collections::BTreeMap;
+
+        use crate::package::AndroidPermission;
+
+        // 1. Crate caps ACCESS_FINE_LOCATION at API 30, while AAR requires it
+        //    unbounded (and caps BLUETOOTH at 32 vs crate's 30): dependency
+        //    bounds widen rather than letting the narrower crate cap win.
+        let crate_perms = [
+            AndroidPermission {
+                name: "android.permission.ACCESS_FINE_LOCATION".into(),
+                max_sdk_version: Some(30),
+                uses_permission_flags: None,
+            },
+            AndroidPermission {
+                name: "android.permission.BLUETOOTH".into(),
+                max_sdk_version: Some(30),
+                uses_permission_flags: None,
+            },
+        ];
+        let owners = BTreeMap::from([
+            (
+                "android.permission.ACCESS_FINE_LOCATION".to_owned(),
+                "ble".to_owned(),
+            ),
+            ("android.permission.BLUETOOTH".to_owned(), "ble".to_owned()),
+        ]);
+        let mut aar = Parts::default();
+        aar.top.push(element(
+            r#"<uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />"#,
+        ));
+        aar.top.push(element(
+            r#"<uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="32" />"#,
+        ));
+        let mut apk = test_apk();
+        apk.permissions = &crate_perms;
+        apk.permission_owners = Some(&owners);
+        let placeholders = Placeholders::new(apk.package, None);
+        let added = additions(&apk, &placeholders, vec![(aar, FROM.into())]).unwrap();
+        assert!(added.merged_crate_permissions);
+        let manifest = super::super::manifest_xml(&apk, &added, false);
+        assert_eq!(
+            manifest
+                .matches(
+                    r#"<uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />"#
+                )
+                .count(),
+            1,
+            "{manifest}"
+        );
+        assert!(!manifest.contains(r#"ACCESS_FINE_LOCATION" android:maxSdkVersion"#));
+        assert_eq!(
+            manifest
+                .matches(
+                    r#"<uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="32" />"#
+                )
+                .count(),
+            1,
+            "{manifest}"
+        );
+
+        // 2. Crate declares BLUETOOTH_SCAN with neverForLocation, while AAR
+        //    omits usesPermissionFlags: fails naming both until app chooses.
+        let scan_crate = [AndroidPermission {
+            name: "android.permission.BLUETOOTH_SCAN".into(),
+            max_sdk_version: None,
+            uses_permission_flags: Some("neverForLocation".into()),
+        }];
+        let scan_owners = BTreeMap::from([(
+            "android.permission.BLUETOOTH_SCAN".to_owned(),
+            "ble".to_owned(),
+        )]);
+        let mut scan_aar = Parts::default();
+        scan_aar.top.push(element(
+            r#"<uses-permission android:name="android.permission.BLUETOOTH_SCAN" />"#,
+        ));
+        let mut conflict_apk = test_apk();
+        conflict_apk.permissions = &scan_crate;
+        conflict_apk.permission_owners = Some(&scan_owners);
+        let err = additions(&conflict_apk, &placeholders, vec![(scan_aar, FROM.into())])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("ble") && err.contains(FROM) && err.contains("usesPermissionFlags"),
+            "{err}"
+        );
+
+        // 3. Two AARs disagreeing on usesPermissionFlags fail unless the app
+        //    explicitly declares the permission in nsh.json.
+        let aar_a = || {
+            let mut parts = Parts::default();
+            parts.top.push(element(
+                r#"<uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" />"#,
+            ));
+            parts
+        };
+        let aar_b = || {
+            let mut parts = Parts::default();
+            parts.top.push(element(
+                r#"<uses-permission android:name="android.permission.BLUETOOTH_SCAN" />"#,
+            ));
+            parts
+        };
+        let err = additions(
+            &test_apk(),
+            &placeholders,
+            vec![(aar_a(), "one.aar".into()), (aar_b(), "two.aar".into())],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("one.aar")
+                && err.contains("two.aar")
+                && err.contains("usesPermissionFlags"),
+            "{err}"
+        );
+
+        // Explicit app override settles the AAR clash and keeps app attributes.
+        let mut settled_apk = test_apk();
+        settled_apk.permissions = &scan_crate;
+        settled_apk.permission_owners = None;
+        let added = additions(
+            &settled_apk,
+            &placeholders,
+            vec![(aar_a(), "one.aar".into()), (aar_b(), "two.aar".into())],
+        )
+        .unwrap();
+        let manifest = super::super::manifest_xml(&settled_apk, &added, false);
+        assert_eq!(
+            manifest
+                .matches(
+                    r#"<uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" />"#
+                )
+                .count(),
+            1,
+            "{manifest}"
+        );
     }
 }

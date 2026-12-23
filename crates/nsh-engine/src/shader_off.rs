@@ -74,6 +74,10 @@ impl Renderer {
         drop(f);
         false
     }
+
+    /// No frame is rendered.
+    #[cfg(target_os = "android")]
+    pub fn present_frames(&self) {}
 }
 
 /// How a call to [`ShaderView::update_size`] changed the view's geometry.
@@ -122,6 +126,11 @@ impl ShaderView {
 
     /// Does nothing: a transition ends at once.
     pub fn start_transition(&mut self, _duration: Duration, _now: Instant) {}
+
+    /// `false`: no transition runs to turn around.
+    pub fn reverse_transition(&mut self, _now: Instant) -> bool {
+        false
+    }
 
     /// Does nothing: a transition ends at once.
     pub fn start_transition_backwards(&mut self, _duration: Duration, _now: Instant) {}
@@ -263,6 +272,11 @@ impl ShaderView {
     /// `false`: there are no frames.
     pub fn render(&mut self, _renderer: &Renderer, _now: Instant) -> bool {
         false
+    }
+
+    /// None: there are no frames.
+    pub fn take_first_frame(&mut self) -> Option<u64> {
+        None
     }
 
     /// No frame and no pipeline refusal: there is no renderer.

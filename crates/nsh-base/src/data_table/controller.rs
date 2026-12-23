@@ -10,16 +10,18 @@ use std::{
 };
 
 use nsh_core::{
-    PressEvent,
+    PressEvent, TextLineBreak,
     element::{ElementRef, Os},
     keymap::{Modifiers, When},
     prelude::*,
 };
+use rustc_hash::FxHashMap;
 
 use super::{
-    DataTableCellPosition, DataTableCellRange, DataTableColumn, DataTableColumnPress,
-    DataTableContextMenu, DataTableDump, DataTableEvent, DataTablePress, DataTableProps,
-    DataTableRange, DataTableSelection, DataTableSort, DataTableSortDirection, DataTableTarget,
+    DataTableCellClass, DataTableCellPosition, DataTableCellRange, DataTableColumn,
+    DataTableColumnPress, DataTableContextMenu, DataTableDump, DataTableEvent, DataTablePress,
+    DataTableProps, DataTableRange, DataTableSelection, DataTableSort, DataTableSortDirection,
+    DataTableTarget,
     axis::{Anchor, Axis},
     columns::{Columns, Spec},
     selection::{self, Move, Nav, Selectable, Selection},
@@ -72,6 +74,10 @@ pub(crate) struct Geo {
 }
 
 impl Geo {
+    pub(super) fn scroll_offset(&self) -> Point<Points> {
+        point(px(self.cx as f32), px(self.cy as f32))
+    }
+
     /// The width the columns are shown in: the fixed ones and the view of
     /// the scrolling ones between them.
     pub(crate) fn columns_view(&self) -> f64 {
@@ -136,6 +142,10 @@ pub(crate) struct Dt {
     /// than the viewport's by the column a terminal's bar takes.
     pub(crate) rows_width: Signal<Option<Points>>,
     pub(crate) hover: Signal<Option<usize>>,
+    /// The cursor the app's views in the hovered custom cell set, which
+    /// the hit layer shows: the platforms pick the cursor from the hit
+    /// layer, over the body that takes no pointer (#4971).
+    pub(crate) cell_cursor: Signal<Cursor>,
     pub(crate) focused: Signal<bool>,
     /// Whether Tab and Shift+Tab have no cell to move to (`Nav::tab`), so
     /// they are left unbound and move the focus out of the table.
@@ -156,6 +166,9 @@ pub(crate) struct Dt {
     pub(super) web_desktop: bool,
     drag_x: Signal<Option<Anchor>>,
     drag_y: Signal<Option<Anchor>>,
+    /// The content offset an animated explicit scroll is headed to, until
+    /// it comes to rest there.
+    scroll_goal_y: Rc<Cell<Option<f64>>>,
     rows_window: RowWindow,
     cols_window: RowWindow,
     /// The width a resize drag started from.
@@ -163,12 +176,18 @@ pub(crate) struct Dt {
     /// The column whose handle was last pressed without a drag, and when:
     /// a second press within `DOUBLE_PRESS` fits the column.
     handle_tap: Rc<RefCell<Option<(usize, nsh_core::time::Instant)>>>,
+    /// What the last press of a row, cell or title hit, and its clicks as
+    /// reported: the platform counts presses in a row wherever they land,
+    /// so a press of another target starts over at one ([`Dt::clicks_on`]).
+    last_press: Rc<Cell<Option<(Hit, u32)>>>,
     /// The cells `renderCell` draws, which the hit layer passes presses
     /// on to ([`Dt::press_with`]).
     pub(crate) custom_cells: Rc<RefCell<CustomCells>>,
     /// The cell `renderCell` draws that the hit layer last passed the
     /// pointer on to ([`Dt::hover_at`]).
     hovered_cell: Rc<Cell<Option<(u64, ElementRef)>>>,
+    /// `cellClasses` by row and column: every cell on screen asks.
+    cell_classes: Memo<FxHashMap<(u32, u32), SharedString>>,
 }
 
 /// A cell `renderCell` draws: its view, and the row and column it shows
@@ -236,7 +255,10 @@ fn spec_of(column: &DataTableColumn) -> Spec {
     let min = column.min_width.map_or(MIN_WIDTH, |w| w.0).max(0.0);
     let max = column.max_width.map_or(MAX_WIDTH, |w| w.0).max(min);
     Spec {
-        width: column.width.map_or(DEFAULT_WIDTH, |w| w.0),
+        width: column
+            .width
+            .filter(|w| !w.0.is_nan())
+            .map_or(DEFAULT_WIDTH, |w| w.0),
         min,
         max,
         fixed: column.fixed,
@@ -250,6 +272,8 @@ fn spec_of(column: &DataTableColumn) -> Spec {
 
 impl Dt {
     pub(crate) fn new(props: DataTableProps, cx: Scope<DataTableEvent>) -> Dt {
+        let classes = props.cell_classes;
+        let cell_classes = computed(move || classes.with(|list| index_cell_classes(list)));
         let dt = Dt {
             props,
             cx,
@@ -275,6 +299,7 @@ impl Dt {
             viewport: signal(Size::default()),
             rows_width: signal(None),
             hover: signal(None),
+            cell_cursor: signal(Cursor::Auto),
             focused: signal(false),
             tab_edges: signal((true, true)),
             hit: element_ref(),
@@ -293,19 +318,23 @@ impl Dt {
                 && nsh_core::element::os() == nsh_core::platform::Os::Web,
             drag_x: signal(None),
             drag_y: signal(None),
+            scroll_goal_y: Rc::default(),
             // Rows are short, columns wide: a window of columns reaches
             // less far.
             rows_window: RowWindow::following(4),
             cols_window: RowWindow::following(1),
             resizing: Rc::default(),
             handle_tap: Rc::default(),
+            last_press: Rc::default(),
             custom_cells: Rc::default(),
             hovered_cell: Rc::default(),
+            cell_classes,
         };
         dt.sync_columns();
         dt.sync_room();
         dt.sync_auto_fit();
         dt.sync_selection();
+        dt.sync_rows_axis();
         dt.report();
         dt.bind_keys();
         dt
@@ -358,8 +387,8 @@ impl Dt {
 
     // Props to state.
 
-    /// The columns follow the app's `columns`: the widths a user dragged
-    /// and the order they moved to stay for the columns that stay.
+    /// Widths follow keys. A change in the app's key sequence replaces the
+    /// dragged order; edits to the same sequence leave it alone.
     fn sync_columns(&self) {
         let dt = self.clone();
         effect(move || {
@@ -402,8 +431,23 @@ impl Dt {
                         }
                         other => other,
                     };
+                    // Keep a column context-menu mark on its column while it stays visible.
+                    st.active = match st.active {
+                        Some((row, Some(c))) => kept(c)
+                            .filter(|&c| st.columns.display_of(c).is_some())
+                            .map(|c| (row, Some(c))),
+                        other => other,
+                    };
                     st.defs = defs;
                 }
+                // Cancel active column drags, resizes and pending double-press
+                // fits because their display/definition indexes belong to the
+                // previous column set.
+                if dt.column_drag.get_untracked().is_some() {
+                    dt.column_drag.set(None);
+                }
+                dt.resizing.borrow_mut().take();
+                dt.handle_tap.borrow_mut().take();
                 dt.bump_layout();
                 dt.bump_data();
                 dt.auto_fit();
@@ -451,25 +495,20 @@ impl Dt {
         if self.row_count() == 0 || self.props.data.with_untracked(|d| d.is_empty()) {
             return;
         }
-        let pending: Vec<usize> = {
-            let st = self.st.borrow();
-            (0..st.defs.len())
-                .filter(|&def| st.defs[def].auto_fit && !st.columns.fitted(def))
-                .collect()
-        };
-        if pending.is_empty() {
-            return;
-        }
-        let mut changed = false;
-        for def in pending {
-            let Some((width, true)) = self.measure(def) else {
-                continue;
-            };
-            let mut st = self.st.borrow_mut();
-            st.columns.mark_fitted(def);
-            changed |= st.columns.set_base(def, width);
-        }
-        if changed {
+        // Measuring uses the visible rows and cell contents, independent
+        // of the other columns' widths. Lay out once after the last fit.
+        let count = self.st.borrow().defs.len();
+        let fits: Vec<_> = (0..count)
+            .filter(|&def| {
+                let st = self.st.borrow();
+                st.defs[def].auto_fit && !st.columns.fitted(def)
+            })
+            .filter_map(|def| {
+                let (width, any) = self.measure(def)?;
+                any.then_some((def, width))
+            })
+            .collect();
+        if self.st.borrow_mut().columns.apply_fits(&fits) {
             self.bump_layout();
         }
     }
@@ -501,6 +540,54 @@ impl Dt {
             let allowed = dt.selectable_kinds();
             untracked(|| dt.clamp_selection(allowed));
         });
+    }
+
+    fn sync_rows_axis(&self) {
+        if self.anchored {
+            return;
+        }
+        let previous = Cell::new(None);
+        let dt = self.clone();
+        effect(move || {
+            let rows = dt.row_count();
+            if let Some(old) = previous.replace(Some(rows))
+                && old != rows
+            {
+                untracked(|| dt.reproject_rows(old));
+            }
+        });
+    }
+
+    // A native desktop bar is proportional. Changing the row count changes
+    // what its offset means, even if the scroll view itself hasn't moved.
+    fn reproject_rows(&self, old_rows: usize) {
+        let g = self.geo();
+        let old = Axis::new(old_rows as f64 * f64::from(g.row_height), g.y.viewport);
+        if !old.scaled() && !g.y.scaled() {
+            return;
+        }
+        let goal = self.scroll_goal_y.get();
+        let pending = self.wheel_y.get_untracked();
+        let current = pending.unwrap_or_else(|| self.scroll_y.get_untracked());
+        let content = goal.unwrap_or_else(|| {
+            old.projected_content(f64::from(current.0), self.anchor_y.get_untracked())
+        });
+        let projection = g.y.project(content);
+        self.anchor_y.set(projection);
+        let y = Points(projection.scroll as f32);
+        if goal.is_some() {
+            self.scroll_goal_y.set(Some(projection.content));
+        } else {
+            if pending.is_some() {
+                self.wheel_y.set(Some(y));
+            }
+            self.scroll_y.set(y);
+            if current == y {
+                return;
+            }
+        }
+        self.vscroll
+            .scroll_to(point(Points::ZERO, y), goal.is_some());
     }
 
     /// What presses and keys select (tracked).
@@ -574,6 +661,13 @@ impl Dt {
         })
     }
 
+    /// The single-line text drawn in a native cell: line breaks fold into
+    /// spaces so trailing lines are not silently dropped on a one-line row,
+    /// while `copy`, `dump` and `renderCell` still receive the raw text.
+    pub(crate) fn display_cell_text(&self, row: usize, def: usize) -> SharedString {
+        single_line(self.cell_text(row, def))
+    }
+
     /// A hash of every field of `row`, the ones no column shows too: what
     /// `renderCell` may read of the app's data (tracked).
     pub(crate) fn row_hash(&self, row: usize) -> u64 {
@@ -594,18 +688,11 @@ impl Dt {
     }
 
     /// The class `cellClasses` gives the cell of data row `row` in column
-    /// `def` (tracked). The list is the app's, and only cells on screen ask.
+    /// `def` (tracked), from the list indexed once per change.
     pub(crate) fn cell_class(&self, row: usize, def: usize) -> Option<SharedString> {
         let row = u32::try_from(row).ok()?;
         let def = u32::try_from(def).ok()?;
-        self.props.cell_classes.with(|list| {
-            if list.is_empty() {
-                return None;
-            }
-            list.iter()
-                .find(|c| c.row == row && c.column == def && !c.class.is_empty())
-                .map(|c| c.class.clone())
-        })
+        self.cell_classes.with(|map| map.get(&(row, def)).cloned())
     }
 
     /// Whether the cell holds a rise or a fall (tracked).
@@ -756,8 +843,10 @@ impl Dt {
 
     /// The rows in view (tracked).
     pub(crate) fn visible_rows(&self) -> Range<usize> {
-        let g = self.geo();
-        let rows = self.row_count();
+        Self::rows_in(&self.geo(), self.row_count())
+    }
+
+    fn rows_in(g: &Geo, rows: usize) -> Range<usize> {
         let rh = g.row_height as f64;
         let first = ((g.cy / rh).floor().max(0.0) as usize).min(rows);
         let last = (((g.cy + g.y.viewport) / rh).ceil().max(0.0) as usize).min(rows);
@@ -766,7 +855,10 @@ impl Dt {
 
     /// The display indexes of the scrolling columns in view (tracked).
     pub(crate) fn visible_cols(&self) -> Range<usize> {
-        let g = self.geo();
+        self.cols_in(&self.geo())
+    }
+
+    fn cols_in(&self, g: &Geo) -> Range<usize> {
         let st = self.st.borrow();
         let from = st.columns.fixed_width() + g.cx;
         st.columns.visible(from, from + g.x.viewport)
@@ -804,10 +896,12 @@ impl Dt {
 
     fn report(&self) {
         let dt = self.clone();
+        let reported = Cell::new(None);
         effect(move || {
-            let rows = dt.visible_rows();
-            let cols = dt.visible_cols();
+            let g = dt.geo();
             let total = dt.row_count();
+            let rows = Self::rows_in(&g, total);
+            let cols = dt.cols_in(&g);
             let loading = dt.props.loading.get();
             let has_more = dt.props.has_more.get();
             let threshold = dt.props.load_more_threshold.get() as usize;
@@ -829,6 +923,16 @@ impl Dt {
                     }
                     (rows_changed, cols_changed, load)
                 };
+                if dt.cx.has_listeners() && dt.viewport.get_untracked() != Size::default() {
+                    let now = (
+                        g.scroll_offset(),
+                        Size::new(px(g.x.total as f32), px(g.y.total as f32)),
+                        Size::new(px(g.x.viewport as f32), px(g.y.viewport as f32)),
+                    );
+                    if reported.replace(Some(now)) != Some(now) {
+                        dt.cx.emit(DataTableEvent::Scroll(now.0, now.1, now.2));
+                    }
+                }
                 if rows_changed {
                     dt.cx
                         .emit(DataTableEvent::VisibleRowsChange(range_of(&rows)));
@@ -882,7 +986,6 @@ impl Dt {
         };
         if changed {
             self.bump_data();
-            self.update_tab_edges();
             if report {
                 self.cx
                     .emit(DataTableEvent::SelectionChange(to_public(next)));
@@ -953,6 +1056,18 @@ impl Dt {
         }
     }
 
+    /// What Tab moves the selection with: [`Nav::tab`] reads no page, so
+    /// the page, and the geometry it needs, are left out.
+    fn tab_nav<'a>(&self, columns: &'a [usize]) -> Nav<'a> {
+        Nav {
+            selectable: untracked(|| self.selectable_kinds()),
+            rows: untracked(|| self.row_count()),
+            columns,
+            page: 1,
+            wrap: self.props.loop_selection.get_untracked(),
+        }
+    }
+
     /// Moves the selection by a key.
     fn key_move(&self, movement: Move) {
         let columns = self.selectable_columns();
@@ -991,17 +1106,22 @@ impl Dt {
     fn tab_move(&self, forward: bool) {
         let columns = self.selectable_columns();
         let from = self.st.borrow().selection;
-        if let Some(next) = self.nav(&columns).tab(from, forward) {
+        if let Some(next) = self.tab_nav(&columns).tab(from, forward) {
             self.set_selection(next, true);
             self.reveal_selection();
         }
     }
 
-    /// Recomputes `tab_edges` for the current selection.
+    /// Recomputes `tab_edges` for the current selection. Only the focused
+    /// table binds Tab: unfocused, nothing is done, and `bind_keys` brings
+    /// the edges up to date when the focus comes.
     pub(crate) fn update_tab_edges(&self) {
+        if !self.focused.get_untracked() {
+            return;
+        }
         let columns = self.selectable_columns();
         let from = self.st.borrow().selection;
-        let nav = self.nav(&columns);
+        let nav = self.tab_nav(&columns);
         let edges = (
             nav.tab(from, true).is_none(),
             nav.tab(from, false).is_none(),
@@ -1038,6 +1158,20 @@ impl Dt {
 
     fn bind_keys(&self) {
         let dt = self.clone();
+        // Keep `tab_edges` up to date whenever rows, columns, selection or
+        // `cellSelectable` change while focused, without rebinding keys
+        // unless an edge flips.
+        effect(move || {
+            if !dt.focused.get() {
+                return;
+            }
+            dt.props.cell_selectable.get();
+            dt.row_count();
+            dt.layout_rev.get();
+            dt.data_rev.get();
+            untracked(|| dt.update_tab_edges());
+        });
+        let dt = self.clone();
         // Tab moves between the cells everywhere, a terminal included, as
         // a spreadsheet's does (along the row, then on to the next), when
         // cells select; past the last cell, before the first, and when cells
@@ -1048,7 +1182,6 @@ impl Dt {
             if !dt.focused.get() {
                 return;
             }
-            let _ = dt.props.cell_selectable.get();
             untracked(|| dt.update_tab_edges());
             let (tab_end, tab_start) = dt.tab_edges.get();
             let moves = [
@@ -1108,8 +1241,7 @@ impl Dt {
             let esc = dt.clone();
             on_key_with("escape", KeyOptions::default(), move |_| {
                 if esc.st.borrow().selection == Selection::None {
-                    esc.set_focus(false);
-                    esc.hit.blur();
+                    esc.give_up_focus();
                 } else {
                     esc.set_selection(Selection::None, true);
                 }
@@ -1159,6 +1291,22 @@ impl Dt {
         }
     }
 
+    /// Gives the table the keyboard and its hit layer the platform focus,
+    /// as a drag over the cells does: a press elsewhere then blurs it, so
+    /// its keys (the copy shortcut, the arrows) stop acting (#6664). Asked
+    /// for even when `focused` is set: `DataTableApi::focus` may have set
+    /// it with the platform focus elsewhere.
+    pub(crate) fn take_focus(&self) {
+        self.set_focus(true);
+        self.hit.focus();
+    }
+
+    /// Takes the keyboard and the platform focus from the table.
+    pub(crate) fn give_up_focus(&self) {
+        self.set_focus(false);
+        self.hit.blur();
+    }
+
     /// Scrolls the selection into view.
     fn reveal_selection(&self) {
         let sel = self.st.borrow().selection;
@@ -1197,6 +1345,16 @@ impl Dt {
         if to != g.cx {
             self.scroll_columns_to(&g, to, false);
         }
+    }
+
+    pub(crate) fn scroll_to_offset(&self, offset: Point<Points>, animated: bool) {
+        if !offset.x.0.is_finite() || !offset.y.0.is_finite() {
+            log::warn!("DataTable.scrollToOffset: both coordinates must be finite");
+            return;
+        }
+        let g = untracked(|| self.geo());
+        self.scroll_columns_to(&g, f64::from(offset.x.0), animated);
+        self.scroll_rows_to(&g, f64::from(offset.y.0), animated);
     }
 
     pub(crate) fn scroll_to_row(&self, row: usize, animated: bool) {
@@ -1243,7 +1401,7 @@ impl Dt {
         } else if self.anchored {
             axis.content_offset_from(scroll, anchor.get())
         } else {
-            axis.content_offset(scroll)
+            axis.projected_content(scroll, anchor.get())
         }
     }
 
@@ -1254,6 +1412,7 @@ impl Dt {
             self.wheel_x.set(None);
         } else {
             self.wheel_y.set(None);
+            self.scroll_goal_y.set(None);
         }
         if !self.web_desktop {
             return;
@@ -1295,7 +1454,20 @@ impl Dt {
     /// The two axes of one touchpad event move the same viewport together.
     pub(super) fn pan_by_wheel(&self, event: &nsh_core::WheelEvent) {
         let g = untracked(|| self.geo());
-        let delta = event.delta.points(px(g.row_height));
+        let delta = wheel_points(event, px(g.row_height));
+        if delta.y != Points::ZERO {
+            self.scroll_goal_y.set(None);
+        }
+        // A browser's scaled axes follow an anchor, not the extent's ratio.
+        let anchored =
+            |axis: &Axis, by: Points| self.anchored && axis.scaled() && by != Points::ZERO;
+        let (anchored_x, anchored_y) = (anchored(&g.x, delta.x), anchored(&g.y, delta.y));
+        if anchored_x {
+            self.scroll_columns_to(&g, g.cx + f64::from(delta.x.0), false);
+        }
+        if anchored_y {
+            self.scroll_rows_to(&g, g.cy + f64::from(delta.y.0), false);
+        }
         let advance =
             |axis: &Axis, by: Points, pending: Signal<Option<Points>>, current: Signal<Points>| {
                 if by == Points::ZERO {
@@ -1312,10 +1484,10 @@ impl Dt {
                 pending.set(Some(to));
                 Some(to)
             };
-        if let Some(x) = advance(&g.x, delta.x, self.wheel_x, self.scroll_x) {
+        if !anchored_x && let Some(x) = advance(&g.x, delta.x, self.wheel_x, self.scroll_x) {
             self.hscroll.scroll_to(point(x, Points::ZERO), false);
         }
-        if let Some(y) = advance(&g.y, delta.y, self.wheel_y, self.scroll_y) {
+        if !anchored_y && let Some(y) = advance(&g.y, delta.y, self.wheel_y, self.scroll_y) {
             self.vscroll.scroll_to(point(Points::ZERO, y), false);
         }
     }
@@ -1323,6 +1495,10 @@ impl Dt {
     /// Scrolls the rows to content offset `content` at the top.
     pub(super) fn scroll_rows_to(&self, g: &Geo, content: f64, animated: bool) {
         self.wheel_y.set(None);
+        self.scroll_goal_y.set(
+            (animated && !self.anchored)
+                .then_some(content.clamp(0.0, (g.y.total - g.y.viewport).max(0.0))),
+        );
         let y = self.offset_to(&g.y, g.cy, content, animated, self.anchor_y, self.scroll_y);
         self.vscroll
             .scroll_to(Point { x: Points::ZERO, y }, animated);
@@ -1353,7 +1529,17 @@ impl Dt {
         anchor: Signal<Anchor>,
         scroll: Signal<Points>,
     ) -> Points {
-        if !self.anchored || !axis.scaled() {
+        if !self.anchored {
+            // Keep the logical target alongside the rounded native offset,
+            // just as when a change in row count reprojects the offset.
+            if axis.scaled() {
+                let projection = axis.project(content);
+                anchor.set(projection);
+                return Points(projection.scroll as f32);
+            }
+            anchor.set(Anchor::default());
+        }
+        if !axis.scaled() {
             return axis.scroll_points(content);
         }
         let now = scroll.get_untracked();
@@ -1379,6 +1565,12 @@ impl Dt {
     /// reserved near either end. The scroll views move to that anchor,
     /// unseen, when they are not already there ([`settle`]).
     pub(crate) fn rest(&self) {
+        if let Some(goal) = self.scroll_goal_y.get() {
+            let g = untracked(|| self.geo());
+            if (g.cy - goal).abs() < 0.5 {
+                self.scroll_goal_y.set(None);
+            }
+        }
         if !self.anchored {
             return;
         }
@@ -1571,10 +1763,8 @@ impl Dt {
             return None;
         }
 
-        let max_cx = (g.x.extent() - g.x.viewport).max(0.0);
-        let max_cy = (g.y.extent() - g.y.viewport).max(0.0);
-        let next_cx = (g.cx + dx).clamp(0.0, max_cx);
-        let next_cy = (g.cy + dy).clamp(0.0, max_cy);
+        let next_cx = auto_scroll_offset(&g.x, g.cx, dx);
+        let next_cy = auto_scroll_offset(&g.y, g.cy, dy);
         let moved_x = (next_cx - g.cx).abs() > 0.5;
         let moved_y = (next_cy - g.cy).abs() > 0.5;
         if !moved_x && !moved_y {
@@ -1595,7 +1785,9 @@ impl Dt {
     /// pointer); else it presses the row or cell.
     pub(crate) fn press_with(&self, press: &PressEvent) {
         let hit = self.target_at(press.position);
-        let (clicks, modifiers) = (press.clicks, press.modifiers);
+        // Counted before a cell of the app's takes it, so a press there
+        // breaks a streak on another target too.
+        let (clicks, modifiers) = (self.clicks_on(hit, press.clicks), press.modifiers);
         let cell = match (hit.row, hit.column) {
             (Some(row), Some(def)) if !hit.header => self.custom_cells.borrow().showing(row, def),
             _ => None,
@@ -1627,7 +1819,7 @@ impl Dt {
         modifiers: Modifiers,
     ) {
         let hit = self.row_hit(row, region, x);
-        self.press_hit(hit, clicks, modifiers);
+        self.press_hit(hit, self.clicks_on(hit, clicks), modifiers);
     }
 
     /// A context menu asked for at `x` in row `row`'s `region`, at `page`
@@ -1690,7 +1882,7 @@ impl Dt {
     /// cells do not select. Shift or the secondary modifier selects only
     /// when `selectOnModifierPress`; the press is reported either way.
     fn press_hit(&self, hit: Hit, clicks: u32, modifiers: Modifiers) {
-        self.set_focus(true);
+        self.take_focus();
         let cleared_active = self.st.borrow_mut().active.take().is_some();
         let Some(row) = hit.row else {
             if cleared_active {
@@ -1755,6 +1947,20 @@ impl Dt {
         }
     }
 
+    /// The clicks of a press of `hit` that the platform counted `clicks`:
+    /// a streak counts only presses of the same target (as native tables'
+    /// double click), so a quick press of another row, cell or title is a
+    /// first press.
+    fn clicks_on(&self, hit: Hit, clicks: u32) -> u32 {
+        if clicks == 0 {
+            // Not from a pointer (assistive technologies): no streak.
+            return 0;
+        }
+        let counted = streak_clicks(self.last_press.get(), hit, clicks);
+        self.last_press.set(Some((hit, counted)));
+        counted
+    }
+
     /// The context menu's mark (the ref's `menuTarget`).
     pub(crate) fn menu_target(&self) -> Option<DataTableTarget> {
         self.st
@@ -1782,7 +1988,7 @@ impl Dt {
     /// Marks what `hit` names as the menu's and tells the app
     /// (`onContextMenu`).
     fn open_context_menu(&self, hit: Hit, page: Point<Points>) {
-        self.set_focus(true);
+        self.take_focus();
         let column = hit.column.filter(|_| !hit.header);
         // Where rows select and cells do not, the row is the menu's, as
         // gpui-component marks it.
@@ -1820,10 +2026,29 @@ impl Dt {
         if let Some((key, view)) = before
             && cell.is_none_or(|(k, _)| k != key)
         {
-            view.hover_at(None);
+            drop(view.hover_at(None));
         }
-        if let Some((_, view)) = cell {
-            view.hover_at(Some(*mouse));
+        match cell {
+            Some((key, view)) => {
+                let cursor = view.hover_at(Some(*mouse));
+                let dt = self.clone();
+                spawn(async move {
+                    let cursor = cursor.await;
+                    // Only while the pointer is still over that cell.
+                    if dt.hovered_cell.get().is_some_and(|(k, _)| k == key)
+                        && dt.cell_cursor.get_untracked() != cursor
+                    {
+                        dt.cell_cursor.set(cursor);
+                    }
+                });
+            }
+            None => self.set_cell_cursor(Cursor::Auto),
+        }
+    }
+
+    fn set_cell_cursor(&self, cursor: Cursor) {
+        if self.cell_cursor.get_untracked() != cursor {
+            self.cell_cursor.set(cursor);
         }
     }
 
@@ -1832,8 +2057,9 @@ impl Dt {
         if self.hover.get_untracked().is_some() {
             self.hover.set(None);
         }
+        self.set_cell_cursor(Cursor::Auto);
         if let Some((_, view)) = self.hovered_cell.take() {
-            view.hover_at(None);
+            drop(view.hover_at(None));
         }
     }
 
@@ -1842,7 +2068,13 @@ impl Dt {
     /// (`selectOnModifierPress`). Sorting is the sort button's. The press
     /// is reported either way (`onColumnPress`).
     pub(crate) fn header_press(&self, def: usize, clicks: u32, modifiers: Modifiers) {
-        self.set_focus(true);
+        let title = Hit {
+            row: None,
+            column: Some(def),
+            header: true,
+        };
+        let clicks = self.clicks_on(title, clicks);
+        self.take_focus();
         if self.props.column_selectable.get_untracked()
             && self.selectable(def)
             && self.selects_on(modifiers)
@@ -1913,7 +2145,13 @@ impl Dt {
     }
 
     pub(crate) fn resize_start(&self, def: usize) {
-        let width = self.st.borrow().columns.width(def);
+        let width = {
+            let st = self.st.borrow();
+            if st.columns.display_of(def).is_none() {
+                return;
+            }
+            st.columns.width(def)
+        };
         *self.resizing.borrow_mut() = Some((def, width));
     }
 
@@ -1921,6 +2159,10 @@ impl Dt {
         let Some((def, from)) = *self.resizing.borrow() else {
             return;
         };
+        if self.st.borrow().columns.display_of(def).is_none() {
+            self.resizing.borrow_mut().take();
+            return;
+        }
         self.set_width(def, from + offset.0, true);
         // As gpui-component's: the edge being dragged stays in view, the
         // table scrolling as it passes the viewport's end.
@@ -1955,7 +2197,7 @@ impl Dt {
         let Some((def, _)) = self.resizing.borrow_mut().take() else {
             return;
         };
-        if offset.0.abs() > MOVE_SLOP {
+        if offset.0.abs() > MOVE_SLOP || self.st.borrow().columns.display_of(def).is_none() {
             *self.handle_tap.borrow_mut() = None;
             return;
         }
@@ -2053,13 +2295,21 @@ impl Dt {
             widest += SORT_WIDTH;
         }
         let mut text = String::new();
+        let mut flat = String::new();
         let mut any = false;
         for row in from..to.max(from) {
             text.clear();
             self.write_cell(row, def, &mut text);
             if !text.is_empty() {
                 any = true;
-                widest = widest.max(measure_text(&css, &text).0);
+                let measured = if text.contains(TextLineBreak::is_mandatory) {
+                    flat.clear();
+                    flatten_line_breaks(&text, &mut flat);
+                    flat.as_str()
+                } else {
+                    text.as_str()
+                };
+                widest = widest.max(measure_text(&css, measured).0);
             }
         }
         Some(((widest + padding).ceil(), any))
@@ -2067,6 +2317,9 @@ impl Dt {
 
     /// A title was grabbed to move its column.
     pub(crate) fn move_start(&self, display: usize) {
+        if display >= self.st.borrow().columns.len() {
+            return;
+        }
         self.column_drag.set(Some(MoveDrag {
             from: display,
             to: display,
@@ -2082,6 +2335,11 @@ impl Dt {
         let g = untracked(|| self.geo());
         let to = {
             let st = self.st.borrow();
+            if drag.from >= st.columns.len() {
+                drop(st);
+                self.column_drag.set(None);
+                return;
+            }
             let table_x = (x - g.lead) as f64;
             let at = st
                 .columns
@@ -2103,23 +2361,29 @@ impl Dt {
     }
 
     pub(crate) fn move_end(&self, drop: bool) {
-        let drag = self.column_drag.get_untracked();
-        self.column_drag.set(None);
-        let Some(drag) = drag else {
+        let Some(drag) = self.column_drag.get_untracked() else {
             return;
         };
+        self.column_drag.set(None);
         if !drop || !drag.moving || drag.from == drag.to {
             return;
         }
         let event = {
             let mut st = self.st.borrow_mut();
-            let key = st.defs[st.columns.def(drag.from)].key.clone();
+            if drag.from >= st.columns.len() || drag.to >= st.columns.len() {
+                return;
+            }
+            let def = st.columns.def(drag.from);
+            let Some(column) = st.defs.get(def) else {
+                return;
+            };
+            let key = column.key.clone();
             if !st.columns.move_to(drag.from, drag.to) {
                 return;
             }
             let order = st
                 .columns
-                .order()
+                .all()
                 .iter()
                 .map(|&d| st.defs[d].key.clone())
                 .collect();
@@ -2247,8 +2511,18 @@ pub(crate) enum PressRegion {
     },
 }
 
+/// The clicks of a press of `hit` the platform counted `clicks` (one or
+/// more), after the last press `last` (its target and counted clicks): a
+/// press of the same target goes on the streak, another starts over.
+fn streak_clicks(last: Option<(Hit, u32)>, hit: Hit, clicks: u32) -> u32 {
+    match last {
+        Some((last, n)) if clicks > 1 && last == hit => (n + 1).min(clicks),
+        _ => 1,
+    }
+}
+
 /// What a press landed on.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Hit {
     row: Option<usize>,
     /// The column's definition index.
@@ -2287,6 +2561,23 @@ fn from_public(selection: DataTableSelection) -> Selection {
     }
 }
 
+/// The content offset an auto-scroll step of `delta` from `at` reaches.
+/// The offsets are the content's, not the scroll view's: a scaled axis
+/// reaches its content's end, past [`super::axis::MAX_EXTENT`].
+fn auto_scroll_offset(axis: &Axis, at: f64, delta: f64) -> f64 {
+    (at + delta).clamp(0.0, (axis.total - axis.viewport).max(0.0))
+}
+
+/// The `cellClasses` of each cell, the first with a class for a cell.
+fn index_cell_classes(list: &[DataTableCellClass]) -> FxHashMap<(u32, u32), SharedString> {
+    let mut map = FxHashMap::default();
+    for c in list.iter().filter(|c| !c.class.is_empty()) {
+        map.entry((c.row, c.column))
+            .or_insert_with(|| c.class.clone());
+    }
+    map
+}
+
 /// A scroll came to rest on `axis` at scroll offset `scroll`, showing
 /// content offset `content`: `anchor` is retargeted by [`Axis::anchor_at`],
 /// proportional in the interior with native room reserved near either end.
@@ -2313,6 +2604,33 @@ fn settle(
 mod tests {
     use super::*;
 
+    /// #5858: the platform counts presses in a row wherever they land; a
+    /// quick press of another row (or cell, or title) is a first press.
+    #[test]
+    fn a_click_streak_counts_presses_of_one_target() {
+        let at = |row, column| Hit {
+            row,
+            column,
+            header: false,
+        };
+        let (r3, r4) = (at(Some(3), Some(0)), at(Some(4), Some(0)));
+        let first = streak_clicks(None, r3, 1);
+        assert_eq!(first, 1);
+        assert_eq!(streak_clicks(Some((r3, first)), r4, 2), 1);
+        assert_eq!(streak_clicks(Some((r3, first)), at(Some(3), Some(1)), 2), 1);
+        assert_eq!(streak_clicks(Some((r3, first)), r3, 2), 2);
+        assert_eq!(streak_clicks(Some((r3, 2)), r3, 3), 3);
+        // Row 3, row 4, row 4: the third press is row 4's second.
+        assert_eq!(streak_clicks(Some((r4, 1)), r4, 3), 2);
+        // A title and the row header of no row differ.
+        let title = Hit {
+            row: None,
+            column: Some(0),
+            header: true,
+        };
+        assert_eq!(streak_clicks(Some((title, 1)), at(None, Some(0)), 2), 1);
+    }
+
     #[test]
     fn selections_convert_both_ways() {
         for s in [
@@ -2336,6 +2654,50 @@ mod tests {
         };
         let spec = spec_of(&column);
         assert!(spec.max >= spec.min);
+    }
+
+    #[test]
+    fn a_column_width_that_is_not_a_number_is_the_default() {
+        let column = DataTableColumn {
+            width: Some(Points(f32::NAN)),
+            ..Default::default()
+        };
+        assert_eq!(spec_of(&column).width, DEFAULT_WIDTH);
+        let columns = Columns::new(vec![spec_of(&column)]);
+        assert!(columns.total().is_finite());
+    }
+
+    #[test]
+    fn auto_scroll_reaches_the_end_of_scaled_content() {
+        // A million rows of 28 points: the content is far longer than the
+        // scroll view's extent, and a drag past the bottom still reaches it.
+        let axis = Axis::new(28_000_000.0, 600.0);
+        assert!(axis.scaled());
+        let end = axis.total - axis.viewport;
+        let near = end - 20.0;
+        assert_eq!(auto_scroll_offset(&axis, near, 10.0), near + 10.0);
+        assert_eq!(auto_scroll_offset(&axis, near, 36.0), end);
+        assert_eq!(auto_scroll_offset(&axis, 10.0, -36.0), 0.0);
+        let short = Axis::new(400.0, 600.0);
+        assert_eq!(auto_scroll_offset(&short, 0.0, 36.0), 0.0);
+    }
+
+    #[test]
+    fn the_first_class_of_a_cell_is_kept() {
+        let class = |row, column, class: &'static str| DataTableCellClass {
+            row,
+            column,
+            class: class.into(),
+        };
+        let map = index_cell_classes(&[
+            class(1, 2, ""),
+            class(1, 2, "up"),
+            class(1, 2, "down"),
+            class(3, 0, "flat"),
+        ]);
+        assert_eq!(map.len(), 2);
+        assert_eq!(map[&(1, 2)], "up");
+        assert_eq!(map[&(3, 0)], "flat");
     }
 
     #[test]
@@ -2364,5 +2726,112 @@ mod tests {
         let at = Points(anchor.scroll as f32);
         let again = settle(&axis, content, 2.0, &mut anchor, at);
         assert_eq!(again, None, "once there, it stays");
+    }
+
+    #[test]
+    fn single_line_flattens_line_breaks_without_touching_plain_text() {
+        assert_eq!(single_line("plain text".into()), "plain text");
+        for br in ['\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'] {
+            assert_eq!(single_line(format!("a{br}b").into()), "a b");
+        }
+        assert_eq!(single_line("a\r\n\u{2028}\u{85}b".into()), "a b");
+        assert_eq!(single_line("a\tb\u{a0}c".into()), "a\tb\u{a0}c");
+        assert_eq!(single_line("first\nsecond".into()), "first second");
+        assert_eq!(single_line("first\r\nsecond".into()), "first second");
+        assert_eq!(single_line("first\n\n\nsecond".into()), "first second");
+        assert_eq!(single_line("first \n second".into()), "first second");
+        assert_eq!(single_line("\n\nonly\r\n".into()), "only");
+    }
+}
+
+/// Collapses mandatory line breaks in `text` into single spaces for one-line
+/// display without allocating when `text` already fits on one line.
+pub(crate) fn single_line(text: SharedString) -> SharedString {
+    if !text.contains(TextLineBreak::is_mandatory) {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    flatten_line_breaks(&text, &mut out);
+    out.into()
+}
+
+/// Appends `text` to `out` with line-break runs folded into single spaces.
+pub(crate) fn flatten_line_breaks(text: &str, out: &mut String) {
+    let mut broke = false;
+    for ch in text.chars() {
+        if TextLineBreak::is_mandatory(ch) {
+            broke = !out.is_empty();
+        } else {
+            if broke {
+                if !out.ends_with(' ') && ch != ' ' {
+                    out.push(' ');
+                } else if out.ends_with(' ') && ch == ' ' {
+                    broke = false;
+                    continue;
+                }
+                broke = false;
+            }
+            out.push(ch);
+        }
+    }
+}
+
+/// A wheel's delta in points, a line being `line_height`. Shift turns a
+/// mouse's vertical notches horizontal, as scroll views take them on
+/// Windows and Linux (AppKit already reports them horizontal).
+pub(super) fn wheel_points(event: &nsh_core::WheelEvent, line_height: Points) -> Point<Points> {
+    let delta = event.delta.points(line_height);
+    if event.modifiers.shift && !event.delta.precise() && delta.x == Points::ZERO {
+        Point {
+            x: delta.y,
+            y: Points::ZERO,
+        }
+    } else {
+        delta
+    }
+}
+
+#[cfg(test)]
+mod wheel_tests {
+    use nsh_core::{WheelDelta, WheelEvent, geometry::point, keymap::Modifiers};
+
+    use super::*;
+
+    fn wheel(delta: WheelDelta, shift: bool) -> WheelEvent {
+        let at = point(Points::ZERO, Points::ZERO);
+        WheelEvent::new(
+            at,
+            at,
+            delta,
+            Modifiers {
+                shift,
+                ..Modifiers::default()
+            },
+        )
+    }
+
+    #[test]
+    fn shift_turns_mouse_notches_horizontal() {
+        let line = px(20.0);
+        let notch = WheelDelta::Lines(point(0.0, 3.0));
+        assert_eq!(
+            wheel_points(&wheel(notch, true), line),
+            point(px(60.0), Points::ZERO)
+        );
+        assert_eq!(
+            wheel_points(&wheel(notch, false), line),
+            point(Points::ZERO, px(60.0))
+        );
+        // Precise and already horizontal deltas are left as they are.
+        let precise = WheelDelta::Points(point(Points::ZERO, px(7.0)));
+        assert_eq!(
+            wheel_points(&wheel(precise, true), line),
+            point(Points::ZERO, px(7.0))
+        );
+        let sideways = WheelDelta::Lines(point(2.0, 0.0));
+        assert_eq!(
+            wheel_points(&wheel(sideways, true), line),
+            point(px(40.0), Points::ZERO)
+        );
     }
 }

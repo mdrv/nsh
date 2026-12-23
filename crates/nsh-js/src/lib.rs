@@ -9,6 +9,18 @@
 //! A host is single-threaded (`!Send`): create and use it on the engine
 //! thread.
 
+/// The optional standard modules this build has, by the name of the
+/// runtime's Cargo feature that adds each (`zlib`, `crypto`): importing one
+/// it does not have fails. A host reports them with the parts its UI sets
+/// provide.
+#[doc(hidden)]
+pub const STANDARD_PARTS: &[&str] = &[
+    #[cfg(feature = "zlib")]
+    "zlib",
+    #[cfg(feature = "crypto")]
+    "crypto",
+];
+
 mod animated;
 mod bytecode;
 mod canvas;
@@ -23,6 +35,7 @@ mod desktop;
 mod dom;
 mod env;
 mod error;
+mod extensions;
 mod host;
 mod host_channel;
 mod hot;
@@ -40,6 +53,13 @@ mod resource;
 mod sandbox;
 mod standard;
 mod state;
+/// Engine-internal runtime extension plumbing (`nsh-js` <-> `nsh-engine`).
+#[doc(hidden)]
+pub mod runtime_extensions {
+    pub use crate::extensions::{Event, MAX_PACKAGE_BYTES, Source};
+}
+#[doc(hidden)]
+pub mod surface;
 mod timers;
 mod touch;
 mod web;
@@ -68,13 +88,15 @@ pub use nsh_core::{
 pub use crate::{
     bytecode::{
         BUNDLE_NAME, BYTECODE_VERSION, Strip, compile_bytecode, compile_bytecode_with,
-        compile_chunk_bytecode,
+        compile_chunk_bytecode, compile_extension_bytecode,
     },
     coverage::{COVERAGE_GLOBAL, CoveragePoint, CoverageSink, CoverageSnapshot, CoveredModule},
     declarations::type_definitions,
     env::Release,
     error::JsError,
-    host::{ErrorHandler, Host, HostOptions, LineExtentMeasurer, TextMeasurer},
+    host::{
+        ErrorHandler, ExtensionFailureHandler, Host, HostOptions, LineExtentMeasurer, TextMeasurer,
+    },
     net::{FetchEvent, FetchOp, HttpBody, HttpHead, HttpRequest, NetworkQueue, RequestId},
 };
 

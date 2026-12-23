@@ -8,10 +8,11 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
     hash::Hash,
     rc::Rc,
 };
+
+use rustc_hash::FxHashMap;
 
 use super::{
     AnyElement, ElNode, IntoElement, IntoReactive, Owner, Reactive, ReadSignal, SharedString,
@@ -40,6 +41,30 @@ pub(crate) enum Region {
     },
 }
 
+/// A materialized row replacing its placeholder in place (`Patch::Placeholders`).
+pub(crate) struct PlaceholderReplacement {
+    /// The row's index in [`Rows`], used as an O(1) hint into the region's
+    /// children when preceding rows each produced one element.
+    pub(crate) hint: usize,
+    /// Key of the placeholder element being replaced.
+    pub(crate) placeholder: SharedString,
+    /// Owner of the materialized row (skipped if disposed before apply).
+    pub(crate) owner: Owner,
+    /// Elements produced by the row, already keyed by row id and position.
+    pub(crate) elements: Vec<ElNode>,
+}
+
+/// Callback that queues in-place placeholder replacements for an [`each`]
+/// region without re-reading its items list.
+pub(crate) type ReplacePlaceholders = Rc<dyn Fn(Vec<PlaceholderReplacement>)>;
+
+/// What gets a region's elements for each run of it, with the branch they
+/// are of for a [`when`] (`Some(true)`: `then`'s) and a [`catch_error`]
+/// (`Some(true)`: the view's, `Some(false)`: the fallback's): a run of the
+/// other branch than the one shown is a flip, which the core reconciles as
+/// one (`Core::reconcile_region`). `None` for the other regions.
+pub(crate) type Show = Rc<dyn Fn(Vec<RegionElement>, Option<bool>)>;
+
 /// An element of a region's new run.
 pub(crate) enum RegionElement {
     /// Made in this run, with the owner its bindings belong to: the run's,
@@ -47,8 +72,9 @@ pub(crate) enum RegionElement {
     /// the list of them is made on every update.)
     Made { owner: Owner, element: Box<ElNode> },
     /// The element of this key stays as it is: of a row of an [`each`] that
-    /// was there before.
-    Kept(SharedString),
+    /// was there before, with the row's owner (its placeholder's, the
+    /// region's, while the row is not made yet).
+    Kept { owner: Owner, key: SharedString },
 }
 
 impl RegionElement {
@@ -62,11 +88,12 @@ impl RegionElement {
     /// Whether it can still be applied: the run that made it was not
     /// replaced, nor its row disposed, before the core applied it (a
     /// listener that flips a branch there and back queues both runs; what
-    /// the first made, its props too, went with it).
+    /// the first made, its props too, went with it). A row kept by a run
+    /// and gone in a later one before the core applied either is no longer
+    /// there to keep: the run that made it did not apply it either.
     pub(crate) fn applies(&self) -> bool {
         match self {
-            Self::Made { owner, .. } => owner.is_live(),
-            Self::Kept(_) => true,
+            Self::Made { owner, .. } | Self::Kept { owner, .. } => owner.is_live(),
         }
     }
 }
@@ -86,10 +113,11 @@ fn run_owner() -> Owner {
 impl Region {
     /// Makes the region a binding under the current owner: `show` gets its
     /// elements now and each time they change.
-    /// `lazy`: an [`each`]'s rows past its first [`EAGER_ROWS`] wait as
-    /// placeholders until the core asks for them (it culls scroll views'
-    /// content).
-    pub(crate) fn bind(&self, show: Rc<dyn Fn(Vec<RegionElement>)>, lazy: bool) {
+    /// `replace`: when `Some`, an [`each`]'s rows past its first [`EAGER_ROWS`]
+    /// wait as placeholders until the core asks for them (it culls scroll
+    /// views' content), and materialized rows are sent through `replace` in
+    /// place without re-reading `items`.
+    pub(crate) fn bind(&self, show: Show, replace: Option<ReplacePlaceholders>) {
         match self {
             Region::Dynamic(f) => {
                 let f = f.clone();
@@ -101,7 +129,7 @@ impl Region {
                         .into_iter()
                         .map(|element| RegionElement::made(owner, element))
                         .collect();
-                    show(elements);
+                    show(elements, None);
                 });
             }
             Region::If {
@@ -114,7 +142,8 @@ impl Region {
                 let condition = computed(move || when.get());
                 let (then, otherwise) = (then.clone(), otherwise.clone());
                 super::reactive::render_effect(move || {
-                    let branch = if condition.get() {
+                    let holds = condition.get();
+                    let branch = if holds {
                         Some(&then)
                     } else {
                         otherwise.as_ref()
@@ -125,33 +154,38 @@ impl Region {
                             .into_iter()
                             .map(|element| RegionElement::made(owner, element))
                             .collect();
-                    show(elements);
+                    show(elements, Some(holds));
                 });
             }
-            Region::Each(rows) => rows.clone().bind(show, lazy),
+            Region::Each(rows) => rows.clone().bind(show, replace),
             Region::Catch { view, fallback } => {
                 let (view, fallback) = (view.clone(), fallback.clone());
                 let failed = signal_with(None::<super::ComponentError>, SignalEquals::Never);
                 super::reactive::render_effect(move || {
                     let error = failed.get();
+                    let shows_view = error.is_none();
                     // The view is under the boundary, the fallback is not
                     // (what fails in it goes to the boundary above).
-                    if error.is_none() {
-                        super::reactive::register_boundary(failed);
-                    }
-                    // The run's owner is under the binding, where the
-                    // boundary is: `boundary_of` finds it from there.
+                    let boundary = shows_view.then(|| super::reactive::register_boundary(failed));
                     let owner = run_owner();
                     let elements = untracked(|| {
-                        owner.scope(|| match error {
-                            Some(error) => fallback(error, Reset(failed)),
-                            None => view(),
+                        owner.scope(|| {
+                            if let Some(boundary) = boundary {
+                                super::reactive::provide_context(boundary);
+                            }
+                            match error {
+                                Some(error) => fallback(error, Reset(failed)),
+                                None => view(),
+                            }
                         })
                     })
                     .into_iter()
                     .map(|element| RegionElement::made(owner, element))
                     .collect();
-                    show(elements);
+                    // Going from the view to the fallback or back is a
+                    // flip, as a `when`'s; a run on the side shown (a reset
+                    // while the view shows) is not.
+                    show(elements, Some(shows_view));
                 });
             }
         }
@@ -213,6 +247,16 @@ pub fn dynamic<E: IntoElements>(f: impl Fn() -> E + 'static) -> AnyElement {
 /// `<ErrorBoundary>`): the failed part goes, and the fallback shows the
 /// error; its [`Reset`] makes the view again. What fails in the fallback
 /// goes to the boundary above.
+///
+/// Going from the view to the fallback, or back on a reset, is matched as
+/// a [`when`]'s flip: a view with a shared element key
+/// ([`super::View::shared_element`], [`super::View::shared_bounds`]), on
+/// either side, is made anew, so the two move as one shared element, and
+/// a view without one takes over the node of the same kind in its place
+/// on the other side, keeping its state. A reset while the view shows
+/// makes it again on the same side, which is no flip: its views are
+/// matched in place by kind, as a [`dynamic`]'s runs are, so a view with
+/// a shared element key is not made anew for it.
 pub fn catch_error<E: IntoElements, F: IntoElements>(
     view: impl Fn() -> E + 'static,
     fallback: impl Fn(super::ComponentError, Reset) -> F + 'static,
@@ -221,6 +265,57 @@ pub fn catch_error<E: IntoElements, F: IntoElements>(
         view: Rc::new(move || view().into_elements()),
         fallback: Rc::new(move |error, reset| fallback(error, reset).into_elements()),
     })
+}
+
+/// `view`'s elements, with `fallback`'s in their place while a resource
+/// made under them has its first load running (TS: `<Loading
+/// fallback={…}>`), the counterpart of [`catch_error`] for loads. The view
+/// is made at once, hidden, so its loads start; it shows once they all
+/// ended (a value or an error) and stays shown: a load again (a refetch, a
+/// new source) keeps the content, the resource's `state` tells it apart.
+/// With no load under it, the view shows at once. The view sits in a
+/// plain `view()` that takes the place's layout.
+pub fn loading<E: IntoElements, F: IntoElements>(
+    view: impl Fn() -> E + 'static,
+    fallback: impl Fn() -> F + 'static,
+) -> AnyElement {
+    use super::{Styled, builder::ParentElement};
+    let pending = signal(0u32);
+    let revealed = signal(false);
+    let seen = super::stored(false);
+    super::reactive::render_effect(move || {
+        let n = pending.get();
+        untracked(|| {
+            if n > 0 {
+                seen.replace(true);
+            } else if seen.replace(false) {
+                revealed.set(true);
+            }
+        });
+    });
+    let waiting = computed(move || pending.get() > 0 && !revealed.get());
+    let scope = super::resource::LoadingScope { pending };
+    let content = dynamic(move || {
+        untracked(|| {
+            super::provide_context(scope);
+            view().into_elements()
+        })
+    });
+    let mut body = super::view().child(content);
+    body.style().bind_value(waiting, |s, waiting: bool| {
+        s.value(
+            crate::StyleKey::Display,
+            crate::PropertyValue::Display(if waiting {
+                taffy::Display::None
+            } else {
+                taffy::Display::Flex
+            }),
+        );
+    });
+    super::view()
+        .child(body)
+        .child(when(waiting, move || fallback().into_elements()))
+        .into_element()
 }
 
 /// What tries a [`catch_error`]'s view again (TS: the fallback's `reset`).
@@ -235,8 +330,7 @@ impl Reset {
 }
 
 /// `then`'s elements while a condition holds, else `otherwise`'s (TS: `<If
-/// when={…} else={…}>`), made by [`when`]. A branch is made when the
-/// condition flips to it, and what it made goes when it flips away.
+/// when={…} else={…}>`), made by [`when`], which says what a flip keeps.
 pub struct If {
     when: Reactive<bool>,
     then: Rc<dyn Fn() -> Vec<AnyElement>>,
@@ -253,8 +347,25 @@ impl If {
 
 /// `then`'s elements while `condition` (a value, a signal or a closure)
 /// holds (TS: `<If when={…}>`); [`If::otherwise`] adds what shows while it
-/// does not (TS: `else={…}`). A branch is made when the condition flips to
-/// it, and what it made goes when it flips away.
+/// does not (TS: `else={…}`). A branch's elements are made when the
+/// condition flips to it, and what they hold (listeners, bindings, the
+/// signals and effects made with them) goes when it flips away.
+///
+/// Their nodes are matched with the other branch's as the runs of a
+/// [`dynamic`] are: an element takes over the node of the same kind (tag,
+/// and key) in its place, changing it in place, so the view keeps its state
+/// (a scroll position, the text being typed). A view with a shared element
+/// key ([`super::View::shared_element`], [`super::View::shared_bounds`]),
+/// in either branch, is left out of the matching: the old one leaves and
+/// the new one is made anew, taking no other view's node, so the two move
+/// as one shared element, as TSX's branches, always made anew, do; the
+/// views without one match past it. A view with a shared element key is
+/// made anew at any depth, also inside a view without one that both
+/// branches keep, so the keyed view's own state (a scroll position, the
+/// text being typed) is not kept. This holds while some view shows with a
+/// shared element key or one leaves in the same update; with none, a new
+/// view with a shared element key has nothing to move from and is matched
+/// as a view without one. A component in a branch is always made anew.
 ///
 /// GPUI has no counterpart: its views render again on every change, so a
 /// branch there is decided in each render, with `FluentBuilder::when` /
@@ -306,7 +417,10 @@ where
         items: items.into_reactive(),
         key: Box::new(key),
         row: Rc::new(move |item, index| row(item, index).into_elements()),
-        state: RefCell::new(Vec::new()),
+        state: RefCell::new(RowsState {
+            rows: Vec::new(),
+            pending: FxHashMap::default(),
+        }),
         lazy: Cell::new(false),
         asked: Rc::default(),
         asks: Cell::new(None),
@@ -319,7 +433,7 @@ where
 /// The rows of an [`Each`], with their type erased.
 pub(crate) trait EachRows {
     /// Binds the rows (see [`Region::bind`]).
-    fn bind(self: Rc<Self>, show: Rc<dyn Fn(Vec<RegionElement>)>, lazy: bool);
+    fn bind(self: Rc<Self>, show: Show, replace: Option<ReplacePlaceholders>);
 }
 
 /// How many rows an [`each`] makes as it is made wherever they are, when its
@@ -330,16 +444,33 @@ const EAGER_ROWS: usize = 32;
 /// What makes a row's elements from its item and index.
 type RowFn<T> = Rc<dyn Fn(ReadSignal<T>, ReadSignal<usize>) -> Vec<AnyElement>>;
 
+struct RowsState<T: 'static, K> {
+    /// The live rows, in order.
+    rows: Vec<Row<T, K>>,
+    /// Index of every `Live::Pending` row by its `row.id` -> index in `rows`,
+    /// so placeholder materialization resolves each requested row in O(1).
+    pending: FxHashMap<u64, usize>,
+}
+
+impl<T: 'static, K> Default for RowsState<T, K> {
+    fn default() -> Self {
+        Self {
+            rows: Vec::new(),
+            pending: FxHashMap::default(),
+        }
+    }
+}
+
 struct Rows<T: 'static, K> {
     items: Reactive<Vec<T>>,
     key: Box<dyn Fn(&T) -> K>,
     row: RowFn<T>,
-    /// The live rows, in order.
-    state: RefCell<Vec<Row<T, K>>>,
+    /// The live rows and pending-placeholder index.
+    state: RefCell<RowsState<T, K>>,
     /// New rows past the first [`EAGER_ROWS`] start as placeholders.
     lazy: Cell<bool>,
-    /// The ids of the placeholder rows the core asked for, made at the
-    /// next update, which `asks` (read by the binding) brings on.
+    /// The ids of the placeholder rows the core asked for, materialized by the
+    /// dedicated `asks` effect without re-reading `items`.
     asked: Rc<RefCell<Vec<u64>>>,
     asks: Cell<Option<Signal<u32>>>,
     /// The region's owner: placeholders' bindings are its.
@@ -370,6 +501,13 @@ enum Live<T: 'static> {
         owner: Owner,
     },
     Pending(T),
+    /// Transient state while `Rows::materialize_asked` runs the row closure
+    /// without holding the `RefCell` borrow on `Rows::state`; records any
+    /// re-entrant item/index updates that arrive while making.
+    Making {
+        updated: Option<T>,
+        index: Option<usize>,
+    },
 }
 
 impl<T: PartialEq + 'static, K> Row<T, K> {
@@ -377,12 +515,15 @@ impl<T: PartialEq + 'static, K> Row<T, K> {
         match &mut self.live {
             Live::Made { item, .. } => follow(*item, value),
             Live::Pending(item) => *item = value,
+            Live::Making { updated, .. } => *updated = Some(value),
         }
     }
 
-    fn follow_index(&self, value: usize) {
-        if let Live::Made { index, .. } = &self.live {
-            follow(*index, value);
+    fn follow_index(&mut self, value: usize) {
+        match &mut self.live {
+            Live::Made { index, .. } => follow(*index, value),
+            Live::Pending(_) => {}
+            Live::Making { index, .. } => *index = Some(value),
         }
     }
 
@@ -397,7 +538,7 @@ impl<T: PartialEq + 'static, K> Row<T, K> {
 fn owner_of<T>(live: &Live<T>) -> Owner {
     match live {
         Live::Made { owner, .. } => *owner,
-        Live::Pending(_) => unreachable!("a row made has an owner"),
+        Live::Pending(_) | Live::Making { .. } => unreachable!("a row made has an owner"),
     }
 }
 
@@ -411,16 +552,19 @@ fn element_key(id: u64, i: usize) -> SharedString {
     format!("\u{1}{id}.{i}").into()
 }
 
-/// Keeps a row's elements, of the keys `elements`, where they are, in
-/// `out`. Out of line, as [`show_row`]: [`Rows::update`] is made for every
-/// item and key type.
-#[cfg_attr(target_arch = "wasm32", inline(never))]
-fn keep_row(out: &mut Vec<RegionElement>, elements: &[SharedString]) {
-    out.extend(elements.iter().cloned().map(RegionElement::Kept));
+/// Keeps a row's elements, of the keys `elements` and its owner `owner`,
+/// where they are, in `out`. Out of line, as [`show_row`]: [`Rows::update`]
+/// is made for every item and key type.
+#[inline(never)]
+fn keep_row(out: &mut Vec<RegionElement>, owner: Owner, elements: &[SharedString]) {
+    out.extend(elements.iter().map(|key| RegionElement::Kept {
+        owner,
+        key: key.clone(),
+    }));
 }
 
 /// Adds the elements a new row `id`, of `owner`, made to `out`; their keys.
-#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[inline(never)]
 fn show_row(
     out: &mut Vec<RegionElement>,
     id: u64,
@@ -443,7 +587,7 @@ fn show_row(
 /// like the rows made beside it (`ElKind::RowPlaceholder`), of a key of its
 /// own so that the row's elements replace it. No region per row: the
 /// [`each`] makes the row in its next update.
-#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[inline(never)]
 fn placeholder_row(
     out: &mut Vec<RegionElement>,
     id: u64,
@@ -480,7 +624,8 @@ fn follow<V: PartialEq + 'static>(signal: Signal<V>, value: V) {
 }
 
 impl<T: Clone + PartialEq + 'static, K: Hash + Eq + Clone + 'static> EachRows for Rows<T, K> {
-    fn bind(self: Rc<Self>, show: Rc<dyn Fn(Vec<RegionElement>)>, lazy: bool) {
+    fn bind(self: Rc<Self>, show: Show, replace: Option<ReplacePlaceholders>) {
+        let lazy = replace.is_some();
         self.lazy.set(lazy);
         let asks = lazy.then(|| signal(0u32));
         self.asks.set(asks);
@@ -488,22 +633,120 @@ impl<T: Clone + PartialEq + 'static, K: Hash + Eq + Clone + 'static> EachRows fo
         // The rows go with the region's owner.
         let rows = self.clone();
         cleanup(move || {
-            for row in rows.state.take() {
+            let state = rows.state.take();
+            for row in state.rows {
                 row.dispose();
             }
         });
+        let items_rows = self.clone();
         super::reactive::render_effect(move || {
-            if let Some(asks) = asks {
-                asks.get();
-            }
-            let items = self.items.get();
-            let out = untracked(|| self.update(items));
-            show(out);
+            let items = items_rows.items.get();
+            let out = untracked(|| items_rows.update(items));
+            show(out, None);
         });
+        if let (Some(asks), Some(replace)) = (asks, replace) {
+            let ask_rows = self;
+            super::reactive::render_effect(move || {
+                asks.get();
+                let out = untracked(|| ask_rows.materialize_asked());
+                if !out.is_empty() {
+                    replace(out);
+                }
+            });
+        }
     }
 }
 
 impl<T: Clone + PartialEq + 'static, K: Hash + Eq + Clone + 'static> Rows<T, K> {
+    /// Materializes only the placeholder rows the core asked for, in O(1) per
+    /// row, without re-reading `self.items` or rebuilding the full row list.
+    fn materialize_asked(&self) -> Vec<PlaceholderReplacement> {
+        let asked = std::mem::take(&mut *self.asked.borrow_mut());
+        if asked.is_empty() {
+            return Vec::new();
+        }
+        let mut replacements = Vec::with_capacity(asked.len());
+        for id in asked {
+            let taken = {
+                let mut state = self.state.borrow_mut();
+                state.pending.remove(&id).and_then(|row_idx| {
+                    let row = state.rows.get_mut(row_idx)?;
+                    if row.id != id {
+                        return None;
+                    }
+                    let Live::Pending(item) = std::mem::replace(
+                        &mut row.live,
+                        Live::Making {
+                            updated: None,
+                            index: None,
+                        },
+                    ) else {
+                        return None;
+                    };
+                    Some((row_idx, item))
+                })
+            };
+            let Some((row_idx, item)) = taken else {
+                continue;
+            };
+            let (live, elements) = self.make(item, row_idx);
+            let (item_sig, index_sig, owner) = match live {
+                Live::Made { item, index, owner } => (item, index, owner),
+                Live::Pending(_) | Live::Making { .. } => unreachable!("a row made has an owner"),
+            };
+            let reentrant = {
+                let mut state = self.state.borrow_mut();
+                let at = if state.rows.get(row_idx).is_some_and(|r| r.id == id) {
+                    Some(row_idx)
+                } else {
+                    state.rows.iter().position(|r| r.id == id)
+                };
+                let Some(at) = at else {
+                    drop(state);
+                    owner.dispose();
+                    continue;
+                };
+                let row = &mut state.rows[at];
+                if !matches!(row.live, Live::Making { .. }) {
+                    drop(state);
+                    owner.dispose();
+                    continue;
+                }
+                let Live::Making { updated, index } = std::mem::replace(&mut row.live, live) else {
+                    unreachable!();
+                };
+                let mut el_nodes = Vec::with_capacity(elements.len());
+                let keys: Box<[SharedString]> = elements
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, mut element)| {
+                        let key = element_key(id, i);
+                        element.0.key = Some(key.clone());
+                        el_nodes.push(element.0);
+                        key
+                    })
+                    .collect();
+                let old_keys = std::mem::replace(&mut row.elements, keys);
+                if let Some(placeholder) = old_keys.into_vec().into_iter().next() {
+                    replacements.push(PlaceholderReplacement {
+                        hint: at,
+                        placeholder,
+                        owner,
+                        elements: el_nodes,
+                    });
+                }
+                (updated, index)
+            };
+            if let Some(value) = reentrant.0 {
+                follow(item_sig, value);
+            }
+            if let Some(index) = reentrant.1 {
+                follow(index_sig, index);
+            }
+        }
+        replacements
+    }
+
     /// The rows of `items`: the rows of keys that stay are kept (their item
     /// and index updated), new ones made, the others disposed.
     ///
@@ -516,7 +759,10 @@ impl<T: Clone + PartialEq + 'static, K: Hash + Eq + Clone + 'static> Rows<T, K> 
         // The placeholder rows the core asked for, made below.
         let mut asked: Vec<u64> = std::mem::take(&mut *self.asked.borrow_mut());
         asked.sort_unstable();
-        let mut old = self.state.take().into_iter();
+        let prev = self.state.take();
+        let mut pending = prev.pending;
+        pending.clear();
+        let mut old = prev.rows.into_iter();
         let mut rows = Vec::with_capacity(items.len());
         let mut out = Vec::with_capacity(items.len());
         let mut items = items.into_iter().enumerate();
@@ -537,14 +783,21 @@ impl<T: Clone + PartialEq + 'static, K: Hash + Eq + Clone + 'static> Rows<T, K> 
                 // (Its index is its place already.)
                 let mut row = row;
                 row.follow_item(item);
-                rows.push(self.keep(row, index, &asked, &mut out));
+                let row = self.keep(row, index, &asked, &mut out);
+                if matches!(row.live, Live::Pending(_)) {
+                    pending.insert(row.id, rows.len());
+                }
+                rows.push(row);
             }
         }
         // Where the rows made are, as many as are compared with the others.
         let mut made = Vec::new();
         if by_key {
-            let mut left: HashMap<K, Row<T, K>> =
-                old.by_ref().map(|row| (row.key.clone(), row)).collect();
+            let mut left: FxHashMap<K, Row<T, K>> =
+                FxHashMap::with_capacity_and_hasher(old.len(), Default::default());
+            for row in old.by_ref() {
+                left.insert(row.key.clone(), row);
+            }
             let rest = items.map(|(index, item)| {
                 let key = (self.key)(&item);
                 (index, item, key)
@@ -555,7 +808,11 @@ impl<T: Clone + PartialEq + 'static, K: Hash + Eq + Clone + 'static> Rows<T, K> 
                     Some(mut row) => {
                         row.follow_item(item);
                         row.follow_index(index);
-                        rows.push(self.keep(row, index, &asked, &mut out));
+                        let row = self.keep(row, index, &asked, &mut out);
+                        if matches!(row.live, Live::Pending(_)) {
+                            pending.insert(row.id, rows.len());
+                        }
+                        rows.push(row);
                     }
                     None => {
                         let id = self.next.get();
@@ -564,10 +821,11 @@ impl<T: Clone + PartialEq + 'static, K: Hash + Eq + Clone + 'static> Rows<T, K> 
                             let elements = placeholder_row(
                                 &mut out,
                                 id,
-                                self.owner.get().unwrap_or_else(Owner::current),
+                                self.placeholder_owner(),
                                 &self.asked,
                                 self.asks.get(),
                             );
+                            pending.insert(id, rows.len());
                             (Live::Pending(item), elements)
                         } else {
                             let (live, elements) = self.make(item, index);
@@ -605,8 +863,13 @@ impl<T: Clone + PartialEq + 'static, K: Hash + Eq + Clone + 'static> Rows<T, K> 
                         .all(|(other, row)| other == at || row.key != *key)
                 }),
         );
-        self.state.replace(rows);
+        self.state.replace(RowsState { rows, pending });
         out
+    }
+
+    /// The owner of the placeholders: the region's.
+    fn placeholder_owner(&self) -> Owner {
+        self.owner.get().unwrap_or_else(Owner::current)
     }
 
     /// Makes a row of `item` at `index`: its owner, signals and elements.
@@ -636,8 +899,13 @@ impl<T: Clone + PartialEq + 'static, K: Hash + Eq + Clone + 'static> Rows<T, K> 
                 row.live = live;
             }
             live => {
+                let owner = match &live {
+                    Live::Made { owner, .. } => *owner,
+                    // Its placeholder stands for it.
+                    Live::Pending(_) | Live::Making { .. } => self.placeholder_owner(),
+                };
                 row.live = live;
-                keep_row(out, &row.elements);
+                keep_row(out, owner, &row.elements);
             }
         }
         row

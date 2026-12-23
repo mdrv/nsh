@@ -5,12 +5,12 @@
 
 use std::rc::Rc;
 
-use objc2::{MainThreadMarker, rc::Retained};
+use objc2::{MainThreadMarker, Message, rc::Retained};
 use objc2_app_kit::{
-    NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem, NSWindow,
+    NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem, NSView, NSWindow,
 };
 use objc2_core_foundation::CGFloat;
-use objc2_foundation::{NSPoint, NSString};
+use objc2_foundation::{NSPoint, NSRect, NSString};
 
 use crate::surface::Surface;
 
@@ -98,8 +98,7 @@ pub(crate) fn mouse_event(
     clicks: isize,
     mods: NSEventModifierFlags,
 ) -> Option<Retained<NSEvent>> {
-    // Over an overlay's panel, the panel's: the system's pointer lands there.
-    let (window, at) = crate::popup::window_at(window, to_window(window, x, y));
+    let (window, at) = target_window(window, kind, to_window(window, x, y));
     NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
         kind,
         at,
@@ -112,6 +111,57 @@ pub(crate) fn mouse_event(
         if clicks > 0 { 1.0 } else { 0.0 },
     )
     .inspect(|event| remember(event))
+}
+
+thread_local! {
+    /// The window the agent's latest button press went to, while a button
+    /// is held: its drags and its release go there ([`target_window`]).
+    static PRESSED: std::cell::RefCell<Option<Retained<NSWindow>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The window a mouse event of `kind` at `at` (a point of `window`'s, from
+/// the bottom left) goes to, and the point there, as the window server
+/// delivers it. A press (and a move) lands where the pointer is: over an
+/// overlay's panel, the panel's. Its drags and its release stay with the
+/// window the press went to, wherever the pointer is then, as the window
+/// server keeps a held button's events with the window it went down in: a
+/// drag preview's panel that follows the pointer never takes them (#6511).
+fn target_window(
+    window: &NSWindow,
+    kind: NSEventType,
+    at: NSPoint,
+) -> (Retained<NSWindow>, NSPoint) {
+    use NSEventType as T;
+    match kind {
+        T::LeftMouseDown | T::RightMouseDown | T::OtherMouseDown => {
+            let (target, local) = crate::popup::window_at(window, at);
+            PRESSED.set(Some(target.clone()));
+            (target, local)
+        }
+        T::LeftMouseDragged
+        | T::RightMouseDragged
+        | T::OtherMouseDragged
+        | T::LeftMouseUp
+        | T::RightMouseUp
+        | T::OtherMouseUp => {
+            let held = if matches!(kind, T::LeftMouseUp | T::RightMouseUp | T::OtherMouseUp) {
+                PRESSED.take()
+            } else {
+                PRESSED.with_borrow(Clone::clone)
+            };
+            // A panel the press closed (a menu's) is gone by the time a
+            // drag's later events are made: the pointer's window takes them.
+            match held.filter(|held| held.isVisible()) {
+                Some(held) => {
+                    let local = held.convertPointFromScreen(window.convertPointToScreen(at));
+                    (held, local)
+                }
+                None => crate::popup::window_at(window, at),
+            }
+        }
+        _ => crate::popup::window_at(window, at),
+    }
 }
 
 /// Keeps `event` among the agent's latest ([`from_agent`], [`placed`]).
@@ -239,6 +289,18 @@ pub(crate) fn modifier(name: &str) -> Option<NSEventModifierFlags> {
     })
 }
 
+/// The AppKit function character and the same virtual key code the
+/// shortcut matcher reads from a physical keyboard.
+fn function_key(name: &str) -> Option<(char, u16)> {
+    // The test agent names Insert after the Help key on Apple keyboards.
+    if name == "Help" {
+        return Some(('\u{f746}', 114));
+    }
+    let n = name.strip_prefix('F')?.parse::<u8>().ok()?;
+    let code = crate::keymap::function_key_code(n)?;
+    Some((char::from_u32(0xf703 + u32::from(n))?, code))
+}
+
 pub(crate) fn key(surface: &Rc<Surface>, window: &NSWindow, name: &str) {
     let mut flags = NSEventModifierFlags::empty();
     let mut name = name;
@@ -266,18 +328,12 @@ pub(crate) fn key(surface: &Rc<Surface>, window: &NSWindow, name: &str) {
         "Home" => ("\u{f729}".into(), 115),
         "End" => ("\u{f72b}".into(), 119),
         "Delete" => ("\u{f728}".into(), 117),
-        // F1 to F12 (`F5`).
-        f if f.len() > 1
-            && f.starts_with('F')
-            && let Some(n) = f[1..].parse::<u16>().ok().filter(|n| (1..=12).contains(n)) =>
-        {
-            const CODES: [u16; 12] = [122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111];
+        f if let Some((c, code)) = function_key(f) => {
             // With the Function flag, as a keyboard's function keys have it:
             // without it AppKit does not match one to a menu item's key
             // equivalent.
             flags |= NSEventModifierFlags::Function;
-            let c = char::from_u32(0xf703 + u32::from(n)).unwrap_or('\0');
-            (c.to_string(), CODES[usize::from(n - 1)])
+            (c.to_string(), code)
         }
         // Shift types the shifted character, which menus' key
         // equivalents match (`cmd+shift+z` is Redo's `Z`). A character's
@@ -540,8 +596,14 @@ fn composited(window: &NSWindow) -> Result<Vec<u8>, String> {
         ),
         CGSize::new(frame.size.width, frame.size.height),
     );
-    let mut ids = Vec::new();
-    front_to_back(window, &mut ids);
+    let mut windows = Vec::new();
+    front_to_back(window, &mut windows);
+    let mut ids: Vec<u32> = Vec::new();
+    for id in windows.iter().map(|w| w.windowNumber() as u32) {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
     let mut values: Vec<*const std::ffi::c_void> = ids
         .iter()
         .map(|&id| id as usize as *const std::ffi::c_void)
@@ -575,22 +637,22 @@ fn composited(window: &NSWindow) -> Result<Vec<u8>, String> {
     png(&rep)
 }
 
-/// The numbers of `window`, its sheets and its visible child windows,
-/// frontmost first (the order the window server composites them in).
-fn front_to_back(window: &NSWindow, ids: &mut Vec<u32>) {
+/// `window`, its sheets and its visible child windows (popups: overlays,
+/// menus, tooltips, select lists), frontmost first (the order the window
+/// server composites them in).
+pub(crate) fn front_to_back(window: &NSWindow, windows: &mut Vec<Retained<NSWindow>>) {
     if let Some(sheet) = window.attachedSheet() {
-        front_to_back(&sheet, ids);
+        front_to_back(&sheet, windows);
     }
     if let Some(children) = window.childWindows() {
         for child in children.to_vec().iter().rev() {
             if child.isVisible() {
-                front_to_back(child, ids);
+                front_to_back(child, windows);
             }
         }
     }
-    let id = window.windowNumber() as u32;
-    if !ids.contains(&id) {
-        ids.push(id);
+    if !windows.iter().any(|w| std::ptr::eq(&**w, window)) {
+        windows.push(window.retain());
     }
 }
 
@@ -743,10 +805,44 @@ fn png(rep: &objc2_app_kit::NSBitmapImageRep) -> Result<Vec<u8>, String> {
     Ok(data.ok_or("cannot encode the picture")?.to_vec())
 }
 
-/// Renders the window's content in process (`cacheDisplayInRect:`): it
-/// works wherever the window is, but AppKit's drawing is not Core
-/// Animation's (`docs/dev/macos.md`).
+/// Renders the window's content in process (`cacheDisplayInRect:`), with
+/// its sheets and visible child windows (popups) drawn over it where they
+/// are, as [`composited`] has them: it works wherever the window is, but
+/// AppKit's drawing is not Core Animation's (`docs/dev/macos.md`).
 fn drawn(window: &NSWindow) -> Result<Vec<u8>, String> {
+    let (view, rep) = drawn_content(window)?;
+    let mut windows = Vec::new();
+    front_to_back(window, &mut windows);
+    // Back to front, over the window's own picture.
+    let over: Vec<_> = windows
+        .iter()
+        .rev()
+        .filter(|w| !std::ptr::eq(&***w, window))
+        .filter_map(|w| {
+            let (content, picture) = drawn_content(w).ok()?;
+            Some((picture, screen_rect(w, &content)))
+        })
+        .collect();
+    if !over.is_empty() {
+        let origin = screen_rect(window, &view).origin;
+        let layers: Vec<_> = over
+            .iter()
+            .map(|(picture, rect)| {
+                let mut rect = *rect;
+                rect.origin.x -= origin.x;
+                rect.origin.y -= origin.y;
+                (&**picture, rect)
+            })
+            .collect();
+        draw_over(&rep, &layers)?;
+    }
+    png(&rep)
+}
+
+/// The window's content view and its picture drawn in process.
+fn drawn_content(
+    window: &NSWindow,
+) -> Result<(Retained<NSView>, Retained<objc2_app_kit::NSBitmapImageRep>), String> {
     let view = window.contentView().ok_or("the window has no content")?;
     if let Some(layer) = view.layer() {
         crate::surface::quiet(|| order_by_z(&layer));
@@ -760,7 +856,42 @@ fn drawn(window: &NSWindow) -> Result<Vec<u8>, String> {
     let hidden = crate::shader::hide_masked(window);
     view.cacheDisplayInRect_toBitmapImageRep(bounds, &rep);
     hidden.iter().for_each(|c| c.setHidden(false));
-    png(&rep)
+    Ok((view, rep))
+}
+
+/// `view`'s bounds in screen points (from the bottom left).
+fn screen_rect(window: &NSWindow, view: &NSView) -> NSRect {
+    window.convertRectToScreen(view.convertRect_toView(view.bounds(), None))
+}
+
+/// Draws each picture over `base` (source over, in order) at its rectangle,
+/// in `base`'s points from its bottom left.
+fn draw_over(
+    base: &objc2_app_kit::NSBitmapImageRep,
+    layers: &[(&objc2_app_kit::NSBitmapImageRep, NSRect)],
+) -> Result<(), String> {
+    use objc2_app_kit::{NSCompositingOperation, NSGraphicsContext};
+    let context = NSGraphicsContext::graphicsContextWithBitmapImageRep(base)
+        .ok_or("cannot draw into the picture")?;
+    NSGraphicsContext::saveGraphicsState_class();
+    NSGraphicsContext::setCurrentContext(Some(&context));
+    for (picture, rect) in layers {
+        // SAFETY: a rectangle, the whole picture (zero), an operation and no
+        // hints, drawn into the current context made above.
+        unsafe {
+            picture.drawInRect_fromRect_operation_fraction_respectFlipped_hints(
+                *rect,
+                NSRect::ZERO,
+                NSCompositingOperation::SourceOver,
+                1.0,
+                false,
+                None,
+            );
+        }
+    }
+    context.flushGraphics();
+    NSGraphicsContext::restoreGraphicsState_class();
+    Ok(())
 }
 
 /// Orders the sublayers of `layer` and its sublayers by their `zPosition`
@@ -794,6 +925,21 @@ pub(crate) fn order_by_z(layer: &objc2_quartz_core::CALayer) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn insert_sends_the_help_function_key() {
+        assert_eq!(function_key("Help"), Some(('\u{f746}', 114)));
+    }
+
+    #[test]
+    fn function_keys_use_the_keyboard_codes_through_f20() {
+        assert_eq!(function_key("F1"), Some(('\u{f704}', 122)));
+        assert_eq!(function_key("F12"), Some(('\u{f70f}', 111)));
+        assert_eq!(function_key("F13"), Some(('\u{f710}', 105)));
+        assert_eq!(function_key("F20"), Some(('\u{f717}', 90)));
+        assert_eq!(function_key("F21"), None);
+        assert_eq!(function_key("F"), None);
+    }
 
     /// A left press at `(x, y)` (window points) stamped `at`.
     fn press(x: f64, y: f64, at: f64) -> Retained<NSEvent> {
@@ -887,6 +1033,78 @@ mod tests {
             )
         }
         .expect("cg image")
+    }
+
+    /// A `width` × `height` bitmap of one RGBA color.
+    fn filled(
+        width: usize,
+        height: usize,
+        rgba: [u8; 4],
+    ) -> Retained<objc2_app_kit::NSBitmapImageRep> {
+        use objc2_core_graphics::{CGColorSpace, CGImageAlphaInfo, CGImageByteOrderInfo};
+        let rgb = CGColorSpace::new_device_rgb().expect("rgb");
+        let image = test_cg_image(TestImage {
+            width,
+            height,
+            bpc: 8,
+            bpp: 32,
+            bytes_per_row: width * 4,
+            bytes: rgba.repeat(width * height),
+            space: &rgb,
+            bitmap_info: CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0,
+            decode: std::ptr::null(),
+        });
+        objc2_app_kit::NSBitmapImageRep::initWithCGImage(
+            <objc2_app_kit::NSBitmapImageRep as objc2::AnyThread>::alloc(),
+            &image,
+        )
+    }
+
+    /// The color at `(x, y)` (from the top left) as 8-bit RGBA.
+    fn color_at(rep: &objc2_app_kit::NSBitmapImageRep, x: isize, y: isize) -> [u8; 4] {
+        let c = rep.colorAtX_y(x, y).expect("a color");
+        let c = c
+            .colorUsingColorSpace(&objc2_app_kit::NSColorSpace::deviceRGBColorSpace())
+            .expect("rgb");
+        [
+            c.redComponent(),
+            c.greenComponent(),
+            c.blueComponent(),
+            c.alphaComponent(),
+        ]
+        .map(|v| (v * 255.0).round() as u8)
+    }
+
+    #[test]
+    fn a_drawn_shot_has_child_windows_over_it_where_they_are() {
+        use objc2_foundation::NSSize;
+        // The window's own picture: black. A popup's: green, 2 × 1 points,
+        // 1 point from the left at the bottom; a clear one over it all
+        // leaves it as it is.
+        let base = filled(4, 4, [0, 0, 0, 255]);
+        let popup = filled(2, 1, [0, 255, 0, 255]);
+        let clear = filled(4, 4, [0, 0, 0, 0]);
+        draw_over(
+            &base,
+            &[
+                (
+                    &popup,
+                    NSRect::new(NSPoint::new(1.0, 0.0), NSSize::new(2.0, 1.0)),
+                ),
+                (
+                    &clear,
+                    NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(4.0, 4.0)),
+                ),
+            ],
+        )
+        .expect("drawn");
+        // Pixels from the top left: the popup's are in the last row.
+        assert_eq!(color_at(&base, 1, 3), [0, 255, 0, 255]);
+        assert_eq!(color_at(&base, 2, 3), [0, 255, 0, 255]);
+        assert_eq!(color_at(&base, 0, 3), [0, 0, 0, 255]);
+        assert_eq!(color_at(&base, 3, 3), [0, 0, 0, 255]);
+        assert_eq!(color_at(&base, 1, 0), [0, 0, 0, 255]);
+        assert_eq!(color_at(&base, 1, 2), [0, 0, 0, 255]);
     }
 
     #[test]

@@ -1,10 +1,10 @@
 ---
 title: 标准模块
-description: "十一个 Node 风格的标准模块：固定版本的 LLRT 工具模块，以及经能力检查的文件、进程和网络。"
+description: "十一个面向 TSX 层的标准模块：固定版本的 LLRT 工具模块，以及经能力检查的文件、进程和网络。"
 order: 14.5
 ---
 
-Native Shell 为 TSX 提供十一个标准模块，按裸模块名导入（Rust 代码使用 Rust 自己的库：见[在 Rust 中](#在-rust-中)）：与 gpui-shell 兼容的 Node 风格接口，运行在应用的 VM 中，由 NSH 的原生运行时实现，能力检查在 Rust 中进行。`.nsh/types` 中的 TypeScript 声明与模块由同一份规格生成，类型所示即运行时所导出。
+Native Shell 为 TSX 提供十一个标准模块，按裸模块名导入（Rust 代码使用 Rust 自己的库：见[在 Rust 中](#在-rust-中)）。它们基于 JS 为 TSX 层提供基础开发能力，运行在应用的 VM 中，由 NSH 的原生运行时实现，能力检查在 Rust 中进行。部分名称和形状沿用 Node.js 是因为大家熟悉，但它们不是 Node.js 兼容层：只覆盖应用需要的能力，NSH 不会为了让 Node 包原样运行而增加 API。`.nsh/types` 中的 TypeScript 声明与模块由同一份规格生成，类型所示即运行时所导出。
 
 | 模块 | 导出 |
 |---|---|
@@ -16,7 +16,7 @@ Native Shell 为 TSX 提供十一个标准模块，按裸模块名导入（Rust 
 | `os` | `platform()`、`arch()`、`homedir()`、`EOL`、默认导出 |
 | `console` | 默认导出：VM 的 `console`（`log`、`info`、`debug`、`warn`、`error`） |
 | `fs/promises` | `readFile`、`writeFile`、`readdir`、`exists`、`mkdir`、`rename`、`unlink`、`rmdir`、`stat`、`lstat`、`readlink`、默认导出 |
-| `process` | `run`、`spawn`、`exit`、`platform`、`arch`、`nextTick`、`ChildProcess`、默认导出；默认导出对象还有 `env` 和 `dataDir`，它也是全局 `process` |
+| `process` | `run`、`spawn`、`exit`、`platform`、`arch`、`nextTick`、`ChildProcess`、默认导出；默认导出对象还有 `env`、`dataDir` 和 `cacheDir`，它也是全局 `process` |
 | `net` | `connect`、`Socket`、默认导出 |
 | `websocket` | `connect(url, options?)` 解析为 `WebSocketConnection`（`read`、`write`、`close(code?, reason?)`、`closeCode`、`closeReason`）、`WebSocketConnection`、default；原生宿主上另有全局 `WebSocket` 构造器 |
 
@@ -53,7 +53,7 @@ Rust 代码用 Rust 标准库和 crates.io 完成同样的工作，作为应用�
 - `ChildProcess` 的监听器收到事件的内容：输出文本，或退出时的 `{ code, signal }`（由运行时结束子进程时还带有 `error`）。`on` 返回子进程本身。`run` 以 `{ code, signal, stdout, stderr }` 完成：即 gpui-shell 的输出，加上结束子进程的信号。
 - 子进程的环境是宿主的一小组变量加上应用获授权的变量名；它在应用的数据目录中运行，或在 `fs.write` 根目录内的 `cwd` 中运行（见[进程](#进程)）。
 - `process.platform`、`process.arch`、`os.platform()` 和 `os.arch()` 给出 Rust 的 `std::env::consts` 名称，与 gpui-shell 一致：`"macos"`、`"windows"`、`"linux"`、`"ios"`、`"android"`；`"aarch64"`、`"x86_64"`（见[系统元数据](#系统元数据与日志)）。
-- 宿主没有数据目录时 `process.dataDir` 为 `null`；`process.exit` 请求宿主关闭当前应用界面。
+- 宿主没有数据目录时 `process.dataDir` 为 `null`，没有缓存目录时（Web、关闭磁盘缓存）`process.cacheDir` 为 `null`，它就是 `${cacheDir}` 所指的路径；`process.exit` 请求宿主关闭当前应用界面。
 - 限制是每个接口的一部分：大小、数量和超时在下面各模块中列出。
 
 ## 失败
@@ -112,7 +112,7 @@ async function loadSettings(): Promise<string> {
 
 用户粘贴到输入框或拖放到视图上的文件，在应用本次运行期间可以按精确路径读取，不受 `read` 根目录限制：`onPaste` 或 `onFileDrop` 的处理函数在 `uris` 里收到它的 `file:` URL 之后，`readFile`、`stat`、`exists` 等 `read` 操作接受这个路径（URL 所指的路径或解析后的路径），与在选择器里选中的文件一样。只限这个路径：拖放的文件夹可以列出自身的条目，但其中的内容不授权；文件旁边的其他文件不授权；只是拖入（`onFileDragEnter`）不授权；也不授权任何 `write` 操作。收窄了 `fs.read` 的嵌入宿主同样会收窄这些路径。打开这个文件时不会列出它所在的文件夹，所以即使应用无权列出那个文件夹也能读取，例如在 macOS 上拖入的截图浮动缩略图。
 
-根目录可以是绝对路径、`${dataDir}`（宿主为此应用选定的数据目录）、`${pluginDir}`（应用目录）、`${homeDir}`，或相对于应用目录的路径。调用中的相对路径依次在每个授权根目录中解析。嵌入应用可以进一步缩小授权。每个操作都限定在其授权根目录之内，符号链接也是如此；绝对路径按书写形式检查，因此须通过根目录自身的路径（或其解析后的路径）访问，而不能经由根目录之外的符号链接。`lstat`、`readlink`、`exists`、`unlink`、`rename` 和 `rmdir` 作用于符号链接本身：目标不存在的符号链接 `exists` 为 `true`，`unlink` 删除链接并保留其目标。
+根目录可以是绝对路径、`${dataDir}`（宿主为此应用选定的数据目录）、`${pluginDir}`（应用目录）、`${homeDir}`、`${cacheDir}`（此应用的缓存目录，与 `cache_dir()` 相同；应用没有缓存目录时，例如 Web 或关闭磁盘缓存时，不授予任何权限），或相对于应用目录的路径。`"/"` 表示整个文件系统：在 Windows 上是所有本地磁盘（不含网络共享）。只有某个平台才有的绝对路径（Windows 上的 `C:/`、macOS 上的 `/Users`）在其他平台上不授予任何访问，`nsh check` 会对此给出警告。调用中的相对路径依次在每个授权根目录中解析。嵌入应用可以进一步缩小授权。每个操作都限定在其授权根目录之内，符号链接也是如此；绝对路径按书写形式检查，因此须通过根目录自身的路径（或其解析后的路径）访问，而不能经由根目录之外的符号链接。`lstat`、`readlink`、`exists`、`unlink`、`rename` 和 `rmdir` 作用于符号链接本身：目标不存在的符号链接 `exists` 为 `true`，`unlink` 删除链接并保留其目标。
 
 失败时的错误带有 Node 的错误属性：`code`（`ENOENT`、`EEXIST`、`ENOTDIR`、`EISDIR`、`ENOTEMPTY`、`ELOOP`、`EACCES`、`EPERM` 等；文本不是 UTF-8 时为 `EILSEQ`，超出读取上限时为 `ERR_FS_FILE_TOO_LARGE`）、`syscall` 和 `path`，因此可以用 `error.code === "ENOENT"` 判断文件不存在。授权范围之外的路径以 `ERR_ACCESS_DENIED` 拒绝，在 iOS 或 Android 上（这些平台的应用用 [`Storage`](./nsh.md#storage) 保存数据）的调用以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` 拒绝，参数错误（未知的编码或选项）以 `TypeError` 拒绝。
 
@@ -133,7 +133,9 @@ async function loadSettings(): Promise<string> {
 }
 ```
 
-命令须与 `process.execute` 完全一致：`git` 和 `/usr/bin/git` 是两项不同的授权。裸命令通过宿主 `PATH` 中的绝对目录解析；在 Windows 上，裸命令还会在其中匹配 `<name>.com` 和 `<name>.exe`。批处理文件（`.cmd`、`.bat`）通过 `cmd.exe` 运行：授权它的绝对路径（`C:\Windows\System32\cmd.exe`），并把 `/d`、`/c` 和脚本作为参数传入。子进程的环境是宿主的 `PATH`、`HOME`、`USERPROFILE`、`SystemRoot`、`TEMP`、`TMP`、`TMPDIR`、`LANG`、`LC_*`、`APPDATA`、`LOCALAPPDATA`、`PATHEXT`、`ComSpec` 和 `ProgramFiles`（后五项仅 Windows 上存在），加上 `process.env` 授权的变量名（按名称精确匹配，仅在环境变量不区分大小写的 Windows 上忽略大小写）。子进程在应用的数据目录（不存在时创建）中运行，或在 `cwd` 中运行；`cwd` 须是 `fs.write` 根目录内已存在的目录，因为子进程可以在其运行目录中写入。嵌入应用可以进一步缩小授权。
+应用运行自己发布的程序（[附带程序和其他文件](../docs/packaging.md#附带程序和其他文件)）不需要授权：`process.run("asset:/worker/worker")`。其他命令须与 `process.execute` 完全一致：`git` 和 `/usr/bin/git` 是两项不同的授权。裸命令通过宿主 `PATH` 中的绝对目录解析；在 Windows 上，裸命令还会在其中匹配 `<name>.com` 和 `<name>.exe`。批处理文件（`.cmd`、`.bat`）通过 `cmd.exe` 运行：授权它的绝对路径（`C:\Windows\System32\cmd.exe`），并把 `/d`、`/c` 和脚本作为参数传入。子进程的环境是宿主的 `PATH`、`HOME`、`USERPROFILE`、`SystemRoot`、`TEMP`、`TMP`、`TMPDIR`、`LANG`、`LC_*`、`APPDATA`、`LOCALAPPDATA`、`PATHEXT`、`ComSpec` 和 `ProgramFiles`（后五项仅 Windows 上存在），加上 `process.env` 授权的变量名（按名称精确匹配，仅在环境变量不区分大小写的 Windows 上忽略大小写）。子进程在应用的数据目录（不存在时创建）中运行，或在 `cwd` 中运行；`cwd` 须是 `fs.write` 根目录内已存在的目录，因为子进程可以在其运行目录中写入。嵌入应用可以进一步缩小授权。
+
+写成 `asset:/<path>` 的命令或参数是应用发布的文件，程序得到的是它的实际路径：`process.run("node", ["asset:/daemon/main.mjs"])` 运行应用自带的脚本。随 [OTA 更新](../docs/ota-updates.md)或扩展下载的程序，以及嵌入的应用要运行的程序，需要授权对应的 URL。应用没有发布的文件以 `ENOENT` 失败；`nsh run` 通过 HTTP 提供应用的文件，也以 `ENOENT` 失败，请运行打包后的应用。
 
 ```tsx tabs
 import process from "process";
@@ -170,7 +172,7 @@ spawn(async move {
 });
 ```
 
-`run` 在任何退出状态下都以 `{ code, signal, stdout, stderr }` 完成：`code` 为退出状态、`signal` 为 `null`；子进程被信号结束时，`code` 为 `null`，`signal` 为信号名（`"SIGTERM"`）。所有失败都使它拒绝。`spawn` 立即返回子进程；`stdin: "pipe"` 启用 `write` 和 `end`，`lines: true` 按完整行送达。`on(event, handler)` 返回子进程本身，处理函数收到事件的内容：文本，或在最后一次输出之后收到一次 `{ code, signal }`（由运行时结束子进程时，例如超时或行过长，还带有 `error`）（之后添加的监听器会立即收到它）。`pid` 是子进程的进程号。在子进程启动之前，`spawn` 抛出 `run` 会以之拒绝的错误：`process.execute` 未授权的命令为 `ERR_ACCESS_DENIED`（`permission` 为 `"process"`，`resource` 为该命令），`fs.write` 授权范围之外的 `cwd` 为 `ERR_ACCESS_DENIED`（`permission` 为 `"fs"`，`resource` 为该 `cwd`），桌面之外的调用为 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`，超过子进程数量上限为 `ERR_NSH_QUOTA_EXCEEDED`；启动失败的错误带有 `code`（可执行文件不存在时为 `ENOENT`，操作系统无法执行时为 `EACCES`）、`syscall`（`spawn <命令>`）和 `path`。`run` 到达期限时以 `ETIMEDOUT` 拒绝，输出超过捕获上限时以 `RangeError`（`code` 为 `ERR_CHILD_PROCESS_STDIO_MAXBUFFER`）拒绝；`spawn` 的子进程退出时在 `error` 中带有同样的消息，在 `errorCode` 中带有它的错误码。宿主没有数据目录时 `process.dataDir` 为 `null`。`kill`、超时、响应式所有者的清理和 VM 的销毁都会结束整个进程树：在 Unix 上，进程组先收到 SIGTERM，250 ms 后收到 SIGKILL（VM 销毁时立即发送 SIGKILL）。
+`run` 在任何退出状态下都以 `{ code, signal, stdout, stderr }` 完成：`code` 为退出状态、`signal` 为 `null`；子进程被信号结束时，`code` 为 `null`，`signal` 为信号名（`"SIGTERM"`）。所有失败都使它拒绝。`spawn` 立即返回子进程；`stdin: "pipe"` 启用 `write` 和 `end`，`lines: true` 按完整行送达。`on(event, handler)` 返回子进程本身，处理函数收到事件的内容：文本，或在最后一次输出之后收到一次 `{ code, signal }`（由运行时结束子进程时，例如超时或行过长，还带有 `error`）（之后添加的监听器会立即收到它）。`pid` 是子进程的进程号。在子进程启动之前，`spawn` 抛出 `run` 会以之拒绝的错误：既不是应用发布、也没有授权的命令为 `ERR_ACCESS_DENIED`（`permission` 为 `"process"`，`resource` 为该命令），`fs.write` 授权范围之外的 `cwd` 为 `ERR_ACCESS_DENIED`（`permission` 为 `"fs"`，`resource` 为该 `cwd`），桌面之外的调用为 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`，超过子进程数量上限为 `ERR_NSH_QUOTA_EXCEEDED`；启动失败的错误带有 `code`（可执行文件不存在时为 `ENOENT`，操作系统无法执行时为 `EACCES`）、`syscall`（`spawn <命令>`）和 `path`。`run` 到达期限时以 `ETIMEDOUT` 拒绝，输出超过捕获上限时以 `RangeError`（`code` 为 `ERR_CHILD_PROCESS_STDIO_MAXBUFFER`）拒绝；`spawn` 的子进程退出时在 `error` 中带有同样的消息，在 `errorCode` 中带有它的错误码。宿主没有数据目录时 `process.dataDir` 为 `null`。`kill`、超时、响应式所有者的清理和 VM 的销毁都会结束整个进程树：在 Unix 上，进程组先收到 SIGTERM，250 ms 后收到 SIGKILL（VM 销毁时立即发送 SIGKILL）。
 
 | 限制 | 值 |
 |---|---|

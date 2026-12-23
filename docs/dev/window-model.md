@@ -410,8 +410,9 @@ current default (the window the component renders in) stays.
 - `currentWindow()` inside a window returns that window's `WindowRef`.
   A Rust component inside a JS `<Window>` (one the app's TSX uses) gets that window too: with no Rust
   component above it, the core renders it under an owner per window that provides a `WindowRef` for that window's
-  node, whose state and title bar area follow what the platform reports of it (`Core::js_window_owner`), so
-  `current_window().title_bar()` there is the window's, not the hidden host's.
+  node, whose state, title bar area and close presses follow what the platform reports of it
+  (`Core::js_window_owner`), so `current_window().title_bar()` and `on_close_press` there are the window's, not the
+  hidden host's.
   `focusedWindow()` and `windows()` work in the app root and in any window.
 - A `<Window>` unmount disposes its owner, its effects and its bindings; the
   app root is not disposed.
@@ -487,6 +488,10 @@ mount(App);
   `Application.quit()`.
 - `Window.open`, `Window.get`, `windows()`, `focusedWindow()`,
   `currentWindow()`, `keymap.bind` keep their names, with the changes above.
+- `level: "screenSaver"` maps to `NSScreenSaverWindowLevel` (1000) on AppKit and
+  `HWND_TOPMOST` on Win32. GPUI uses the same native mappings on its own windows.
+  List `"screenSaver"` in `capabilities.windows.levels` to select it. The `overlay`
+  kind defaults to `aboveDock`.
 
 ### nsh.json
 

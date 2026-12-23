@@ -1,9 +1,9 @@
 //! Views drawn by GPUI's renderer offscreen and read back as pixels
-//! (feature `shot`: GPUI's headless renderer, Metal on macOS, wgpu on
-//! Linux; skipped where the machine has none). A test binary of its own,
-//! run on the main thread (no test harness): nsh's main-thread queue
-//! belongs to the first app a process makes, and the macOS platform that
-//! gives the text system is made on the main thread.
+//! (feature `shot`: GPUI's headless renderer, Metal on macOS, Direct3D 11
+//! on Windows, wgpu on Linux; skipped where the machine has none), with
+//! the system's real text system. A test binary of its own, run on the
+//! main thread (no test harness): nsh's main-thread queue belongs to the
+//! first app a process makes.
 
 use std::{
     collections::BTreeMap,
@@ -203,6 +203,157 @@ fn turned_text(cx: &mut HeadlessAppContext, output: Option<&Path>) {
     }
 }
 
+/// Words with a red dashed underline 2 points thick: (top, font size,
+/// word). Their lines are 32 to 87 points long, CJK and Latin, one of them
+/// in two fonts.
+const DASHED: &[(f32, f32, &str)] = &[
+    (10.0, 16.0, "纳指"),
+    (40.0, 16.0, "欧洲央行"),
+    (70.0, 18.0, "欧洲央行"),
+    (100.0, 18.0, "标普 500"),
+    (130.0, 16.0, "Nasdaq 100"),
+];
+
+fn dashed_app() -> String {
+    let words: Vec<String> = DASHED
+        .iter()
+        .map(|(top, size, word)| format!("[{top}, {size}, {word:?}]"))
+        .collect();
+    r##"
+import { mount, Text, View } from "nsh";
+
+const WORDS: [number, number, string][] = [__WORDS__];
+
+function App() {
+  return (
+    <View style={{ flex: 1, backgroundColor: "#ffffff" }}>
+      {WORDS.map(([top, size, word]) => (
+        <Text style={{ position: "absolute", left: 20, top, color: "#000000", fontSize: size, lineHeight: 28, textDecorationLine: "underline", textDecorationStyle: "dashed", textDecorationColor: "#ff0000", textDecorationThickness: 2, textUnderlineOffset: 4 }}>{word}</Text>
+      ))}
+    </View>
+  );
+}
+mount(App);
+"##
+    .replace("__WORDS__", &words.join(", "))
+}
+
+/// The red runs along the band of window points `top..top + 28`, as
+/// (start, length) in points: per column of pixels the strongest red over
+/// white (`r - g`, an alpha), summed over each run of columns.
+fn red_runs(shot: &image::RgbaImage, scale: f32, top: f32) -> Vec<(f32, f32)> {
+    let (y0, y1) = (
+        (top * scale) as u32,
+        (((top + 28.0) * scale) as u32).min(shot.height()),
+    );
+    let mut runs = Vec::new();
+    let mut run: Option<(u32, f32)> = None;
+    for x in 0..shot.width() {
+        let red = (y0..y1)
+            .map(|y| {
+                let p = shot.get_pixel(x, y).0;
+                (f32::from(p[0]) - f32::from(p[1])).max(0.0) / 255.0
+            })
+            .fold(0.0, f32::max);
+        if red > 0.04 {
+            run = Some(run.map_or((x, red), |(start, sum)| (start, sum + red)));
+        } else if let Some((start, sum)) = run.take() {
+            runs.push((start as f32 / scale, sum / scale));
+        }
+    }
+    runs.extend(run.map(|(start, sum)| (start as f32 / scale, sum / scale)));
+    runs
+}
+
+/// A dashed line starts and ends with a whole dash, its gaps evened out
+/// over its length: its last dash was cut short where the length ran out
+/// (1.5 points of a 6-point dash under 欧洲央行 at 18 points).
+fn dashed_ends(cx: &mut HeadlessAppContext, output: Option<&Path>) {
+    let window = open(cx, &dashed_app());
+    let start = Instant::now();
+    loop {
+        draw(cx, window);
+        let shot = cx.capture_screenshot(window.into()).unwrap();
+        let scale = shot.width() as f32 / 240.0;
+        let pixel = 1.0 / scale;
+        let wrong: Vec<String> = DASHED
+            .iter()
+            .filter_map(|&(top, size, word)| {
+                let dashes = red_runs(&shot, scale, top);
+                let gaps: Vec<f32> = dashes
+                    .windows(2)
+                    .map(|d| d[1].0 - d[0].0 - d[0].1)
+                    .collect();
+                let even = gaps.iter().fold(f32::MIN, |a, &b| a.max(b))
+                    - gaps.iter().fold(f32::MAX, |a, &b| a.min(b))
+                    <= pixel + 0.01;
+                let whole = dashes.iter().all(|d| (d.1 - 6.0).abs() <= pixel / 2.0);
+                (dashes.len() < 2 || !whole || !even).then(|| {
+                    format!("{word:?} at {size} points: dashes (start, length) {dashes:?}")
+                })
+            })
+            .collect();
+        // The system's fonts are found by a worker.
+        if wrong.is_empty() || start.elapsed() > Duration::from_secs(15) {
+            if let Some(output) = output {
+                let path = output.join("dashed-ends.png");
+                shot.save(&path).unwrap();
+                println!("render: dashed lines screenshot: {}", path.display());
+            }
+            assert!(wrong.is_empty(), "{}", wrong.join("; "));
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Blue text after a red zero-width character, a line each.
+const ZERO_WIDTH_APP: &str = r##"
+import { mount, Text, View } from "nsh";
+
+function App() {
+  return (
+    <View style={{ flex: 1, padding: 10, gap: 10, backgroundColor: "#ffffff" }}>
+      {["\u200b", "\u2060"].map((mark) => (
+        <Text style={{ color: "#ff0000", fontSize: 32, fontWeight: "bold" }}>
+          {mark}
+          <Text style={{ color: "#0000ff" }}>HHH</Text>
+        </Text>
+      ))}
+    </View>
+  );
+}
+mount(App);
+"##;
+
+/// A character that draws nothing leaves the text after it its own color.
+fn zero_width_spans(cx: &mut HeadlessAppContext, output: Option<&Path>) {
+    let window = open(cx, ZERO_WIDTH_APP);
+    let start = Instant::now();
+    loop {
+        draw(cx, window);
+        let shot = cx.capture_screenshot(window.into()).unwrap();
+        let scale = shot.width() as f32 / 240.0;
+        let of = |color| {
+            shot.pixels()
+                .filter(|p| near([p.0[0], p.0[1], p.0[2]], color))
+                .count()
+        };
+        let (red, blue) = (of(RED), of(BLUE));
+        let drawn = blue + red > (400.0 * scale * scale) as usize;
+        if drawn && red == 0 {
+            return;
+        }
+        if start.elapsed() > Duration::from_secs(15) {
+            if let Some(output) = output {
+                shot.save(output.join("zero-width-spans.png")).unwrap();
+            }
+            panic!("{blue} blue pixels and {red} red ones, not only blue");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// The pixel at window point `(x, y)` of a screenshot `scale` pixels a
 /// point.
 fn pixel(shot: &image::RgbaImage, scale: f32, (x, y): (f32, f32)) -> [u8; 3] {
@@ -260,6 +411,76 @@ const EXPECTED: &[((f32, f32), [u8; 3], &str)] = &[
         "the card's photo, its right half at the bottom",
     ),
     ((23.0, 103.0), WHITE, "outside the card's round corner"),
+];
+
+/// Rings and solid shadows (no blur) on white. An outer shadow is cut
+/// out of its view, as CSS cuts it out of the border box: a view with no
+/// background, or a translucent one, does not show it. Top row: a ring
+/// around a view with no background, and a solid shadow moved by 10.25
+/// each way (its edges under the view cross the centers of pixels, where a
+/// sliver of them would show); bottom row: rings around an opaque view, a
+/// half-transparent one, and a view turned by 45°.
+const SOLID_SHADOWS_APP: &str = r##"
+import { mount, View } from "nsh";
+
+function App() {
+  return (
+    <View style={{ flex: 1, backgroundColor: "#ffffff" }}>
+      <View class="ring-6 ring-[#ff0000]" style={{ position: "absolute", left: 20, top: 20, width: 60, height: 40, borderRadius: 8 }} />
+      <View style={{ position: "absolute", left: 100, top: 20, width: 60, height: 40, boxShadow: "10.25px 10.25px 0 0 #ff0000" }} />
+      <View style={{ position: "absolute", left: 20, top: 100, width: 60, height: 40, backgroundColor: "#0000ff", boxShadow: "0 0 0 6px #ff0000" }} />
+      <View style={{ position: "absolute", left: 100, top: 100, width: 60, height: 40, backgroundColor: "#0000ff80", boxShadow: "0 0 0 6px #ff0000" }} />
+      <View style={{ position: "absolute", left: 190, top: 105, width: 30, height: 30, boxShadow: "0 0 0 6px #ff0000", transform: [{ rotate: "45deg" }] }} />
+    </View>
+  );
+}
+mount(App);
+"##;
+
+/// Half-transparent blue over white.
+const LIGHT_BLUE: [u8; 3] = [127, 127, 255];
+
+const SOLID_SHADOWS: &[((f32, f32), [u8; 3], &str)] = &[
+    (
+        (50.0, 40.0),
+        WHITE,
+        "inside a ringed view with no background",
+    ),
+    ((50.0, 23.0), WHITE, "just inside that view's top edge"),
+    ((50.0, 17.0), RED, "the ring above that view"),
+    (
+        (135.0, 45.0),
+        WHITE,
+        "where a view with no background covers its moved shadow",
+    ),
+    (
+        (110.25, 30.0),
+        WHITE,
+        "the moved shadow's edge under the view",
+    ),
+    (
+        (165.0, 65.0),
+        RED,
+        "the moved shadow past the view's corner",
+    ),
+    ((50.0, 120.0), BLUE, "a ringed view's opaque background"),
+    ((50.0, 97.0), RED, "the ring above the opaque view"),
+    (
+        (130.0, 120.0),
+        LIGHT_BLUE,
+        "a ringed view's half-transparent background over white",
+    ),
+    (
+        (130.0, 97.0),
+        RED,
+        "the ring above the half-transparent view",
+    ),
+    ((205.0, 120.0), WHITE, "inside a turned ringed view"),
+    (
+        (205.0, 94.5),
+        RED,
+        "the ring at the turned view's top corner",
+    ),
 ];
 
 /// A scroll view 200 × 160 at (20, 10) over 200 × 160 of content, the
@@ -338,7 +559,8 @@ fn main() {
         return;
     }
     drop(probe);
-    let text = gpui_platform::current_platform(true).text_system();
+    // Not a headless platform's text system: on Windows it shapes no text.
+    let text = gpui_platform::current_text_system();
     let mut cx = HeadlessAppContext::with_platform(
         text,
         std::sync::Arc::new(()),
@@ -362,6 +584,18 @@ fn main() {
     }
     turned_text(&mut cx, output.as_deref());
     println!("render: text turns with its view: ok");
+    dashed_ends(&mut cx, output.as_deref());
+    println!("render: dashed lines start and end with whole dashes: ok");
+    zero_width_spans(&mut cx, output.as_deref());
+    println!("render: text after a zero-width character keeps its color: ok");
+    shows(
+        &mut cx,
+        SOLID_SHADOWS_APP,
+        SOLID_SHADOWS,
+        "solid-shadows",
+        output.as_deref(),
+    );
+    println!("render: rings and solid shadows stay outside their views: ok");
     shows(
         &mut cx,
         &zoom_app(false, false),

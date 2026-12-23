@@ -17,7 +17,17 @@ use nsh_core::{
     time::{Clock, Instant},
 };
 
-use super::values::{Value, invoke};
+use super::values::{ARGS, Args, Value, invoke};
+
+/// Converts a JS timer delay in milliseconds into a `Duration`; returns
+/// `None` when a finite positive value overflows `Duration` so callers can
+/// skip scheduling an unreachable deadline without panicking.
+fn timer_delay(ms: f64) -> Option<Duration> {
+    if !ms.is_finite() || ms <= 0.0 {
+        return Some(Duration::ZERO);
+    }
+    Duration::try_from_secs_f64(ms / 1000.0).ok()
+}
 
 struct Timer {
     callback: Value,
@@ -45,7 +55,7 @@ impl Timers {
         *self.clock.borrow_mut() = clock;
     }
 
-    pub(super) fn call(&self, op: u32, args: &Value) -> Result<Value, PropError> {
+    pub(super) fn call(&self, op: u32, args: &Args) -> Result<Value, PropError> {
         let clock = self.clock.borrow().clone();
         match op {
             1000 => Ok(Value(if clock.is_manual() { 3 } else { 2 })),
@@ -58,26 +68,22 @@ impl Timers {
                 ))
             }
             1003 => {
-                let callback = args.index(0)?;
-                let ms = args.index(1)?.as_number().unwrap_or(0.0);
-                let delay = Duration::from_secs_f64(if ms.is_finite() && ms > 0.0 {
-                    ms / 1000.0
-                } else {
-                    0.0
-                });
+                let callback = args.index(0)?.clone();
                 let repeat = args.index(2)?.truthy();
                 let id = self.next.get().wrapping_add(1).max(1);
                 self.next.set(id);
-                self.timers.borrow_mut().insert(
-                    id,
-                    Timer {
-                        callback,
-                        interval: repeat.then_some(delay),
-                    },
-                );
-                self.heap
-                    .borrow_mut()
-                    .push(Reverse((clock.now() + delay, id)));
+                if let Some((delay, at)) = timer_delay(args.index(1)?.as_number().unwrap_or(0.0))
+                    .and_then(|d| clock.now().checked_add(d).map(|at| (d, at)))
+                {
+                    self.timers.borrow_mut().insert(
+                        id,
+                        Timer {
+                            callback,
+                            interval: repeat.then_some(delay),
+                        },
+                    );
+                    self.heap.borrow_mut().push(Reverse((at, id)));
+                }
                 Ok(Value::number(id.into()))
             }
             1004 => {
@@ -86,7 +92,7 @@ impl Timers {
                 Ok(Value(0))
             }
             1005 => {
-                let callback = args.index(0)?;
+                let callback = args.index(0)?.clone();
                 let id = self.next_frame.get().wrapping_add(1).max(1);
                 self.next_frame.set(id);
                 self.frames.borrow_mut().push((id, callback));
@@ -136,9 +142,15 @@ impl Timers {
                 // cannot cause a burst.
                 Some(interval) => {
                     let interval = interval.max(Duration::from_millis(1));
-                    let next = at + interval;
-                    let next = if next > now { next } else { now + interval };
-                    heap.push(Reverse((next, id)))
+                    let next = at
+                        .checked_add(interval)
+                        .filter(|&t| t > now)
+                        .or_else(|| now.checked_add(interval));
+                    if let Some(next) = next {
+                        heap.push(Reverse((next, id)));
+                    } else {
+                        timers.remove(&id);
+                    }
                 }
                 None => {
                     timers.remove(&id);
@@ -157,7 +169,7 @@ impl Timers {
     pub(super) fn run(&self, now: Instant) {
         let before = self.next.get();
         while let Some(callback) = self.pop_due(now, before) {
-            report(Value::array([]).and_then(|args| callback.call(&Value(0), &args)));
+            report(callback.call0());
         }
     }
 
@@ -172,11 +184,11 @@ impl Timers {
         if frames.is_empty() {
             return;
         }
-        let Ok(now) = self.call(1002, &Value(0)) else {
+        let Ok(now) = self.call(1002, &Args::borrowed([0; ARGS])) else {
             return;
         };
         for (_, callback) in frames {
-            report(Value::array([now.clone()]).and_then(|args| callback.call(&Value(0), &args)));
+            report(callback.call1(&now));
         }
     }
 

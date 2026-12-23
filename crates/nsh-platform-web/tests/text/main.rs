@@ -1,7 +1,8 @@
 //! The web backend's text rules, input encoding, event payloads, bound
-//! animated values and the app's gated UI sets, off WebAssembly: the crate
-//! itself is empty there (`lib.rs`), so this binary builds the modules that
-//! depend on nothing of the browser from their sources.
+//! animated values, the app's gated UI sets and the browser bridge's handle
+//! tables, off WebAssembly: the crate itself is empty there (`lib.rs`), so
+//! this binary builds the modules that depend on nothing of the browser from
+//! their sources.
 
 #[path = "../../src/text/css.rs"]
 #[allow(dead_code)]
@@ -28,18 +29,61 @@ mod app_sets;
 #[allow(dead_code, reason = "the wasm-only frame loop uses the rest")]
 mod animation;
 
+#[path = "../../src/browser/handles.rs"]
+mod handles;
+
 /// What `animation.rs` writes through (`src/encode.rs` needs the browser):
 /// the `["a", view, prop, value]` items it makes, in order.
 mod encode {
     use nsh_core::{Color, Transform};
 
+    /// The `["a", ...]` items, then the `["w", ...]` hand-offs as the
+    /// browser batch would write them.
     #[derive(Default)]
-    pub(crate) struct Out(pub(crate) Vec<(u32, String, String)>);
+    pub(crate) struct Out(pub(crate) Vec<(u32, String, String)>, Vec<String>);
 
     impl Out {
+        pub(crate) fn new() -> Self {
+            Self::default()
+        }
+
         pub(crate) fn animation(&mut self, id: u32, prop: &str, value: &str) {
             self.0.push((id, prop.to_owned(), value.to_owned()));
         }
+
+        pub(crate) fn handoff(&mut self, id: u32, start: f64, ms: f64, keyframes: &str) {
+            let kf = if keyframes.is_empty() {
+                "null"
+            } else {
+                keyframes
+            };
+            self.1
+                .push(format!("[\"w\",{id},{},{},{kf}]", num(start), num(ms)));
+        }
+
+        pub(crate) fn finish(self) -> String {
+            format!("[{}]", self.1.join(","))
+        }
+    }
+
+    fn num(v: f64) -> String {
+        if v.fract() == 0.0 {
+            format!("{}", v as i64)
+        } else {
+            format!("{v}")
+        }
+    }
+
+    pub(crate) fn push_str(out: &mut String, v: &str) {
+        out.push('"');
+        for c in v.chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
     }
 
     pub(crate) fn css_color(c: Color) -> String {
@@ -51,7 +95,14 @@ mod encode {
     }
 }
 
+/// Where `animation.rs` sends a GPU view's animated props (`src/gpu.rs`
+/// needs the browser); no test binds one.
+mod gpu {
+    pub(crate) fn set_animated<V>(_: V, _: usize, _: nsh_core::animation::AnimationValue) {}
+}
+
 mod animated;
+mod bridge_handles;
 mod events;
 mod fonts;
 mod gated_sets;
