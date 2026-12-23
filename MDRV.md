@@ -18,11 +18,113 @@ Path deps for local development (the fork's own apps do this today):
     nsh-core = { path = "/g/nsh/crates/nsh-core" }
     nsh-base = { path = "/g/nsh/crates/nsh-base", default-features = false }
 
-Nothing is published to crates.io; when consumers pin instead of
-path-depending, they will pin a git tag (none cut yet — cut one when the
-patch set stabilizes, in the mdrv-gpui style `mdrv-nsh-<version>`).
+Nothing is published to crates.io. An app names the revision it builds
+in an `nsh.rev` file, which its CI checks out of this repository beside
+the app (`mdrv-nsh-shell`, `mdrv-timer`); locally the checkout sits
+beside the app and is path-depended on. Cut a tag when a patch set
+stabilizes: `mdrv-1` (2026-12-08) is the first.
+
+Upstream's crates are on crates.io under the same names, so an `nsh`
+built from this tree is only the fork's for a Rust app when the CLI sees
+itself as a checkout's build (`<root>/target/<profile>/nsh`, through a
+link too): it then patches the workspace it generates to that checkout.
+Any other build takes nsh's crates from crates.io at this tree's version,
+which at a synced release tag is a published one. Nothing here touches
+the apps above: they path-depend, whatever builds them.
 
 ## Sync history
+
+**2026-12-24: merged upstream v0.11.0 (the release tag, 1,897 commits).**
+The target is the tag itself (`02c8f4fba`, 122 commits behind upstream's
+main that day), so the fork's version and `Native.java` sit at a
+published release. Merged on `sync-v0.11.0` (a worktree under
+`target/`), then fast-forwarded into `main`; a formatting-only sweep of
+30 files (2026-12-11, stashed as "formatting-only sweep") was set aside
+first, and `windows` was rebuilt on it (a merge of its old tip, whose
+tree is `main`'s now). Nineteen conflicts, and two patches a clean merge
+broke:
+
+- `README.md`: the banner again. `Cargo.lock`: upstream's, regenerated
+  for `gtk4-layer-shell`.
+- `core/mod.rs` and `core/tests.rs` (deleted upstream): `core/mod.rs`
+  was split (15,420 lines into `core/*.rs`) and the tests into 65 files
+  under `core/tests/`. The fork's lines went with their subject:
+  `window_origins` and `set_window_origin`, the layer-surface
+  `sizeToContent` rule in `window_command`'s `OpenWindow` arm, and
+  `HANDLED` now live in `core/config.rs`, `core/windows.rs` and
+  `core/helpers.rs`; the three window tests (`an_overlay_follows_…`,
+  `a_window_is_anchored_to_…`, `a_layer_surface_fits_…`) in
+  `core/tests/rust_windows.rs`.
+- `ops.rs` and `Native.java`: thirteen kinds upstream appended (Ready …
+  TextInput, 97–109) took PanMove's place. It is last again, 110.
+  `WINDOW_LEVELS` in `access.rs` lists upstream's `screenSaver` and the
+  fork's `desktop`.
+- `WindowLevel` (`#[non_exhaustive]` since 0.10) gained `ScreenSaver`
+  beside `Desktop`, in the macOS, Windows and GPUI arms.
+- Linux `system.rs`: upstream's `ensure_initial_dark()` runs first, then
+  the fork's install guard. Linux `window.rs` `open()`: upstream opens a
+  window the core already laid out at its content size without a resize
+  (`core_laid_out_at_content_size`); a layer surface keeps the fork's
+  size rule and the old path, as it learns its size only when mapped.
+- Windows `input.rs`: the grab cursors' imports beside upstream's new
+  ones. The docs: upstream's rows and paragraphs, plus the fork's layer
+  rows, `desktop` level and `windowDrag` clause.
+
+Textually clean and wrong, caught by the build: `deny_window_attributes`'
+`layerKeyboard` block called a closure upstream had replaced
+(`self.each` now), and the pointer's `enter` handler in `install_on`
+called `hover` and `link_cursor` as they were. `hover` takes the event's
+`hit` and links the cursor itself now: the handler calls
+`hover(&surface, x, y, None)`, as upstream's `Simulated::Hover` arm
+does. `app.rs`'s `login_item` line, at column 0 since a fork commit, is
+indented again.
+
+What moved under the patches: upstream's own style sheet now carries the
+transparency rule's text, and the second provider is still needed (the
+transparency section has the pixels). A CLI that is not a checkout's
+build takes nsh's crates from crates.io (see "Consuming the fork").
+
+The bar and the launcher built from the merged tree ran in the packaged
+ones' place for a check (release build): the strip's two surfaces and
+the keyboard's where they were (`osk-0`, the monitor reserving 310 with
+it open, as before), the launcher opening, the strip's pixels equal to
+the packaged bar's, idle CPU 0.83 % over 30 s for either. Not shown by
+machine: hover, as a warped pointer moves nothing in either build (the
+key wash and the tooltip are the hand's), the control card, the picker.
+A debug bar logs nsh 0.11's "a signal was written in an effect" at
+`bar/src/shell.rs:327` (`mounted`, a latch reset after the slide-out):
+for the shell to move into a listener.
+
+Verified: `cargo check` and `cargo clippy --workspace --all-targets`
+(nine warnings, all upstream's lines under this machine's clippy);
+nsh-core 3,189; nsh-platform-linux 422 without a display; nsh-base
+1,967 (`--features emoji-picker --test base`); nsh-engine 158
+(`--features websocket`); nsh-cli 868; nsh-dev 64; `nsh test
+examples/counter/App.tsx --trace` at 50 ops, 50 mount items, 15 nodes.
+`x86_64-pc-windows-gnu` and wasm32 (`nsh-platform-web`, `compiler`)
+check green; `nsh-platform-android` clippies for `aarch64-linux-android`
+in the NDK's environment with lints capped; the GPUI workspace checks on
+nightly (`nsh-platform-gpui`, `--all-targets`, `dev`). The apps' gates
+on it: mdrv-timer's (35 tests) and mdrv-nsh-shell's (158; the bar's
+slider fills 0.11's two hidden `AccessibilityValue` fields with
+`..Default::default()`, and the shell takes `quickjs-jit = "=0.15.3"`).
+Two upstream tests fail for what they assume of the machine, not for the
+merge: `local_bundle_anchors_its_canonical_parent_without_metadata_authority`
+asserts `TMPDIR` is not under `/tmp` (green with `~/.cache/…`), and
+`only_a_new_workspace_starts_from_the_app_lock` asserts a generated
+workspace gets no lock when the app has none to share — at the published
+tag crates.io has `nsh-core 0.11.0`, so `share_release` resolves it and
+writes one.
+
+Not run: the Apple targets (`ring`'s build wants an Apple C toolchain),
+`cargo xtask clippy-android` as it stands (it denies warnings, and this
+machine's clippy flags an upstream line of `nsh-base`), the jank
+benchmark, the compat checker.
+
+This machine's stable toolchain (1.99.1) is older than upstream's CI:
+`cargo +nightly fmt --all --check` differs on one upstream file
+(`windows/canvas/tiles.rs`), and the GPUI workspace's `gpui-fast` uses
+`mem::DropGuard`, which that stable lacks.
 
 **2026-12-04: merged upstream/main (the v0.8.1 line, 256 commits).**
 Merged on a topic branch (`sync-v0.8.1`, in a worktree under `target/`,
@@ -296,6 +398,13 @@ clear the painted base in this cascade. Verified on Hyprland: the bar's
 strip pixels at launch equal the exact `0.72 × slate + 0.28 × wallpaper`
 blend, with no hide/show cycle needed.
 
+Checked again at v0.11.0 (2026-12-24): upstream's own style sheet carries
+this rule's text since then, at `APPLICATION`, and the second provider is
+still what works. A bar built without it shows its strip at `(34, 37, 46)`
+at every sampled point, the wallpaper gone (the menus style sheet is
+attached after it at that priority); built with it, the pixels are the
+packaged bar's.
+
 ### core + linux: `WindowExclusiveZone::Ignore` (2026-12-02)
 
 _Why._ A layer window with `exclusive_zone: none` maps to layer shell's
@@ -401,6 +510,8 @@ placed among them turns every kind after it into its predecessor there
 (a focus heard as a submit, a refresh as a pan move). e50943b placed it
 fourth, and Android read every later kind wrong until it moved; the
 core test `androids_event_codes_follow_the_kinds` guards the order.
+Upstream's kinds come first at every sync: since v0.11.0 thirteen of
+them (Ready … TextInput, 97–109) precede it, and it is 110.
 Android does not fire `onPanMove` yet: only the Linux platform does.
 
 - _upstream?_ yes — it is the missing middle of the existing pan events.
@@ -432,20 +543,34 @@ Patches sections.
 A sync checks its patches by line: what the fork added since the
 merge-base is the diff from it to the fork's tip, and every non-blank
 line of that must still be in the merged tree (2026-12-04: 1,425 lines
-in 37 files, none missing; the script is in the vault,
-`/x/m/v270/nsh/71-syncing-the-fork.md`). A grep for a patch's symbol is
+in 37 files, none missing; 2026-12-24: 1,957 lines in 46 files, 30 gone,
+each one re-homed, renumbered, re-wrapped by rustfmt or reworded in a
+merge; the script is in the vault,
+`/x/m/v270/nsh/71-syncing-the-fork.md`). A file upstream splits needs the
+check told where its lines went (`tests.rs=…/tests/rust_windows.rs`), or
+it counts them lost. A grep for a patch's symbol is
 not that check: a wrong path, or a symbol upstream uses too, reads as
 a lost patch.
 
 ## Branch policy
 
-`linux+android` is the fork's working line and the repo's default branch:
-it carries the patches and every Linux/Android fix, synced to upstream
-main. `windows` sits on the same base with the Windows-only picks
-(rebuilt on `linux+android`, force-pushed when refreshed). Push to
-`origin` only when work has soaked. Sync with upstream:
+`main` is the fork's working line and the repo's default branch (since
+2026-12-08, when `linux+android` was merged into it and retired): it
+carries the patches and every Linux/Android fix, synced to upstream at a
+release tag. `windows` sits on the same base with the Windows-only picks
+(rebuilt on `main`, force-pushed when refreshed). Push to `origin` only
+when work has soaked. Sync with upstream in a worktree, so the checkout
+the apps path-depend on stays on the line until the checks pass:
 
-    git fetch upstream && git merge upstream/main
+    git fetch upstream --tags
+    git worktree add -b sync-vX.Y.Z target/sync-vX.Y.Z main
+    git -C target/sync-vX.Y.Z merge --no-commit --no-ff vX.Y.Z
+
+Check there, commit, then fast-forward `main`. A merge that is clean
+textually is not right: the 2026-12-08 one left a call missing an
+argument upstream had added (`pan_payload`'s `cancelled`), and the Linux
+build was broken at the tip until cbf28eaf3. Build on the real target
+before committing.
 
 Retired with the 2026-11-30 branch cleanup: the old `main` (a stale
 upstream snapshot), the pre-cleanup `linux` (its only real fix, the
@@ -460,12 +585,14 @@ Keep patches minimal, independent and re-submit upstream when feasible;
 drop them from this file when they land. Eval notes and benchmarks live
 out of tree (`/x/m/v270/nsh/`, never committed).
 
-The compat checker (`target/nsh-compat/nsh-compat`, `cargo xtask compat`)
-pins this checkout's `nsh_core`, so its `events` case needs to know the
-pan payload for `onPanMove`: the checkout carries an uncommitted
-`nsh_has_pan_move` build-script cfg and a shared `pan_payload` in
-`src/apps.rs` for it. Port it to the compat fork before relying on a
-fresh clone.
+The compat checker (`target/nsh-compat/nsh-compat`, once `cargo xtask
+compat`) lived under the target directory and is gone with it (found
+2026-12-24); upstream's v0.11.0 line has no `xtask compat` any more (its
+`nsh compat` records a Rust nshm's own API). It pinned this checkout's
+`nsh_core`, and its `events` case needs to know the pan payload for
+`onPanMove`: the checkout carried an uncommitted `nsh_has_pan_move`
+build-script cfg and a shared `pan_payload` in `src/apps.rs` for it.
+Re-create it, and that patch with it, before relying on a compat run.
 
 ## Consumers
 
@@ -476,6 +603,16 @@ fresh clone.
   web-size eval app.
 - `nsh-layer-test` (`/g/nsh-layer-test`) — layer-shell +
   global-shortcut demo, the verification app for the layer-shell patch.
+- `mdrv-nsh-shell` (`/g/mdrv-nsh-shell`) — the bar and the launcher of
+  mdrv's session with their crates (`nsh-tray`, `nsh-osk`, `nsh-hyprland`,
+  …): what the layer shell, `WindowExclusiveZone::Ignore`, the cross-window
+  overlay anchor and the hover patches are for. Pins `nsh.rev`.
+- `mdrv-timer` (`/g/mdrv-timer`) — a full-screen countdown timer on the
+  desktop module (tray, sound, window modes). Pins `nsh.rev`.
+- `nsh-bench-gpui-host` (`/g/_ext/nsh-bench-gpui-host`) — the benchmark's
+  GPUI host.
+- `mdrv-oq` (`/g/mdrv-oq`) — a Git dependency on `mdrv-oq/tray-api`, a
+  branch retired since (above); its commits need a new pin.
 
 ## Considered, not patched
 
@@ -485,6 +622,10 @@ fresh clone.
   impossible from the app side; upstream's `rust_sets()` delivers the win
   for Rust apps automatically.
 
+- **Retiring the second transparency provider** once upstream's style
+  sheet carries the rule: it does since v0.11.0, and it is not enough
+  (2026-12-24): built without the provider the strip is opaque, as the
+  transparency section records. Not taken further.
 - **Retiring `79e238bcc`'s `T::LeaveNotify` arm.** Since #3985
   (2026-12-04) upstream's `pointer_left` clears the hovered views and
   the cursor's link when the pointer leaves, which is all the arm does;
@@ -494,4 +635,6 @@ fresh clone.
   goes: that nothing else sends a leave through `handle` (the test
   agent under `nsh test --target linux`, a GTK grab). Remove it, run the
   Linux tests and the bar's device checks (a key washed on enter,
-  cleared on leave), then retire it here.
+  cleared on leave), then retire it here. Still open at v0.11.0: the
+  check is the hand's, as a pointer moved by `hyprctl dispatch
+  movecursor` washes no key in any build (2026-12-24).
