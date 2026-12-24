@@ -79,6 +79,15 @@ called `hover` and `link_cursor` as they were. `hover` takes the event's
 does. `app.rs`'s `login_item` line, at column 0 since a fork commit, is
 indented again.
 
+Textually clean and wrong, caught by a click: `anchor_lies_across` (the
+fork's) gave `window_of` the anchor's node id where it takes a slot key,
+as it had since 2026-12-05. The packaged bar stops with it too, at a
+tooltip's appearing; on the merged line it was met as a click on the
+keyboard button after which the engine had stopped at `invalid key` and
+the bar answered no word. Fixed after the merge, with a core test (the
+cross-window overlay section has it). After the merge too,
+`79e238bcc`'s arm was retired (_Retired patches_).
+
 What moved under the patches: upstream's own style sheet now carries the
 transparency rule's text, and the second provider is still needed (the
 transparency section has the pixels). A CLI that is not a checkout's
@@ -88,16 +97,22 @@ The bar and the launcher built from the merged tree ran in the packaged
 ones' place for a check (release build): the strip's two surfaces and
 the keyboard's where they were (`osk-0`, the monitor reserving 310 with
 it open, as before), the launcher opening, the strip's pixels equal to
-the packaged bar's, idle CPU 0.83 % over 30 s for either. Not shown by
-machine: hover, as a warped pointer moves nothing in either build (the
-key wash and the tooltip are the hand's), the control card, the picker.
+the packaged bar's, idle CPU 0.83 % over 30 s for either. A virtual
+pointer (`/dev/uinput`, a script of the session's) clicks where no other
+tool here can: its hover shows the button's wash and its tooltip, and
+after the fix the keyboard opens at the button's click while the strip
+hides and shows. The keyboard's own key wash, the control card and the
+picker are the hand's.
 A debug bar logs nsh 0.11's "a signal was written in an effect" at
 `bar/src/shell.rs:327` (`mounted`, a latch reset after the slide-out):
 for the shell to move into a listener.
 
 Verified: `cargo check` and `cargo clippy --workspace --all-targets`
 (nine warnings, all upstream's lines under this machine's clippy);
-nsh-core 3,189; nsh-platform-linux 422 without a display; nsh-base
+nsh-core 3,190 (upstream's timer-driven
+`state_tasks_props_and_the_environment` failed once under the full
+run's load, and passed alone and in the next run); nsh-platform-linux
+422 without a display; nsh-base
 1,967 (`--features emoji-picker --test base`); nsh-engine 158
 (`--features websocket`); nsh-cli 868; nsh-dev 64; `nsh test
 examples/counter/App.tsx --trace` at 50 ops, 50 mount items, 15 nodes.
@@ -165,7 +180,7 @@ of the bar read the screen before the fake compositor's answer landed
 cross-window patch: there the overlay still belongs to the window its
 anchor is in. Upstream also moved the motion controller's `leave` into
 `pointer_left` (`input.rs`), which clears what `79e238bcc`'s arm
-clears: see that patch and _Considered, not patched_.
+clears (retired 2026-12-24: _Retired patches_).
 
 Verified: `cargo build -p nsh-cli`, `cargo check --workspace` and
 `cargo clippy --workspace --all-targets` (one warning, upstream's own,
@@ -307,25 +322,21 @@ computed here (`anchor_lies_across` tells it from one the platform
 placed); with that, the card holds one origin and the bar needed no
 gate of its own.
 
-### linux: clear the hover on the pointer's leaving (79e238bcc, 2026-12-03)
-
-_Why._ The Wayland leave event never reached the hover bookkeeping, so
-the views recorded as hovered stayed hovered: moving the pointer back
-over the same view heard nothing, since the enter diff found nothing
-new — a hover that works once and then never again.
-
-_What._ `T::LeaveNotify` now has an arm in the event match: it clears
-the hovered views (and the cursor's link) from the inside out, as the
-DOM's `pointerleave` does, so a re-enter enters again.
-
-_Since the 2026-12-04 sync._ Upstream's #3985 moved the motion
-controller's `leave` into `pointer_left` (`input.rs`), which clears the
-same two things from where the mouse was last, and calls it when a
-popup of the window goes too. That `leave` handler is upstream's, from
-the GTK backend's first commit: it is what a real pointer's leaving
-runs. The arm above sits in the legacy match, which the file's own
-comment says a crossing never reaches. It is kept for now: see
-_Considered, not patched_.
+_Fixed 2026-12-24._ `anchor_lies_across` gave `window_of` the anchor's
+node id where it takes a slot key: both are `u32`, so nothing said so.
+The fault dates from 2026-12-05 (f9e6add0f), and it is a tooltip that
+shows it: a platform-placed overlay anchored to the button's view. A
+pointer resting on a strip button long enough for one ends the engine
+at `invalid key` (`window_of`: `core/windows.rs` on the v0.11.0 line,
+`core/mod.rs` on the 0.8 line), and the bar answers no word after it.
+The packaged bar (mdrv-bar 0.1.4) stops the same way; on the merged
+line it was met as a click on the keyboard button that did nothing. The
+key is looked up from the id, and an anchor whose node is gone lies in
+no window: the platform's place is taken, as for any other overlay. The
+core test
+`a_platform_placed_overlay_anchored_to_a_view_of_its_window_takes_the_
+platform_s_place` makes ids and keys part ways first, and failed with
+the bar's panic before the fix.
 
 ### linux: hover the view a pointer enters (b29796f45, 2026-12-03)
 
@@ -518,6 +529,28 @@ Android does not fire `onPanMove` yet: only the Linux platform does.
 
 ## Retired patches
 
+### linux: clear the hover on the pointer's leaving (79e238bcc, 2026-12-03; retired 2026-12-24)
+
+_Why._ The Wayland leave event never reached the hover bookkeeping, so
+the views recorded as hovered stayed hovered: moving the pointer back
+over the same view heard nothing, since the enter diff found nothing
+new — a hover that works once and then never again.
+
+_What it was._ `T::LeaveNotify` had an arm in the event match: it
+cleared the hovered views (and the cursor's link) from the inside out,
+as the DOM's `pointerleave` does, so a re-enter entered again.
+
+_Why it went._ Since #3985 (2026-12-04) upstream's `pointer_left`
+clears the same two things from the motion controller's `leave`, which
+is what a real pointer's leaving runs; the arm sat in the legacy match,
+which a crossing never reaches. Shown before it went (2026-12-24, the
+v0.11.0 line, the merged bar on Hyprland under a virtual pointer
+through `/dev/uinput`), with and without the arm alike: a keyboard key
+washes on enter and clears on leaving for another app's window, on
+moving to the next key and on reaching the strip; a tooltip shows and
+hides; the keyboard's button opens and closes the keyboard. `handle`
+has no other sender of a leave. nsh-platform-linux: 422.
+
 ### cli: lighter dev profiles for the generated workspace (retired 2026-11-24)
 
 `write_workspace_manifest` added `[profile.dev.package."*"] debug = false`.
@@ -626,15 +659,3 @@ Re-create it, and that patch with it, before relying on a compat run.
   sheet carries the rule: it does since v0.11.0, and it is not enough
   (2026-12-24): built without the provider the strip is opaque, as the
   transparency section records. Not taken further.
-- **Retiring `79e238bcc`'s `T::LeaveNotify` arm.** Since #3985
-  (2026-12-04) upstream's `pointer_left` clears the hovered views and
-  the cursor's link when the pointer leaves, which is all the arm does;
-  the parent of `79e238bcc` already did so in the motion controller's
-  `leave`. If a legacy controller never sees a crossing, as the file's
-  comment says, no real pointer reaches the arm. To be shown before it
-  goes: that nothing else sends a leave through `handle` (the test
-  agent under `nsh test --target linux`, a GTK grab). Remove it, run the
-  Linux tests and the bar's device checks (a key washed on enter,
-  cleared on leave), then retire it here. Still open at v0.11.0: the
-  check is the hand's, as a pointer moved by `hyprctl dispatch
-  movecursor` washes no key in any build (2026-12-24).
