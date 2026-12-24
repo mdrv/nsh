@@ -377,6 +377,109 @@ fn an_overlay_follows_its_anchor_into_another_window() {
     );
 }
 
+// An overlay its platform places takes the platform's place when its
+// anchor is a view of the overlay's own window. The anchor's window is
+// read by the anchor's key: read by its id, as it once was, it named
+// another view or none, and a bar's keyboard button opened nothing while
+// its engine stopped at the click.
+#[test]
+fn a_platform_placed_overlay_anchored_to_a_view_of_its_window_takes_the_platform_s_place() {
+    use crate::{
+        element::{desktop::open_window, element_ref, overlay},
+        overlay::{Align, Placement},
+    };
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::MacOs,
+        ..Default::default()
+    });
+    c.mount_root(&Root::of::<Empty>());
+    let _ = c.commit().expect("commit");
+    c.set_snap_to_window_margin(px(0.0));
+    // Views that come and go first: an id is never used again while a key
+    // is, so from here on the two do not name the same slot.
+    let crowd = {
+        let _entered = c.components.runtime.enter();
+        let crowd = signal(true);
+        open_window(
+            window()
+                .id("other")
+                .default_size(Size::new(px(400.0), px(800.0)))
+                .content(move || {
+                    view().w(px(400.0)).h(px(800.0)).child(when(
+                        move || crowd.get(),
+                        move || view().children((0..40).map(|_| view().w(px(1.0)).h(px(1.0)))),
+                    ))
+                }),
+        )
+        .expect("opens on a desktop");
+        crowd
+    };
+    let _ = c.commit().expect("commit");
+    {
+        let _entered = c.components.runtime.enter();
+        crowd.set(false);
+        // A strip 400 wide and 36 tall with a button 60 × 16 at (340, 10),
+        // and a popup of its own beside it.
+        let button = element_ref();
+        open_window(
+            window()
+                .id("bar")
+                .default_size(Size::new(px(400.0), px(36.0)))
+                .content(move || {
+                    view()
+                        .w(px(400.0))
+                        .h(px(36.0))
+                        .pl(px(340.0))
+                        .pt(px(10.0))
+                        .child(view().w(px(60.0)).h(px(16.0)).element_ref(&button))
+                        .child(
+                            overlay()
+                                .anchor(&button)
+                                .placement(Placement::Top)
+                                .align(Align::End)
+                                .offset(px(6.0))
+                                .child(view().w(px(120.0)).h(px(40.0))),
+                        )
+                }),
+        )
+        .expect("opens on a desktop");
+    }
+    let batch = c.commit().expect("commit");
+    let (bar_root, overlay) = (c.window_ids["bar"].0, c.nodes[c.overlays[0] as usize].id);
+    let computed = frame_of(&batch, overlay).expect("the overlay is laid out");
+    // Its platform places its overlays: where only it knows the screen. The
+    // core now asks for the view's top side as if nothing were in the way.
+    c.set_root_overlay_room(bar_root, Some(Size::new(px(400.0), px(36.0))));
+    let asked = rect(280.0, -36.0, 120.0, 40.0);
+    assert_ne!(computed, asked);
+    let mut shown = computed;
+    for _ in 0..2 {
+        shown = c
+            .commit()
+            .and_then(|batch| frame_of(&batch, overlay))
+            .unwrap_or(shown);
+    }
+    assert_eq!(shown, asked);
+    // The platform slid the popup onto the screen: there it goes. A frame
+    // that did not move is not in a batch, so the last one told stands.
+    let slid = rect(100.0, 2.0, 120.0, 40.0);
+    assert_ne!(computed, slid);
+    c.set_overlay_placed(
+        overlay,
+        point(px(100.0), px(2.0)),
+        Placement::Top,
+        computed.size,
+    );
+    for _ in 0..2 {
+        shown = c
+            .commit()
+            .and_then(|batch| frame_of(&batch, overlay))
+            .unwrap_or(shown);
+    }
+    assert_eq!(shown, slid);
+}
+
 // #1344: attributes a window's own content sets while it first opens
 // reach the window, after the open and over its options.
 #[test]

@@ -1647,21 +1647,23 @@ impl<M: TextEngine> Core<M> {
         self.key(node).ok().map(|k| self.window_of(k))
     }
 
+    /// Whether the overlay's anchor element lies in another window than
+    /// the one that hosts the overlay ([`Self::across_windows`] translated
+    /// it into the host's coordinates). An anchor whose node is gone
+    /// lies in none: the platform's place is then taken, as for any other
+    /// overlay.
+    fn anchor_lies_across(&self, host: NodeId, anchor: OverlayAnchor) -> bool {
+        match anchor {
+            OverlayAnchor::Node(id) => self.key(id).is_ok_and(|k| self.window_of(k) != host),
+            _ => false,
+        }
+    }
+
     /// An anchor in another window, moved to where that window lies beside
     /// the overlay's: by the two corners on the screen as the platform
     /// reports them ([`super::Core::set_window_origin`]). The same window,
     /// or one the platform cannot place, leaves the box where it is: the
     /// anchor is then taken as in the overlay's own window. `None` when
-    /// Whether the overlay's anchor element lies in another window than
-    /// the one that hosts the overlay ([`Self::across_windows`] translated
-    /// it into the host's coordinates).
-    fn anchor_lies_across(&self, host: NodeId, anchor: OverlayAnchor) -> bool {
-        match anchor {
-            OverlayAnchor::Node(id) => self.window_of(id) != host,
-            _ => false,
-        }
-    }
-
     /// the overlay's own window has not reported where it lies yet: where
     /// the anchor really is is unknowable, and a placement made now would
     /// stand where the window happens to start — nothing is placed this
