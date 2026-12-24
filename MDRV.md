@@ -21,8 +21,9 @@ Path deps for local development (the fork's own apps do this today):
 Nothing is published to crates.io. An app names the revision it builds
 in an `nsh.rev` file, which its CI checks out of this repository beside
 the app (`mdrv-nsh-shell`, `mdrv-timer`); locally the checkout sits
-beside the app and is path-depended on. Cut a tag when a patch set
-stabilizes: `mdrv-1` (2026-12-08) is the first.
+beside the app and is path-depended on. The fork cuts no tags of its
+own (2026-12-24): an app's `nsh.rev` names a commit and needs none;
+`mdrv-1` (2026-12-08) was dropped for that.
 
 Upstream's crates are on crates.io under the same names, so an `nsh`
 built from this tree is only the fork's for a Rust app when the CLI sees
