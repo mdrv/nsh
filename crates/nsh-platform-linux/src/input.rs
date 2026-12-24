@@ -933,15 +933,6 @@ fn dispatch(surface: &Rc<Surface>, event: &gdk::Event, hit: Option<Hit>) -> glib
                 }
             }
         }
-        // The pointer left the window: what it hovered hears so (inside
-        // out, as the DOM's pointerleave does) and the hover state
-        // clears, so re-entering at the same point enters again. A
-        // window that opens under the pointer takes it without a motion
-        // here, and only a cleared state lets the next hover happen.
-        T::LeaveNotify => {
-            set_hovered(surface, Vec::new(), x, y);
-            hover_link(surface, None, x, y);
-        }
         T::MotionNotify => {
             let pending = surface.input.window_press.borrow_mut().take();
             if let Some(press) = pending {
