@@ -35,6 +35,89 @@ the apps above: they path-depend, whatever builds them.
 
 ## Sync history
 
+**2026-12-27: merged upstream v0.11.1 (the release tag, 1 commit).**
+The target is the tag itself (`9b9260cd8`, "release: Prepare version
+0.11.1 (#8134)": one squash commit on `upstream/release/0.11` whose
+parent is v0.11.0, "204 of the 464 changes cherry-picked, plus the
+version bump", no public API added or removed, not on upstream's main).
+Merged on `sync-v0.11.1` (a worktree under `target/`) on a Windows
+machine this time, then fast-forwarded into `main`; `windows` rebuilt on
+it (a merge of its old tip `53273439c` and the new `main`, with the tree
+of `main`). 540 files, three conflicts:
+
+- `Cargo.toml`: the fork's `gtk4-layer-shell = "0.8"`, and upstream's
+  new `pango` with `v1_44`.
+- Linux `system.rs`: upstream's sheet moved to `STYLE_PRIORITY`
+  (`USER + 1`) and its first rule narrowed to the window element, the
+  descendant selectors having gone into the menus sheet (#7524,
+  upstream's own fix of the white base); `install()` is `pub(crate)`.
+  Kept, in order: the fork's `TRANSPARENT_CSS` above upstream's block,
+  upstream's one `add_provider` call, the fork's debug line and its
+  provider at `APPLICATION + 1`, now under upstream's sheet. The fork's
+  two longhand lines in `CSS`'s first rule are superseded by #7524, and
+  its three cascade-comment lines were reworded for the new order (the
+  transparency section says what is left to check).
+- `docs/dev/windows.md`: upstream's Input and Text inputs rows, the
+  fork's `windowDrag` clause carried into the Input row.
+
+Every other patch is where it was: of the fork's 2,536 added lines in
+48 files, the five above are the only ones gone. Upstream's v0.11.1
+touched three files the fork's Linux hunks live in (`image.rs`,
+`input.rs`, `window.rs`), none in the fork's functions; read, as
+nothing here compiles them.
+
+Textually clean and wrong, caught by the first Windows check: two
+`unsafe` blocks nested in upstream's outer one in `chrome.rs`'s
+`press_moved` (`unused_unsafe`, edition 2024), on the fork's line since
+the grab cursors and unseen by the Linux rounds' cross-target check.
+Dropped.
+
+Caught by a window, 2026-12-28: a `desktop`-level window opened above
+every other app's. `shell::sync` sends it to `HWND_BOTTOM` before
+`show_as_it_is` shows it, and the showing's activation raises it; a
+click on it and `focus()` did the same, and nothing put it back.
+Upstream's `desktopIcon` takes the same path, and its doc said so
+("later activation can raise the window"). `shell::keep_floor`, from
+the window procedure's `WM_WINDOWPOSCHANGING` arm, sets
+`hwndInsertAfter` back to `HWND_BOTTOM` for a change that would raise a
+window of those levels. A test shows three windows off-screen (a hidden
+window's place follows no raise: a probe saw `HWND_TOP` do nothing to
+one) and raises them as activation does; without the fix it fails at
+"Desktop stays under a raise". In the fork-check app (`examples/_fork-check`, untracked; its windows off-screen, so the desktop stays the user's), launched the way it was before the fix: the `desktop` window opened at the bottom of the z-order, under every other app's window, in four runs (before: above them), and stayed there while a normal window took `HWND_BOTTOM` under it. A raise from the probe is refused by Windows (a background process cannot bring a window above the foreground one, checked with a second form), so the raises are the unit test's. The tray's colored icon was not read: it sits in the overflow, whose chevron exposes no UI Automation pattern and was not clicked with the user at the machine, and `NIM_GETICON` from another process gave nothing; `svg_declares_color` has a test now.
+
+Caught by that test: `svg_declares_color` tried three digits after six
+had parsed, so a gray's first digits (`#808080` → `88`, `00`, `88`) read
+as a short color and a gray SVG kept its gray instead of taking the
+theme's color. Six digits are one color now, three only when six did not
+parse.
+
+Verified, Windows MSVC (stable 1.100.1): `cargo check --workspace
+--all-targets`; `cargo clippy --workspace --all-targets` (manifest
+warnings only, upstream's off-target crates); the Windows clippy line
+with `nsh-extra` (no warnings); `cargo build -p nsh-cli` and
+`-p nsh-windows-host`; `cargo +nightly fmt --all --check`; `cargo test
+--workspace --no-fail-fast` before the fixes: 12,119 passed, 9
+failed, none the fork's. Five in `nsh-platform-windows` (`text::grown`,
+`keyboard`) and one in `nsh-js` pass serially; two in `nsh-core` are
+upstream tests new in v0.11.1 that fail on Windows paths
+(`file:///unused.png` has no drive for `file_url_path`;
+`daemon/main.mjs` keeps its slash against a canonical path);
+`only_a_new_workspace_starts_from_the_app_lock` is the known one.
+After the fixes: the Windows test line serially
+(`-- --test-threads=1`) passes, nsh-platform-windows 1,069 (11 ignored),
+nsh-windows-host 3, the Windows clippy line and fmt clean;
+`nsh test examples/counter/App.tsx --trace`
+at 50 ops, 50 mount items, 15 nodes.
+
+Not run: everything not Windows. No Linux here (no WSL): the fork's
+Linux hunks were read against upstream's changes, not compiled, and the
+layer shell, the transparency, `onPanMove` and the stale picture wait
+for a Hyprland run (the fork's CI workflow lacks
+`libgtk4-layer-shell-dev` too). The Apple and Android targets, wasm32
+(not installed), the GPUI workspace's tests (its clippy with
+`nsh-platform-gpui/dev` passed on stable, one manifest warning), the jank
+benchmark and the apps' gates.
+
 **2026-12-24: merged upstream v0.11.0 (the release tag, 1,897 commits).**
 The target is the tag itself (`02c8f4fba`, 122 commits behind upstream's
 main that day), so the fork's version and `Native.java` sit at a
@@ -417,6 +500,16 @@ at every sampled point, the wallpaper gone (the menus style sheet is
 attached after it at that priority); built with it, the pixels are the
 packaged bar's.
 
+Checked again at v0.11.1 (2026-12-27, read on Windows, no pixels): the
+merge kept the second provider, now under upstream's sheet, which moved
+to `USER + 1` with its rule narrowed to the window element. The
+descendant selectors went into the menus sheet (#7524), upstream's own
+fix of the white base, which covers a transparent window's root and
+leaves the user's theme alone (`a_user_theme_leaves_a_transparent_window_clear`);
+the fork's two longhand lines in upstream's rule are superseded by it.
+Whether the provider is still needed is the same pixel check as above,
+on Hyprland, not yet made.
+
 ### core + linux: `WindowExclusiveZone::Ignore` (2026-12-02)
 
 _Why._ A layer window with `exclusive_zone: none` maps to layer shell's
@@ -477,7 +570,12 @@ open/close cycles without an error. Through `nsh run`, an `overlay` window
 view. Two surfaces that both reserve room and meet in a corner leave it to
 whichever mapped last, and a surface that reserves nothing is placed in
 the room the others left. The other platforms compile `desktop` as their
-desktop-icon level and were not built here.
+desktop-icon level and were not built here. Windows, 2026-12-28: that
+level was the bottom of the z-order only until the window's first
+activation, and a `desktop` window opened above every other app's;
+`shell::keep_floor` keeps it through raises now (the sync entry of
+2026-12-27 has it). The GPUI crate's Windows arm maps the level the
+same way and is not patched; macOS has a real level band.
 
 _Not yet._ An output leaving while a window is on it. The compositor then
 closes the layer surface, and `gtk4-layer-shell` 1.3 forwards that as a
@@ -579,8 +677,13 @@ merge-base is the diff from it to the fork's tip, and every non-blank
 line of that must still be in the merged tree (2026-12-04: 1,425 lines
 in 37 files, none missing; 2026-12-24: 1,957 lines in 46 files, 30 gone,
 each one re-homed, renumbered, re-wrapped by rustfmt or reworded in a
-merge; the script is in the vault,
-`/x/m/v270/nsh/71-syncing-the-fork.md`). A file upstream splits needs the
+merge; 2026-12-27: 2,536 lines in 48 files, 5 gone, all in one file:
+two superseded by upstream's own fix, three reworded in the merge).
+The script is `survive.py`, out of tree: `/g/_ext/nsh-sync/` (on Linux;
+the 2026-12-24 run's copy was in the vault,
+`/x/m/v270/nsh/71-syncing-the-fork.md`) and `C:\g\_ext\nsh-sync\` (on
+Windows, with the Win32 probe scripts under `windows\`). A file upstream
+splits needs the
 check told where its lines went (`tests.rs=…/tests/rust_windows.rs`), or
 it counts them lost. A grep for a patch's symbol is
 not that check: a wrong path, or a symbol upstream uses too, reads as
@@ -659,4 +762,7 @@ Re-create it, and that patch with it, before relying on a compat run.
 - **Retiring the second transparency provider** once upstream's style
   sheet carries the rule: it does since v0.11.0, and it is not enough
   (2026-12-24): built without the provider the strip is opaque, as the
-  transparency section records. Not taken further.
+  transparency section records. At v0.11.1 upstream moved the
+  descendants' rules into the menus sheet (#7524), which may be what the
+  provider was making up for: a bar built without it, on Hyprland,
+  decides. Not taken further.
