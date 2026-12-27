@@ -1025,14 +1025,10 @@ pub(crate) fn load_menu_icon(
 pub(crate) fn svg_declares_color(bytes: &[u8]) -> bool {
     let text = std::str::from_utf8(bytes).unwrap_or("");
     for (at, _) in text.match_indices('#') {
-        for len in [6, 3] {
-            let Some(hex) = text.get(at + 1..at + 1 + len) else {
-                continue;
-            };
-            let Ok(value) = u32::from_str_radix(hex, 16) else {
-                continue;
-            };
-            let (r, g, b) = if len == 6 {
+        let color = |len: usize| {
+            let hex = text.get(at + 1..at + 1 + len)?;
+            let value = u32::from_str_radix(hex, 16).ok()?;
+            Some(if len == 6 {
                 (value >> 16 & 0xff, value >> 8 & 0xff, value & 0xff)
             } else {
                 (
@@ -1040,10 +1036,15 @@ pub(crate) fn svg_declares_color(bytes: &[u8]) -> bool {
                     (value >> 4 & 0xf) * 17,
                     (value & 0xf) * 17,
                 )
-            };
-            if r != g || g != b {
-                return true;
-            }
+            })
+        };
+        // Six digits are one color; three are tried only when six did not
+        // parse, so a gray's first digits are not read as a short color.
+        let Some((r, g, b)) = color(6).or_else(|| color(3)) else {
+            continue;
+        };
+        if r != g || g != b {
+            return true;
         }
     }
     false
@@ -2587,6 +2588,22 @@ mod tests {
     use nsh_core::image::loader::{Location, resolve};
 
     use super::*;
+
+    /// A colored SVG keeps its colors in the tray, a mask-style one is a
+    /// template painted in the theme's color; the test app's icon is the
+    /// first case.
+    #[test]
+    fn an_svg_declares_color_by_its_hex_colors() {
+        let red = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="7" fill="#e5484d"/><path d="M5 8l2 2 4-4" stroke="#fff" stroke-width="1.5" fill="none"/></svg>"##;
+        let mask = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M3 3h10v10H3z"/></svg>"##;
+        let gray = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path fill="#808080" d="M3 3h10v10H3z"/></svg>"##;
+        let short = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path fill="#f00" d="M3 3h10v10H3z"/></svg>"##;
+        assert!(svg_declares_color(red));
+        assert!(svg_declares_color(short));
+        assert!(!svg_declares_color(mask));
+        assert!(!svg_declares_color(gray));
+        assert!(!svg_declares_color(b"no color here: #zzzzzz #12"));
+    }
 
     #[test]
     fn deferred_source_change_and_placeholder_epoch_races() {
