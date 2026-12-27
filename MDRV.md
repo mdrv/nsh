@@ -109,6 +109,16 @@ nsh-windows-host 3, the Windows clippy line and fmt clean;
 `nsh test examples/counter/App.tsx --trace`
 at 50 ops, 50 mount items, 15 nodes.
 
+The GUI of `mdrv-ds`, the one consumer on a moving branch (its
+`[patch.crates-io]` names `branch = "main"`, its lock holds
+`e9bcf8a3f`, the 0.8.0 line), was checked out of its checkout: with
+that `Cargo.toml` and no lock, cargo now resolves its six nsh crates to
+crates.io's 0.8.1, upstream without the patches; with the requirements
+at `"0.11.1"` and the patches on this tree's paths, `cargo check
+--all-targets` passes (ten warnings, one of nsh: `set_clipboard_text`
+returns an `Answer`). Not run. Its report:
+`C:\g\_ext\nsh-sync\reports\2026-12-28-nsh-fork-0.11.1-for-mdrv-ds.md`.
+
 Not run: everything not Windows. No Linux here (no WSL): the fork's
 Linux hunks were read against upstream's changes, not compiled, and the
 layer shell, the transparency, `onPanMove` and the stale picture wait
@@ -746,6 +756,13 @@ Re-create it, and that patch with it, before relying on a compat run.
   overlay anchor and the hover patches are for. Pins `nsh.rev`.
 - `mdrv-timer` (`/g/mdrv-timer`) — a full-screen countdown timer on the
   desktop module (tray, sound, window modes). Pins `nsh.rev`.
+- `mdrv-ds` (`C:\g\mdrv-ds`; the GUI crate `crates/windows/gui` is its
+  own workspace) — the tray dashboard and the pad's launcher as a
+  standalone Rust app: the overlay grant for a root without a declaration,
+  `screenAnchor: "all"` on the launcher, the tray. Its `[patch.crates-io]`
+  names `branch = "main"`, not a revision, and its lock holds
+  `e9bcf8a3f` (the 0.8.0 line): the move to the 0.11 line is its own
+  migration (a check of it is in the 2026-12-27 entry).
 - `nsh-bench-gpui-host` (`/g/_ext/nsh-bench-gpui-host`) — the benchmark's
   GPUI host.
 - `mdrv-oq` (`/g/mdrv-oq`) — a Git dependency on `mdrv-oq/tray-api`, a
