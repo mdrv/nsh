@@ -704,9 +704,13 @@ a lost patch.
 `main` is the fork's working line and the repo's default branch (since
 2026-12-08, when `linux+android` was merged into it and retired): it
 carries the patches and every Linux/Android fix, synced to upstream at a
-release tag. `windows` sits on the same base with the Windows-only picks
-(rebuilt on `main`, force-pushed when refreshed). Push to `origin` only
-when work has soaked. Sync with upstream in a worktree, so the checkout
+release tag. `windows` was retired on 2026-12-28 like `linux+android`
+before it: every Windows-only pick had landed on `main` (the grab
+cursors, the colored tray icon, the desktop floor), its tree was
+identical to `main`'s, and its only own commits were cherry-picks of
+`main`'s own — a name without content. The fork works on `main` only.
+Push to `origin` only when work has soaked. Sync with upstream in a
+worktree, so the checkout
 the apps path-depend on stays on the line until the checks pass:
 
     git fetch upstream --tags
