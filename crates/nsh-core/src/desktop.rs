@@ -306,8 +306,8 @@ pub enum WindowLevel {
     /// Above the Dock and the taskbar (an overlay, a launcher).
     #[prop(rename = "aboveDock")]
     AboveDock,
-    /// macOS's desktop icon level; on Windows, moves to the bottom of
-    /// the current z-order (later activation can raise the window).
+    /// macOS's desktop icon level; on Windows, the bottom of the z-order,
+    /// where the window stays when it is activated.
     #[prop(rename = "desktopIcon")]
     DesktopIcon,
     /// Above other apps' popup menus on macOS. Topmost on Windows.

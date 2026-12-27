@@ -2254,6 +2254,7 @@ fn window_api(
             // SAFETY: `lparam` is the system's proposed WINDOWPOS for this window.
             let pos = unsafe { &mut *(lparam.0 as *mut WINDOWPOS) };
             crate::chrome::fit_maximized_frame(hwnd, pos);
+            crate::shell::keep_floor(shell, pos);
             None
         }
         WM_SIZING => {

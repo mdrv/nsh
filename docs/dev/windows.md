@@ -764,9 +764,12 @@ place that visible frame: the window's rectangle is it grown by the margins.
 `SetWindowPos` without changing activation or z-order. Dimensions include the
 non-client area that shows; points are scaled by the surface's current DPI.
 Changes are immediate. The `level` attribute uses `HWND_TOPMOST`, `HWND_NOTOPMOST` or `HWND_BOTTOM`;
-the last moves to the bottom of the current z-order, and later activation can
-raise the window. The top-level guard keeps these commands out of embedded child
-windows. The `taskbar` attribute (and `AppOptions::skip_taskbar`) calls
+the last moves to the bottom of the current z-order and keeps it there: the
+window's showing activates it, as do a click on it and `focus()`, and
+`WM_WINDOWPOSCHANGING` (`shell::keep_floor`) sets `hwndInsertAfter` back to
+`HWND_BOTTOM` for a change that would raise it. The top-level guard keeps
+these commands out of embedded child windows. The `taskbar` attribute
+(and `AppOptions::skip_taskbar`) calls
 `ITaskbarList::DeleteTab` / `AddTab`; the taskbar adds a tab again whenever a
 window is shown, so the choice is kept in the window's `Shell` and applied again
 whenever the window is shown.

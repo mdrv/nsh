@@ -903,6 +903,17 @@ fn set_level(hwnd: HWND, level: WindowLevel) {
     }
 }
 
+/// `WM_WINDOWPOSCHANGING` of a window of the desktop's levels: the change
+/// `pos` proposes keeps it at the bottom. Showing the window activates it,
+/// as do a click on it and `focus()`, and activating a window brings it to
+/// the top of the z-order; the level's place is taken in the change itself,
+/// so the window never shows above another.
+pub(crate) fn keep_floor(shell: &Shell, pos: &mut WINDOWPOS) {
+    if level_order(shell.attrs().level) == HWND_BOTTOM && !pos.flags.contains(SWP_NOZORDER) {
+        pos.hwndInsertAfter = HWND_BOTTOM;
+    }
+}
+
 /// Shows the window's taskbar button, or takes it away. The taskbar
 /// forgets a deleted tab when the window is shown again (or Explorer
 /// restarts): [`shown`] deletes it again.
@@ -1344,6 +1355,93 @@ mod tests {
         }
         // SAFETY: the test's own window, destroyed once.
         let _ = unsafe { DestroyWindow(hwnd) };
+    }
+
+    /// A window of the desktop's levels stays under the other windows when
+    /// something raises it: its showing activates it, and so do a click on
+    /// it and `focus()`. The windows show off-screen as tool windows: a
+    /// hidden window's place does not follow raises.
+    #[test]
+    fn a_window_of_the_desktop_levels_stays_under_a_raise() {
+        let surface = Surface::new(Default::default());
+        let over = crate::window::create(&surface, "NSH over", (320, 240), None, false).unwrap();
+        let wall = crate::window::create(&surface, "NSH floor", (320, 240), None, false).unwrap();
+        let plain = crate::window::create(&surface, "NSH plain", (320, 240), None, false).unwrap();
+        // SAFETY: plain calls on the test's own windows; off-screen tool
+        // windows make no taskbar button and take no activation.
+        unsafe {
+            for hwnd in [over, wall, plain] {
+                SetWindowLongPtrW(
+                    hwnd,
+                    GWL_EXSTYLE,
+                    (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 | WS_EX_TOOLWINDOW.0) as isize,
+                );
+                SetWindowPos(
+                    hwnd,
+                    None,
+                    -4000,
+                    -4000,
+                    320,
+                    240,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+                .unwrap();
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+        // Whether `below` is under `above` in the z-order.
+        let under = |above: HWND, below: HWND| {
+            let mut next = above;
+            // SAFETY: plain queries on the test's own windows.
+            while let Ok(hwnd) = unsafe { GetWindow(next, GW_HWNDNEXT) } {
+                if hwnd == below {
+                    return true;
+                }
+                if hwnd.is_invalid() {
+                    break;
+                }
+                next = hwnd;
+            }
+            false
+        };
+        // The z-order change an activation makes, without activating.
+        let place = |hwnd: HWND, after: HWND| {
+            // SAFETY: plain calls on the test's own, hidden windows.
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    Some(after),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                )
+            }
+            .unwrap();
+        };
+        for level in [WindowLevel::Desktop, WindowLevel::DesktopIcon] {
+            let mut diff = WindowAttributes::default();
+            diff.level = Some(level);
+            apply(&surface, wall, &diff);
+            assert!(under(over, wall), "{level:?} is under a normal window");
+            place(wall, HWND_TOP);
+            assert!(under(over, wall), "{level:?} stays under a raise");
+            diff.level = Some(WindowLevel::Normal);
+            apply(&surface, wall, &diff);
+            place(wall, HWND_TOP);
+            assert!(under(wall, over), "normal after {level:?} rises again");
+            place(wall, HWND_BOTTOM);
+        }
+        // The probe sees the raise of an ordinary window.
+        place(plain, HWND_BOTTOM);
+        assert!(under(over, plain) && under(wall, plain));
+        place(plain, HWND_TOP);
+        assert!(under(plain, over) && under(plain, wall));
+        // SAFETY: the test's own windows.
+        for hwnd in [over, wall, plain] {
+            let _ = unsafe { DestroyWindow(hwnd) };
+        }
     }
 
     #[test]
