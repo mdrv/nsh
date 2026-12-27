@@ -2115,7 +2115,8 @@ pub(crate) fn press_moved(surface: &Surface, hwnd: HWND, lparam: LPARAM) -> bool
     // When the window is not maximized, moving it by the pointer's offset
     // from the press before `SC_MOVE` starts keeps the grabbed point under
     // the cursor (`SC_MOVE` anchors at the message's cursor position).
-    // SAFETY: plain calls on this window.
+    // SAFETY: plain calls on this window and its class; the class cursor
+    // the swap below saves is put back before the block ends.
     unsafe {
         let _ = ReleaseCapture();
         if movable {
@@ -2137,23 +2138,18 @@ pub(crate) fn press_moved(surface: &Surface, hwnd: HWND, lparam: LPARAM) -> bool
             }
             // The move loop paints the class cursor on every mouse move:
             // the fist while it drags, the old one back when it ends.
-            // SAFETY: plain calls on this window's class; the saved
-            // cursor is put back before returning.
-            let old = unsafe {
-                SetClassLongPtrW(
-                    hwnd,
-                    GCLP_HCURSOR,
-                    crate::input::grab_cursor(false).0 as isize,
-                )
-            };
+            let old = SetClassLongPtrW(
+                hwnd,
+                GCLP_HCURSOR,
+                crate::input::grab_cursor(false).0 as isize,
+            );
             let _ = SendMessageW(
                 hwnd,
                 WM_SYSCOMMAND,
                 Some(WPARAM((SC_MOVE | HTCAPTION) as usize)),
                 Some(press.screen),
             );
-            // SAFETY: restores the class cursor saved above.
-            unsafe { SetClassLongPtrW(hwnd, GCLP_HCURSOR, old as isize) };
+            let _ = SetClassLongPtrW(hwnd, GCLP_HCURSOR, old as isize);
         }
     }
     // The move loop has ended by now (its `WM_EXITSIZEMOVE` said so), or
