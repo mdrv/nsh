@@ -68,9 +68,13 @@ rebased), 22 are the fork's files:
   transparency rule (the window element and its descendants) at
   `STYLE_PRIORITY`, above the menus sheet at `APPLICATION`, and the
   merge dropped the fork's separate provider—restored again in
-  `16189dbf6`, because the 2026-12-24 record (upstream's rule alone,
-  opaque strip on Hyprland) stands until the pixel check passes
-  without it; see Considered.
+  `16189dbf6` as a safety net, then retired in `6d256e6ee` when the
+  Hyprland pixel check passed on the 0.12 line (2026-12-31): a bar
+  built from `00aa367f8`, without the provider, measured the same
+  strip alpha (~0.72, per-channel stdev ratios against the wallpaper
+  gradient) as the provider build—pixel-identical, gaps and all. The
+  2026-12-24 opaque result came from the pre-0.12 line, where the rule
+  was not yet upstream's. See Considered.
 - The rest of the 22 took upstream's evolved side where the fork had
   nothing to say (`image.rs` twice, `macos/window.rs`, and the docs
   and website desktop pages, whose fork lines - the `desktop` level
@@ -108,7 +112,8 @@ items, 15 nodes.
 Not run from this locked session: the fork-check windowed checks
 (desktop floor, `windowDrag` cursors, tray icon - no visible
 desktop), and nothing Linux/macOS/Android/wasm compiles here. The
-Hyprland transparency pixel check is still owed.
+Hyprland transparency pixel check was still owed at that point—paid
+the same day on the Linux box (the Linux `system.rs` line above).
 
 `mdrv-ds` moved the same day: requirements `"0.12.0"` and the patch
 `rev = "00aa367f8"` in the workspace root and in the kit (whose own
@@ -267,8 +272,9 @@ cross-window overlay section has it). After the merge too,
 `79e238bcc`'s arm was retired (_Retired patches_).
 
 What moved under the patches: upstream's own style sheet now carries the
-transparency rule's text, and the second provider is still needed (the
-transparency section has the pixels). A CLI that is not a checkout's
+transparency rule's text, and the second provider stayed until the
+Hyprland pixel check passed without it—2026-12-31, retired in
+`6d256e6ee` (the transparency section has the pixels). A CLI that is not a checkout's
 build takes nsh's crates from crates.io (see "Consuming the fork").
 
 The bar and the launcher built from the merged tree ran in the packaged
@@ -559,6 +565,13 @@ target is the shared `base` binary:
     cargo test -p nsh-base --features emoji-picker --test base a_pick
 
 ### linux: transparency (2026-12-02)
+
+_Retired 2026-12-31 (`6d256e6ee`)._ The 0.12 sync brought upstream's own
+transparency rule at `STYLE_PRIORITY`, and the Hyprland pixel check
+passed without the provider: a bar built from `00aa367f8` measured the
+same strip alpha (~0.72, per-channel stdev ratios against the wallpaper
+gradient) as the provider build. What follows is the record of the
+patch while it lived.
 
 _Why._ A layer-shell window marked `transparent` launched opaque: GTK
 painted a solid white base under its whole surface, so the compositor
