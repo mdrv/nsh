@@ -110,6 +110,15 @@ const WATCHER_DEFER: Duration = Duration::from_millis(200);
 /// Fades of overlays, in milliseconds.
 const FADE_IN: f64 = 150.0;
 const FADE_OUT: f64 = 120.0;
+/// Strips every background the theme or the menus style sheet would paint
+/// under a [`crate::window`] marked transparent; see [`install`].
+const TRANSPARENT_CSS: &str = "
+window.nsh-transparent,
+window.nsh-transparent .nsh-light, window.nsh-transparent .nsh-dark {
+  background-color: transparent;
+  background-image: none;
+}
+";
 
 /// The priority of the style sheets NSH draws its own widgets with: over the
 /// user's `~/.config/gtk-4.0/gtk.css`, where many GTK themes are installed.
@@ -408,6 +417,20 @@ pub(crate) fn install() {
     let provider = gtk::CssProvider::new();
     provider.load_from_string(CSS);
     gtk::style_context_add_provider_for_display(&display, &provider, STYLE_PRIORITY);
+    log::debug!("the system's style sheet is installed");
+    // The menus style sheet paints its root's background (`white` in the
+    // light scheme) onto every widget carrying the scheme's root class, and
+    // of two sheets of one priority GTK takes the one added last, however
+    // specific the other's selectors are: the rules therefore ride one
+    // priority above that sheet, and below [`CSS`], whose own rule covers
+    // the window element at [`STYLE_PRIORITY`].
+    let transparent = gtk::CssProvider::new();
+    transparent.load_from_string(TRANSPARENT_CSS);
+    gtk::style_context_add_provider_for_display(
+        &display,
+        &transparent,
+        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+    );
     let menus = gtk::CssProvider::new();
     menus.load_from_string(&crate::menu_style::css(&Default::default()));
     gtk::style_context_add_provider_for_display(
