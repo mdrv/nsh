@@ -969,14 +969,28 @@ pub(crate) fn interpolate_stops(
         let Some(&next) = stops.get(i + 1) else {
             break;
         };
+        let rem = crate::geometry::REM_SIZE;
         let place = match (stop.position, next.position) {
             (Some(DefiniteLength::Fraction(a)), Some(DefiniteLength::Fraction(b))) if b.0 > a.0 => {
                 Some((a.0, b.0, true))
             }
             (Some(DefiniteLength::Absolute(a)), Some(DefiniteLength::Absolute(b))) => {
-                let rem = crate::geometry::REM_SIZE;
                 let (a, b) = (a.to_points(rem).0, b.to_points(rem).0);
                 (b > a).then_some((a, b, false))
+            }
+            // `stop_position` normalizes `0` / `0px` to `Fraction(0.0)`, which
+            // is also `0px` when paired with an absolute length stop.
+            (Some(DefiniteLength::Fraction(a)), Some(DefiniteLength::Absolute(b)))
+                if a.0 == 0.0 =>
+            {
+                let b = b.to_points(rem).0;
+                (b > 0.0).then_some((0.0, b, false))
+            }
+            (Some(DefiniteLength::Absolute(a)), Some(DefiniteLength::Fraction(b)))
+                if b.0 == 0.0 =>
+            {
+                let a = a.to_points(rem).0;
+                (0.0 > a).then_some((a, 0.0, false))
             }
             _ => None,
         };
@@ -1128,6 +1142,28 @@ fn stop_position(s: &str, conic: bool) -> Option<DefiniteLength> {
     }
 }
 
+/// Whether a word can only be a length or a percentage, told by its first
+/// byte: a gradient's first argument is most often a color.
+fn starts_number(s: &str) -> bool {
+    matches!(s.as_bytes().first(), Some(b'0'..=b'9' | b'.' | b'+' | b'-'))
+}
+
+/// Explicit radii of a radial gradient: one length for a circle, two
+/// lengths or percentages for an ellipse.
+fn radial_radii(x: &str, y: Option<&str>) -> Option<GradientSize> {
+    let radius = |s: &str| {
+        length_or_percent(s).filter(|r| r.to_points(px(1.0).into(), REM_SIZE) >= Points::ZERO)
+    };
+    let (x, y) = match y {
+        Some(y) => (radius(x)?, radius(y)?),
+        None => {
+            let r = px(length(x).filter(|&r| r >= 0.0)?).into();
+            (r, r)
+        }
+    };
+    Some(GradientSize::Radii { x, y })
+}
+
 /// Reads a gradient's geometry argument (without its interpolation
 /// method) into `kind`; false when the argument is a color stop or invalid.
 fn configure(kind: &mut GradientKind, arg: &str) -> bool {
@@ -1172,7 +1208,11 @@ fn configure(kind: &mut GradientKind, arg: &str) -> bool {
         }
         GradientKind::Radial { circle, size, x, y } => {
             let (mut next_circle, mut next_size, mut next_pos) = (None, None, None);
-            for (i, &word) in w.iter().enumerate() {
+            // What explicit radii say of the shape: a circle for one length.
+            let mut radii_circle = None;
+            let mut i = 0;
+            while let Some(&word) = w.get(i) {
+                i += 1;
                 match word {
                     "circle" if next_circle.is_none() => next_circle = Some(true),
                     "ellipse" if next_circle.is_none() => next_circle = Some(false),
@@ -1189,14 +1229,29 @@ fn configure(kind: &mut GradientKind, arg: &str) -> bool {
                         next_size = Some(GradientSize::FarthestCorner);
                     }
                     "at" => {
-                        let Some(pos) = position(&w[i + 1..]) else {
+                        let Some(pos) = position(&w[i..]) else {
                             return false;
                         };
                         next_pos = Some(pos);
                         break;
                     }
+                    _ if next_size.is_none() && starts_number(word) => {
+                        let second = w.get(i).copied().filter(|s| starts_number(s));
+                        next_size = radial_radii(word, second);
+                        if next_size.is_none() {
+                            return false;
+                        }
+                        radii_circle = Some(second.is_none());
+                        i += usize::from(second.is_some());
+                    }
                     _ => return false,
                 }
+            }
+            if let Some(c) = radii_circle {
+                if next_circle == Some(!c) {
+                    return false;
+                }
+                next_circle = Some(c);
             }
             if let Some(c) = next_circle {
                 *circle = c;
@@ -2294,6 +2349,85 @@ mod tests {
     }
 
     #[test]
+    fn gradient_interpolates_between_zero_and_absolute_length_stops() {
+        let mid_oklab = color("color-mix(in oklab, red, blue)").unwrap();
+
+        // `0px` (normalized to `Fraction(0.0)`) paired with a positive length stop.
+        let g = gradient("linear-gradient(in oklab, red 0px, blue 100px)").unwrap();
+        assert!(
+            g.stops.len() > 2,
+            "expected oklab samples, got {:?}",
+            g.stops
+        );
+        let half = g
+            .stops
+            .iter()
+            .find(|s| s.position == Some(DefiniteLength::from(px(50.0))))
+            .expect("midpoint at 50px");
+        assert_eq!(half.color, mid_oklab);
+
+        // Negative length stop paired with `0px`.
+        let g = gradient("linear-gradient(in oklab, red -50px, blue 0px)").unwrap();
+        assert!(
+            g.stops.len() > 2,
+            "expected oklab samples, got {:?}",
+            g.stops
+        );
+        let half = g
+            .stops
+            .iter()
+            .find(|s| s.position == Some(DefiniteLength::from(px(-25.0))))
+            .expect("midpoint at -25px");
+        assert_eq!(half.color, mid_oklab);
+
+        // Decreasing pair (`0px` then `-20px`) must not emit out-of-order samples.
+        let g = gradient("linear-gradient(in oklab, red 0px, blue -20px)").unwrap();
+        assert_eq!(g.stops.len(), 2);
+
+        // Non-zero fraction paired with an absolute length still cannot be resolved statically.
+        let g = gradient("linear-gradient(in oklab, red 50%, blue 100px)").unwrap();
+        assert_eq!(g.stops.len(), 2);
+    }
+
+    #[test]
+    fn radial_gradient_radii() {
+        use crate::geometry::size;
+
+        let bounds = size(px(200.0), px(100.0));
+        for shape in ["circle 50px", "50px circle", "50px"] {
+            let g = gradient(&format!("radial-gradient({shape}, red, blue)")).unwrap();
+            assert!(matches!(g.kind, GradientKind::Radial { circle: true, .. }));
+            assert_eq!(g.line_length(bounds), px(50.0));
+        }
+        let g = gradient("radial-gradient(66% 76% at 25% 75%, red, blue)").unwrap();
+        let GradientKind::Radial {
+            circle,
+            size: extent,
+            x,
+            y,
+        } = g.kind
+        else {
+            panic!();
+        };
+        assert!(!circle);
+        assert_eq!(point(x, y), point(percentage(0.25), percentage(0.75)));
+        assert_eq!(
+            extent.radii(circle, point(x, y), bounds),
+            size(px(132.0), px(76.0))
+        );
+
+        let g = gradient("repeating-radial-gradient(25% 2rem ellipse, red 10px, blue)").unwrap();
+        assert!(g.repeating);
+        assert_eq!(g.line_length(bounds), px(50.0));
+        assert_eq!(g.resolved_stops(bounds)[0].1, percentage(0.2));
+        assert_eq!(g.line_length(size(px(400.0), px(100.0))), px(100.0));
+
+        let g = gradient("radial-gradient(ellipse 0 12px, red, blue 10px)").unwrap();
+        assert_eq!(g.line_length(bounds), Points::ZERO);
+        assert!(g.resolved_stops(bounds)[1].1.0.is_finite());
+    }
+
+    #[test]
     fn rejects_invalid_gradient_geometry_tokens() {
         for bad in [
             // Linear: empty, duplicate, contradictory, trailing, or unknown tokens.
@@ -2310,9 +2444,19 @@ mod tests {
             "linear-gradient(0 garbage, red, blue)",
             "linear-gradient(45deg garbage in oklab, red, blue)",
             "linear-gradient(to top bottom in oklch, red, blue)",
-            // Radial: trailing, unsupported lengths, duplicate shape/size, empty/bad `at`.
+            // Radial: trailing, invalid radii, duplicate shape/size, empty/bad `at`.
             "radial-gradient(circle garbage, red, blue)",
-            "radial-gradient(circle 50px, red, blue)",
+            "radial-gradient(circle 50%, red, blue)",
+            "radial-gradient(50%, red, blue)",
+            "radial-gradient(ellipse 50px, red, blue)",
+            "radial-gradient(circle 10px 20px, red, blue)",
+            "radial-gradient(10px 20px circle, red, blue)",
+            "radial-gradient(10px ellipse 20px, red, blue)",
+            "radial-gradient(10px 20px 30px, red, blue)",
+            "radial-gradient(-10px, red, blue)",
+            "radial-gradient(-10% 20px, red, blue)",
+            "radial-gradient(30% -20px, red, blue)",
+            "radial-gradient(closest-side 20px, red, blue)",
             "radial-gradient(circle ellipse, red, blue)",
             "radial-gradient(circle circle, red, blue)",
             "radial-gradient(closest-side farthest-corner, red, blue)",

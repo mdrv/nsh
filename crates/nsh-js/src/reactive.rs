@@ -11,16 +11,19 @@
 //! Lifetimes: a signal lives as long as its JS object (the object's GC mark
 //! reports the value, so cycles through it are collected); memos and
 //! effects belong to the owner they were made under and are disposed with
-//! it; a memo's object keeps reading its last value after that. Nothing
-//! here holds a Rust reference across a call into JS (which may re-enter)
-//! or across freeing a JS value (which may finalize a signal or memo object,
-//! whose finalizer updates the graph): the graph is reached through the
-//! context's opaque pointer, every access is short, and values leave their
-//! node before they are freed.
+//! it; a memo's object keeps reading its last value after that. A memo a hot
+//! update parked ([`crate::hot::park_on_rerun`]) lives as long as its object,
+//! as a signal does. Nothing here holds a Rust reference across a call into
+//! JS (which may re-enter) or across freeing a JS value (which may finalize a
+//! signal or memo object, whose finalizer updates the graph): the graph is
+//! reached through the context's opaque pointer, every access is short, and
+//! values leave their node before they are freed.
 
 use std::{
+    cell::Cell,
     ffi::{CStr, c_int, c_void},
     ptr,
+    rc::Rc,
 };
 
 #[cfg(test)]
@@ -365,7 +368,7 @@ fn keep_error(cx: *mut JsContext, exception: JsValue) {
 /// its budget, or its engine closing). `catch` never sees one, so an error
 /// boundary does not either: its fallback would run in the call being
 /// stopped, and show an app that closes as one that crashed.
-fn is_interrupt(exception: JsValue) -> bool {
+pub(crate) fn is_interrupt(exception: JsValue) -> bool {
     // SAFETY: a flag check of a live value.
     unsafe { qjs::JS_IsUncatchableError(exception) }
 }
@@ -657,7 +660,7 @@ unsafe extern "C" fn gc_mark(rt: *mut qjs::JSRuntime, obj: JsValue, mark: qjs::J
     // a cycle through the object would free it under the graph.
     if g.live(id, generation, GENERATION_MASK) && g.held_by_handle(id) {
         unsafe { qjs::JS_MarkValue(rt, *g.value(id), mark) };
-        if let Some(f) = g.custom_equals(id) {
+        for f in [g.custom_equals(id), g.func(id)].into_iter().flatten() {
             unsafe { qjs::JS_MarkValue(rt, *f, mark) };
         }
     }
@@ -693,23 +696,26 @@ pub(crate) fn arg(argc: c_int, argv: *mut JsValue, i: usize) -> JsValue {
     }
 }
 
-/// `equals` of an options object.
-fn equals_option(cx: *mut JsContext, options: JsValue) -> Equals<JsValue> {
+/// `equals` of an options object (`Err(())`: a JS exception is pending).
+fn equals_option(cx: *mut JsContext, options: JsValue) -> Result<Equals<JsValue>, ()> {
     // SAFETY: reading a property of a live value.
     unsafe {
         if !qjs::JS_IsObject(options) {
-            return Equals::Default;
+            return Ok(Equals::Default);
         }
         let e = qjs::JS_GetPropertyStr(cx, options, c"equals".as_ptr());
+        if qjs::JS_IsException(e) {
+            return Err(());
+        }
         if qjs::JS_IsFunction(cx, e) {
-            Equals::Custom(e)
+            Ok(Equals::Custom(e))
         } else {
             let never = qjs::JS_IsBool(e) && !qjs::JS_VALUE_GET_BOOL(e);
             qjs::JS_FreeValue(cx, e);
             if never {
-                Equals::Never
+                Ok(Equals::Never)
             } else {
-                Equals::Default
+                Ok(Equals::Default)
             }
         }
     }
@@ -719,10 +725,10 @@ pub(crate) type Native =
     unsafe extern "C" fn(*mut JsContext, JsValue, c_int, *mut JsValue) -> JsValue;
 
 /// A new signal node holding `value` (borrowed), with `options`' equality.
-fn new_signal_node(cx: *mut JsContext, value: JsValue, options: JsValue) -> u32 {
+fn new_signal_node(cx: *mut JsContext, value: JsValue, options: JsValue) -> Result<u32, ()> {
+    let equals = equals_option(cx, options)?;
     let value = unsafe { qjs::JS_DupValue(cx, value) };
-    let equals = equals_option(cx, options);
-    unsafe { graph(cx) }.signal(value, equals)
+    Ok(unsafe { graph(cx) }.signal(value, equals))
 }
 
 /// `createSignal(value, options)`: `[read, write]`.
@@ -733,7 +739,9 @@ unsafe extern "C" fn create_signal(
     argc: c_int,
     argv: *mut JsValue,
 ) -> JsValue {
-    let id = new_signal_node(cx, arg(argc, argv, 0), arg(argc, argv, 1));
+    let Ok(id) = new_signal_node(cx, arg(argc, argv, 0), arg(argc, argv, 1)) else {
+        return qjs::JS_EXCEPTION;
+    };
     let classes = unsafe { graph(cx) }.data.classes;
     let mut pair = [
         object(cx, classes.signal, id),
@@ -749,16 +757,19 @@ unsafe extern "C" fn create_memo(
     argc: c_int,
     argv: *mut JsValue,
 ) -> JsValue {
+    let Ok(equals) = equals_option(cx, arg(argc, argv, 2)) else {
+        return qjs::JS_EXCEPTION;
+    };
     let (func, value) = unsafe {
         (
             qjs::JS_DupValue(cx, arg(argc, argv, 0)),
             qjs::JS_DupValue(cx, arg(argc, argv, 1)),
         )
     };
-    let equals = equals_option(cx, arg(argc, argv, 2));
     let id = r::memo(Js::new(cx), func, value, equals, true);
     let class = unsafe { graph(cx) }.data.classes.memo;
     let obj = object(cx, class, id);
+    park_on_rerun(cx, obj, None);
     finish(cx, obj)
 }
 
@@ -1223,7 +1234,9 @@ pub(crate) unsafe extern "C" fn signal(
     argc: c_int,
     argv: *mut JsValue,
 ) -> JsValue {
-    let id = new_signal_node(cx, arg(argc, argv, 0), arg(argc, argv, 1));
+    let Ok(id) = new_signal_node(cx, arg(argc, argv, 0), arg(argc, argv, 1)) else {
+        return qjs::JS_EXCEPTION;
+    };
     let class = unsafe { graph(cx) }.data.classes.signal;
     object(cx, class, id)
 }
@@ -1453,21 +1466,61 @@ pub(crate) unsafe extern "C" fn effect(
     unsafe {
         let run = qjs::JS_NewCFunctionData(cx, Some(effect_run), 0, 0, 1, data.as_mut_ptr());
         let mut args = [run];
-        let r = if has_owner(cx) || !crate::hot::running(cx) {
-            create_user_effect(cx, UNDEFINED, 1, args.as_mut_ptr())
-        } else {
-            // Made by a module's top-level code, with no owner: it would
-            // outlive the module's next hot run. A root of its own goes
-            // when the module runs again.
+        let r = if at_top_level(cx) {
+            // It would outlive the module's next hot run. A root of its own
+            // goes when the module runs again.
             let (root, r) = with_root(cx, || {
                 create_user_effect(cx, UNDEFINED, 1, args.as_mut_ptr())
             });
             undo_on_rerun(cx, root);
             r
+        } else {
+            create_user_effect(cx, UNDEFINED, 1, args.as_mut_ptr())
         };
         qjs::JS_FreeValue(cx, run);
         r
     }
+}
+
+/// Whether a module's top-level code runs now, in a development bundle:
+/// what it makes has no owner to go with.
+pub(crate) fn at_top_level(cx: *mut JsContext) -> bool {
+    !has_owner(cx) && crate::hot::running(cx)
+}
+
+/// Memo object `memo` (borrowed) was just made: at a module's top level, it
+/// is parked once the module ran again and nothing follows it
+/// ([`crate::hot::park_on_rerun`]), and root `loads` disposed.
+pub(crate) fn park_on_rerun(cx: *mut JsContext, memo: JsValue, loads: Option<Rc<Cell<u32>>>) {
+    if !at_top_level(cx) {
+        return;
+    }
+    // SAFETY: short borrows.
+    let class = unsafe { graph(cx) }.data.classes.memo;
+    if let Some(id) = unsafe { node_of(cx, memo, class) } {
+        let generation = unsafe { graph(cx) }.generation(id);
+        let memo = crate::hot::Memo {
+            id,
+            generation,
+            loads,
+        };
+        crate::hot::park_on_rerun(cx, memo);
+    }
+}
+
+/// Parks `memo` if nothing follows it ([`r::park`]); whether it did.
+pub(crate) fn park(cx: *mut JsContext, memo: &crate::hot::Memo) -> bool {
+    let parked = is_live(cx, memo) && r::park(Js::new(cx), memo.id);
+    if parked && let Some(root) = &memo.loads {
+        dispose_owner(cx, root.get());
+    }
+    parked
+}
+
+/// Whether `memo` still names its node.
+pub(crate) fn is_live(cx: *mut JsContext, memo: &crate::hot::Memo) -> bool {
+    // SAFETY: a short borrow.
+    unsafe { graph(cx) }.live(memo.id, memo.generation, u32::MAX)
 }
 
 /// Disposes root `root` when the module running now runs again.
@@ -1612,9 +1665,14 @@ fn compile_linked_signal(cx: *mut JsContext) -> JsValue {
 /// Makes a render effect running `func` (owned) under the current owner,
 /// runs it, and returns the value of that first run (owned).
 pub(crate) fn render_effect(cx: *mut JsContext, func: JsValue) -> JsValue {
-    let id = r::effect(Js::new(cx), Kind::Effect, func, UNDEFINED);
+    let id = render_effect_node(cx, func);
     // SAFETY: a dup of the node's value (a disposed node holds undefined).
     unsafe { qjs::JS_DupValue(cx, *graph(cx).value(id)) }
+}
+
+/// [`render_effect`], returning its node.
+pub(crate) fn render_effect_node(cx: *mut JsContext, func: JsValue) -> u32 {
+    r::effect(Js::new(cx), Kind::Effect, func, UNDEFINED)
 }
 
 /// Makes a user effect (`createEffect`) running `func` (owned) under the
@@ -1711,6 +1769,12 @@ pub(crate) fn finish_listener(cx: *mut JsContext) -> bool {
 /// Runs `f` with no listener (untracked).
 pub(crate) fn untracked_with<R>(cx: *mut JsContext, f: impl FnOnce() -> R) -> R {
     r::untracked(Js::new(cx), f)
+}
+
+/// Runs `f`, a function that gives several props, for one of them
+/// ([`r::shared_reads`]).
+pub(crate) fn shared_reads_with<R>(cx: *mut JsContext, f: impl FnOnce() -> R) -> R {
+    r::shared_reads(Js::new(cx), f)
 }
 
 /// Runs `f` in a new root owner, under the current one (context passes

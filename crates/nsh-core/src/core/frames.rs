@@ -7,7 +7,8 @@ impl<M: TextEngine> Core<M> {
     /// it at `origin`), as [`Core::emit_frames_in`] gives made views
     /// theirs and [`Core::cull_frames_in`] culled ones. With `mirror_rtl`,
     /// a child of a right-to-left horizontal scroll view is mirrored in its
-    /// content.
+    /// content, or in its viewport when the content is shorter and the view
+    /// cannot zoom: that starts at the right too.
     #[inline]
     pub(super) fn frame_geometry(
         &self,
@@ -43,25 +44,54 @@ impl<M: TextEngine> Core<M> {
             l.size.width,
             l.size.height,
         );
-        // Children of a right-to-left horizontal scroll view: mirrored in
-        // its content.
+        let mut mirrored = false;
         if mirror_rtl
             && let Some(parent) = self.nodes.get(self.nodes[key as usize].parent as usize)
             && parent.rtl
             && let Some(ScrollState {
                 horizontal: true,
                 content: Some(content),
+                behavior,
                 ..
             }) = parent.scroll.as_deref()
             && parent.kind == Kind::Scroll
         {
-            frame.origin.x = content.width - frame.origin.x - frame.size.width;
+            // Zoom scales the room beside short content too, which would push
+            // the content out of the view, and `centerContent` adds its own.
+            let width = if behavior.zooms() {
+                content.width
+            } else {
+                content.width.max(parent.frame.size.width)
+            };
+            frame.origin.x = width - frame.origin.x - frame.size.width;
+            mirrored = true;
         }
+        let selection_margins = if self.nodes[key as usize].kind == Kind::Text {
+            let style_margin = self.layout.style(layout).margin;
+            let left = if style_margin.left.is_auto() {
+                Points(round(unrounded.margin.left, ratio.width).max(0.0))
+            } else {
+                Points::ZERO
+            };
+            let right = if style_margin.right.is_auto() {
+                Points(round(unrounded.margin.right, ratio.width).max(0.0))
+            } else {
+                Points::ZERO
+            };
+            if mirrored {
+                (right, left)
+            } else {
+                (left, right)
+            }
+        } else {
+            (Points::ZERO, Points::ZERO)
+        };
         FrameGeometry {
             escaping,
             containing,
             rounded: l,
             frame,
+            selection_margins,
         }
     }
 
@@ -156,6 +186,7 @@ impl<M: TextEngine> Core<M> {
             containing,
             rounded: l,
             mut frame,
+            selection_margins,
         } = self.frame_geometry(key, layout, &unrounded, origin, ratio, !node.decoration);
         let inner = Origin::of(
             taffy::Point {
@@ -232,6 +263,13 @@ impl<M: TextEngine> Core<M> {
                 && cx.content_box != content_box(&l)
             {
                 self.queue_text(key);
+            }
+            if self.nodes[key as usize].rare().selection_margins != selection_margins {
+                let node = &mut self.nodes[key as usize];
+                node.rare_mut().selection_margins = selection_margins;
+                let id = node.id;
+                let props = node.mounted_props();
+                self.mount.push(MountItem::ViewProps { id, props });
             }
             self.emit_attached_frames(key, false);
         }
@@ -440,7 +478,11 @@ impl<M: TextEngine> Core<M> {
         if node.frame != frame {
             let resized = node.frame.size != frame.size;
             let has_fractions = node.view_style.transform.has_fractions();
+            let moved = (node.frame.top(), node.frame.bottom()) != (frame.top(), frame.bottom());
             node.frame = frame;
+            if moved {
+                self.selected_texts_changed(key);
+            }
             if has_fractions && resized {
                 self.sync_reclaim_self(key);
             }

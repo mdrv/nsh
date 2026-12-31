@@ -10,8 +10,9 @@
 //! ([`end_batch`]), so views mounted later never cover them.
 //!
 //! The environment follows:
-//! - the color scheme: the app's appearance (`nsh.json` `"appearance"`,
-//!   `setColorScheme`; [`set_appearance`]) when it forces one, else the
+//! - the color scheme, whatever appearance the app forces over it
+//!   (`nsh.json` `"appearance"`, `setColorScheme`; [`set_appearance`]: the
+//!   core resolves it, and [`dark`] does for what this backend draws): the
 //!   XDG desktop portal's `org.freedesktop.appearance color-scheme` (what
 //!   GTK itself follows), live; before it answers, and without a portal,
 //!   GTK's own `gtk-interface-color-scheme` (GTK 4.20+) or
@@ -110,16 +111,6 @@ const WATCHER_DEFER: Duration = Duration::from_millis(200);
 const FADE_IN: f64 = 150.0;
 const FADE_OUT: f64 = 120.0;
 
-/// Strips every background the theme or the menus style sheet would paint
-/// under a [`crate::window`] marked transparent; see [`install`].
-const TRANSPARENT_CSS: &str = "
-window.nsh-transparent,
-window.nsh-transparent .nsh-light, window.nsh-transparent .nsh-dark {
-  background-color: transparent;
-  background-image: none;
-}
-";
-
 /// The priority of the style sheets NSH draws its own widgets with: over the
 /// user's `~/.config/gtk-4.0/gtk.css`, where many GTK themes are installed.
 /// Of two sheets GTK takes the one of the higher priority, however specific
@@ -134,8 +125,29 @@ window.nsh-transparent .nsh-light, window.nsh-transparent .nsh-dark {
 pub(crate) const STYLE_PRIORITY: u32 = gtk::STYLE_PROVIDER_PRIORITY_USER + 1;
 
 const CSS: &str = "
-window.nsh-transparent { background: none; }
-window.nsh-no-shadow, window.nsh-no-shadow.csd { box-shadow: none; }
+/* The app fills a window without a header: libadwaita's window, round at every
+   corner. GTK's own style leaves the lower ones square. */
+window.nsh-bare.csd:not(.nsh-transparent) {
+  border-radius: 12px;
+  box-shadow: 0 1px 3px 3px transparent, 0 2px 8px 2px rgba(0, 0, 0, 0.13), 0 3px 20px 10px rgba(0, 0, 0, 0.09),
+    0 6px 32px 16px rgba(0, 0, 0, 0.04), 0 0 0 1px rgba(0, 0, 0, 0.05);
+}
+window.nsh-bare.csd:not(.nsh-transparent):backdrop {
+  box-shadow: 0 1px 3px 3px rgba(0, 0, 0, 0.09), 0 2px 14px 5px rgba(0, 0, 0, 0.05), 0 4px 28px 12px rgba(0, 0, 0, 0.03),
+    0 6px 32px 16px transparent, 0 0 0 1px rgba(0, 0, 0, 0.05);
+}
+window.nsh-bare.csd.maximized:not(.nsh-transparent), window.nsh-bare.csd.fullscreen:not(.nsh-transparent) {
+  border-radius: 0; box-shadow: none;
+}
+window.nsh-bare.csd.tiled:not(.nsh-transparent), window.nsh-bare.csd.tiled-top:not(.nsh-transparent),
+window.nsh-bare.csd.tiled-left:not(.nsh-transparent), window.nsh-bare.csd.tiled-right:not(.nsh-transparent),
+window.nsh-bare.csd.tiled-bottom:not(.nsh-transparent) {
+  border-radius: 0; box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.05), 0 0 0 32px transparent;
+}
+window.nsh-transparent, window.nsh-transparent .nsh-light, window.nsh-transparent .nsh-dark { background: none; }
+window.nsh-no-shadow, window.nsh-no-shadow.csd, window.nsh-no-shadow.nsh-bare.csd:not(.nsh-transparent) { box-shadow: none; }
+/* A multiline input's factor (`text_input.rs`) is for its text, not its menus. */
+textview > popover { line-height: normal; }
 /* An alert sits over the window undimmed, as a macOS sheet does: its card's
    shadow sets it apart. An action sheet dims what is behind it. */
 .nsh-dialog-backdrop.sheet { background-color: rgba(0, 0, 0, 0.4); }
@@ -396,20 +408,6 @@ pub(crate) fn install() {
     let provider = gtk::CssProvider::new();
     provider.load_from_string(CSS);
     gtk::style_context_add_provider_for_display(&display, &provider, STYLE_PRIORITY);
-    log::debug!("the system's style sheet is installed");
-    // The menus style sheet paints its root's background (`white` in the
-    // light scheme) onto every widget carrying the scheme's root class, and
-    // of two sheets of one priority GTK takes the one added last, however
-    // specific the other's selectors are: the rules therefore ride one
-    // priority above that sheet, and below [`CSS`], whose own rule covers
-    // the window element at [`STYLE_PRIORITY`].
-    let transparent = gtk::CssProvider::new();
-    transparent.load_from_string(TRANSPARENT_CSS);
-    gtk::style_context_add_provider_for_display(
-        &display,
-        &transparent,
-        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
-    );
     let menus = gtk::CssProvider::new();
     menus.load_from_string(&crate::menu_style::css(&Default::default()));
     gtk::style_context_add_provider_for_display(
@@ -429,6 +427,7 @@ pub(crate) fn install() {
     let settings = gtk::Settings::for_display(&display);
     settings.connect_gtk_xft_dpi_notify(|_| system_changed());
     settings.connect_gtk_enable_animations_notify(|_| system_changed());
+    settings.connect_gtk_theme_name_notify(|_| theme_changed());
 }
 
 /// Schedules the asynchronous D-Bus and GSettings live-change watchers once
@@ -517,6 +516,19 @@ fn system_changed() {
     let appearance = appearance();
     for surface in surfaces() {
         update(&surface, appearance);
+    }
+}
+
+/// The GTK theme changed: re-evaluate whether hidden title bar window buttons
+/// use custom theme artwork or should follow the surface foreground.
+fn theme_changed() {
+    for surface in surfaces() {
+        crate::window::schemes_applied(&surface);
+        if let Some((start, end)) = crate::chrome::window_controls(&surface) {
+            let dark = crate::window::main_dark(&surface);
+            crate::window::controls_scheme(&start, dark);
+            crate::window::controls_scheme(&end, dark);
+        }
     }
 }
 
@@ -621,7 +633,12 @@ fn build_environment(surface: &Surface, appearance: Appearance) -> Environment {
     } else {
         ColorScheme::Light
     };
-    env.color_scheme = surface.appearance.get().resolve(system);
+    // The core resolves the appearance the app set over it.
+    env.color_scheme = if surface.appearance_set.get() {
+        system
+    } else {
+        surface.appearance.get().resolve(system)
+    };
     env.accent_color = SYSTEM
         .with(|s| s.borrow().portal_accent.flatten())
         .map(|accent| AdaptiveColor::new(accent, accent));
@@ -670,10 +687,18 @@ fn update(surface: &Surface, appearance: Appearance) {
     }
 }
 
-/// The surface's environment changed (from the system or a test): GTK's
-/// theme and the root's background follow its scheme.
+/// Whether the surface shows in dark: the app's appearance, else the
+/// system's as the engine was last told.
+pub(crate) fn dark(surface: &Surface) -> bool {
+    let system = surface.environment.get().color_scheme;
+    surface.appearance.get().resolve(system) == ColorScheme::Dark
+}
+
+/// The surface's environment or the app's appearance changed (from the
+/// system, the app or a test): GTK's theme and the root's background follow
+/// the scheme shown.
 pub(crate) fn environment_applied(surface: &Surface) {
-    let dark = surface.environment.get().color_scheme == ColorScheme::Dark;
+    let dark = dark(surface);
     let root = &surface.root;
     // The main window's content: a `colorScheme` it fixes, else the app's.
     let (add, remove) = if crate::window::main_dark(surface) {
@@ -1156,7 +1181,7 @@ fn screen_reader(proxy: &gio::DBusProxy) {
 }
 
 /// A command not addressed to a kind of view.
-pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
+pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
     match command {
         Command::Dialog(dialog) => show_dialog(surface, dialog),
         Command::CloseDialog(dialog) => close_dialog(surface, *dialog),
@@ -1167,14 +1192,16 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
         Command::Desktop(command) => crate::chrome::command(surface, command),
         Command::SetClipboard(text) => {
             if let Some(display) = gdk::Display::default() {
-                display.clipboard().set_text(text);
+                display.clipboard().set_text(&crate::text::sanitize_nul(text));
             }
         }
         Command::SetClipboardItem(item) => match &item.html {
             Some(html) => set_clipboard_html(&item.text, html),
             None => {
                 if let Some(display) = gdk::Display::default() {
-                    display.clipboard().set_text(&item.text);
+                    display
+                        .clipboard()
+                        .set_text(&crate::text::sanitize_nul(&item.text));
                 }
             }
         },
@@ -1218,7 +1245,7 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
         Command::MediaSession(command) => {
             surface.control(|c| crate::media_session::command(c, surface, command));
         }
-        Command::Back => crate::navigation::default_back(surface),
+        Command::Back => crate::navigation::default_back(surface, id),
         Command::Tokens(tokens) => {
             set_menu_tokens(tokens);
             surface
@@ -1239,8 +1266,8 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
         | Command::SetStatusBar(_)
         | Command::LayoutAnimation(_)
         | Command::CancelPress
-        // The caret stays where the focus before it put it.
-        | Command::SetSelectionAt(_)
+        // `SetJsResponder` ends them.
+        | Command::EndPresses
         // The app's address: this platform keeps none.
         | Command::SetAppUrl(_)
         | Command::PushAppUrl(_) => {}
@@ -1263,11 +1290,14 @@ fn set_menu_tokens(tokens: &nsh_core::element::Tokens) {
 /// The batch is applied: overlays stay over views mounted on the root.
 pub(crate) fn end_batch(surface: &Surface) {
     let root = &surface.root;
-    let Some(last) = root.last_child() else {
-        return;
-    };
     SYSTEM.with(|s| {
         let s = s.borrow();
+        if s.overlays.is_empty() {
+            return;
+        }
+        let Some(last) = root.last_child() else {
+            return;
+        };
         if s.overlays.iter().any(|o| o.widget == last) {
             return;
         }
@@ -1435,22 +1465,19 @@ impl DialogAnswer {
         });
         // The focus goes back where it was (as desktop dialogs do), not to
         // whatever GTK picks once the focused button goes.
-        match self.previous_focus.upgrade() {
-            Some(previous) if previous.root().is_some() && previous.is_sensitive() => {
-                // A text field would select all its text otherwise.
-                match previous.downcast_ref::<gtk::Text>() {
-                    Some(text) => text.grab_focus_without_selecting(),
-                    None => previous.grab_focus(),
-                };
-            }
-            _ => {
-                if let Some(root) = self.backdrop.root() {
-                    root.set_focus(gtk::Widget::NONE);
-                }
-            }
-        }
+        crate::key_focus::give_back(&self.backdrop, self.previous_focus.upgrade());
         remove_overlay(&self.backdrop);
     }
+}
+
+/// Whether `widget` is in an alert or action sheet, which gives the focus
+/// back as it closes.
+pub(crate) fn in_dialog(widget: &gtk::Widget) -> bool {
+    DIALOGS.with(|dialogs| {
+        dialogs
+            .try_borrow()
+            .is_ok_and(|dialogs| dialogs.iter().any(|d| widget.is_ancestor(&d.backdrop)))
+    })
 }
 
 /// Takes back the dialog [`show_dialog`] showed as `id`
@@ -1486,8 +1513,9 @@ fn dialog_card(sheet: bool) -> gtk::Box {
 
 /// A dialog's title or message.
 fn dialog_label(text: &str, class: &str, sheet: bool) -> gtk::Label {
+    let text = crate::text::sanitize_nul(text);
     let label = gtk::Label::builder()
-        .label(text)
+        .label(text.as_ref())
         .wrap(true)
         .wrap_mode(gtk::pango::WrapMode::WordChar)
         // Wrapped labels ask for their whole text's width otherwise; the
@@ -1570,8 +1598,9 @@ fn show_dialog(surface: &Rc<Surface>, dialog: &AlertDialogRequest) {
     let order: Rc<RefCell<Vec<gtk::Button>>> = Rc::default();
     let make_button = |index: usize| {
         let b = &buttons[index];
+        let text = crate::text::sanitize_nul(&b.text);
         let button = gtk::Button::builder()
-            .label(&b.text)
+            .label(text.as_ref())
             .css_classes(["nsh-dialog-button"])
             .build();
         match b.style {
@@ -1874,9 +1903,10 @@ pub(crate) fn set_clipboard_html(text: &str, html: &str) {
     let Some(display) = gdk::Display::default() else {
         return;
     };
+    let text = crate::text::sanitize_nul(text);
     let providers = [
         gdk::ContentProvider::for_bytes("text/html", &glib::Bytes::from(html.as_bytes())),
-        gdk::ContentProvider::for_value(&glib::Value::from(text)),
+        gdk::ContentProvider::for_value(&glib::Value::from(text.as_ref())),
     ];
     let provider = gdk::ContentProvider::new_union(&providers);
     if let Err(err) = display.clipboard().set_content(Some(&provider)) {
@@ -1891,7 +1921,7 @@ fn set_clipboard_image(uri: &str) {
         log::warn!("Clipboard.writeImage: not a base64 data: URI");
         return;
     };
-    match gdk::Texture::from_bytes(&glib::Bytes::from_owned(bytes)) {
+    match crate::image::stated::texture(&bytes) {
         Ok(texture) => {
             if let Some(display) = gdk::Display::default() {
                 display.clipboard().set_texture(&texture);
@@ -2137,8 +2167,15 @@ fn read_clipboard_files(surface: &Rc<Surface>, id: u32) {
 /// system again). The environment, GTK's theme (hosted widgets, dialogs)
 /// and the root's background follow.
 pub(crate) fn set_appearance(surface: &Rc<Surface>, appearance: nsh_core::platform::Appearance) {
-    if surface.appearance.replace(appearance) != appearance {
+    let first = !surface.appearance_set.replace(true);
+    let changed = surface.appearance.replace(appearance) != appearance;
+    if changed || first {
         update(surface, self::appearance());
+    }
+    if changed {
+        // What the backend draws follows it, though the system's stayed.
+        surface.nav.borrow().refresh_background(surface);
+        environment_applied(surface);
     }
 }
 

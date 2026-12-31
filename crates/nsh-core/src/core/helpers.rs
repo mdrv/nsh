@@ -2,7 +2,6 @@
 
 use super::*;
 
-/// The message for a refused URL.
 /// The URL a web view prop loads at or resolves against, when it is one.
 pub(super) fn web_url(prop: &Prop) -> Option<&str> {
     match prop {
@@ -21,10 +20,34 @@ pub(super) fn web_url(prop: &Prop) -> Option<&str> {
     }
 }
 
+/// Whether `url` is of a scheme an app may serve itself
+/// (`WebView::url_scheme`): none of the web's or the system's.
+pub(super) fn app_scheme(url: &str) -> bool {
+    url.split_once(':')
+        .is_some_and(|(scheme, _)| crate::url_scheme::check_scheme(scheme).is_ok())
+}
+
+/// Whether a web view that serves `schemes` may show the page `url` as one
+/// of the app's own. The core checks what the app opens, whichever of the
+/// schemes it is; the platform keeps the page's own navigations to the
+/// scheme the app opened ([`crate::web_resource::AppPage`]).
+pub(super) fn serves(
+    access: &crate::access::Access,
+    schemes: &[crate::web_resource::WebUrlScheme],
+    url: &str,
+) -> bool {
+    access.allows_webviews() && crate::web_resource::served_scheme(url, schemes).is_some()
+}
+
+/// The message for a refused URL.
 pub(super) fn not_granted(what: &str, uri: &str, capability: &str) -> String {
     let advice = crate::access::grant_advice(uri, capability);
     format!("{what} {uri} is not granted: {advice}")
 }
+
+/// The message for a web view source that is a script and not a page
+/// (`access::is_script_address`).
+pub(super) const SCRIPT_ADDRESS: &str = "a web view loads no `javascript:` address, which runs code in the page it shows: run scripts with `injectJavaScript`";
 
 /// The message for a refused media source, read against `base` as
 /// `Access::media_url` reads it.
@@ -119,6 +142,28 @@ pub(super) fn scaled(mut style: ResolvedTextStyle, multiplier: f32) -> ResolvedT
     style
 }
 
+/// [`scaled`] for a text under a font curve: each span grows by the factor
+/// of its own size, the text's own font by `block`. A span's line height may
+/// be the text's, which grows with the text's font, not with a smaller one
+/// that grows more. Out of line: most text has no curve.
+#[cold]
+#[inline(never)]
+pub(super) fn scale_by_curve(
+    text: &mut AttributedText,
+    paragraph: &Paragraph,
+    scaling: &crate::platform::FontScaling,
+    block: f32,
+) {
+    if let Some(strut) = &mut text.paragraph_strut {
+        *strut = scaled(*strut, block);
+    }
+    for span in &mut text.spans {
+        let own = paragraph.font_multiplier(scaling, span.style.font_size);
+        span.style.font_size *= own;
+        span.style.line_height *= own.min(block);
+    }
+}
+
 pub(super) fn root_style(viewport: Size<Points>) -> taffy::Style {
     let mut style = taffy::Style {
         size: taffy::Size {
@@ -139,12 +184,14 @@ pub(super) fn text_layout_hash(
     options: &crate::TextOptions,
     merge_paint_spans: bool,
 ) -> u64 {
-    use std::hash::{Hash as _, Hasher as _};
+    let base = alignments.layout_hash_for(text, merge_paint_spans);
+    let Some(indent) = options.indent else {
+        return base;
+    };
+    use std::hash::Hasher as _;
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    alignments
-        .layout_hash_for(text, merge_paint_spans)
-        .hash(&mut h);
-    options.indent.map(|indent| indent.0.to_bits()).hash(&mut h);
+    h.write_u64(base);
+    h.write_u32(indent.0.to_bits());
     h.finish()
 }
 
@@ -181,7 +228,7 @@ pub(super) const PRESSES: [EventKind; 4] = [
 ];
 
 /// The events a `disabled` view does not mount ([`Node::mounted_events`]).
-pub(super) const DISABLED_OFF: [EventKind; 9] = [
+pub(super) const DISABLED_OFF: [EventKind; 10] = [
     EventKind::Press,
     EventKind::LongPress,
     EventKind::PressDown,
@@ -189,6 +236,7 @@ pub(super) const DISABLED_OFF: [EventKind; 9] = [
     EventKind::AuxClick,
     EventKind::ContextMenu,
     EventKind::FileDragEnter,
+    EventKind::FileDragOver,
     EventKind::FileDragLeave,
     EventKind::FileDrop,
 ];
@@ -527,6 +575,7 @@ pub(super) fn shown_by(item: &MountItem) -> Shown {
         | M::Animation(_)
         | M::ComponentPropSlots { .. }
         | M::TrackStates { .. }
+        | M::Directions(_)
         | M::InputContent { .. }
         | M::Remove { .. }
         | M::Delete { .. } => Shown::Nothing,
@@ -550,6 +599,7 @@ pub(super) fn shown_by(item: &MountItem) -> Shown {
                 | C::SendInput { .. }
                 | C::SetJsResponder { .. }
                 | C::ClearJsResponder
+                | C::EndPresses
                 | C::Announce { .. }
                 | C::ImageInfo { .. }
                 | C::AccessibilityFocus
@@ -589,10 +639,17 @@ pub(super) struct TextAttachments<'a> {
     pub(super) alignments: crate::AttachmentAlignments,
     /// The empty attachments standing for spans' horizontal padding.
     pub(super) spacers: Vec<u32>,
-    /// The baselines of their own the views holding text stand by
-    /// ([`Core::attachment_baselines`]).
-    pub(super) baselines: &'a [(Key, Points)],
-    /// The first of `baselines` not met yet: they are in the attachments'
-    /// order ([`Core::attachments_of`]).
-    pub(super) next_baseline: usize,
+    /// How those not met yet stand in their line, in the order they are met
+    /// ([`Core::attachments_of`]).
+    pub(super) in_line: std::slice::Iter<'a, InLine>,
+}
+
+/// How an attachment stands in its line ([`Core::attachments_in_line`]).
+pub(super) struct InLine {
+    pub(super) key: Key,
+    /// The view it shows, if it only wraps one
+    /// ([`Core::attachment_content`]).
+    pub(super) content: Option<Key>,
+    /// The baseline of its own it stands by.
+    pub(super) baseline: Option<Points>,
 }

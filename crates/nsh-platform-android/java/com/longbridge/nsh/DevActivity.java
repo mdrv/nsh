@@ -93,7 +93,7 @@ public final class DevActivity extends Activity {
             try {
                 view.runPackage(trust.openPackage(new java.io.File(pkg)));
             } catch (NshPackage.RefusedException e) {
-                view.reportError(e.getMessage());
+                view.reportLoadError(e.getMessage());
             }
             return;
         }
@@ -201,7 +201,7 @@ public final class DevActivity extends Activity {
             // Both bars, as above: the navigation bar's buttons are drawn
             // over the app (edge to edge), so they follow its mode too.
             int light = LegacySystemBars.LIGHT_BARS;
-            LegacySystemBars.setLightBars(activity.getWindow().getDecorView(), dark ? 0 : light, light);
+            LegacySystemBars.setFlags(activity.getWindow().getDecorView(), dark ? 0 : light, light);
         }
     }
 }

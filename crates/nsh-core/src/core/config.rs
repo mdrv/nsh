@@ -5,6 +5,7 @@ use super::*;
 impl<M: TextEngine> Core<M> {
     pub(super) fn with_engine(text_engine: M, viewport: Size<Points>) -> Self {
         let mut layout = LayoutTree::with_capacity(256);
+        layout.set_replaced(LeafContext::is_image);
         let root_layout = layout.new_leaf(root_style(viewport));
         let mut nodes = Slab::with_capacity(256);
         let base_inherited = Rc::new(Inherited::default());
@@ -58,6 +59,7 @@ impl<M: TextEngine> Core<M> {
             default_quit_mode: crate::desktop::QuitMode::Explicit,
             main_window_options: None,
             launch_defaults_applied: false,
+            launch_window: None,
             first_window_size: None,
             keep_main_placement: false,
             main_shown: false,
@@ -82,6 +84,8 @@ impl<M: TextEngine> Core<M> {
             cull_reclaim_order: Vec::new(),
             overlay_scratch: Vec::new(),
             cull_epoch: 0,
+            whole_selection: None,
+            child_orders: Default::default(),
             reclaim_epoch: 0,
             cull_settled: Default::default(),
             cull_settled_epoch: u64::MAX,
@@ -115,6 +119,9 @@ impl<M: TextEngine> Core<M> {
             measure_ran: Vec::new(),
             measure_runs: Vec::new(),
             fitted_pending: Vec::new(),
+            font_sized_pending: Vec::new(),
+            font_sized_readers: 0,
+            directed: false,
             decorated: Vec::new(),
             sticky_changed: false,
             followers: Vec::new(),
@@ -127,7 +134,7 @@ impl<M: TextEngine> Core<M> {
             shaders: Default::default(),
             detached_shader_refusals: Vec::new(),
             web_unchecked: Default::default(),
-            transition_starts: Vec::new(),
+            transition_values: Vec::new(),
             pictured: Default::default(),
             unlinked_from: Vec::new(),
             roots: Vec::new(),
@@ -160,6 +167,8 @@ impl<M: TextEngine> Core<M> {
             z_restacked: false,
             tab_places_stale: false,
             key_ancestry_dirty: false,
+            smooth_windows: false,
+            smooth_stale: false,
             mount_projected: false,
             batches: 0,
             retags: None,
@@ -167,11 +176,15 @@ impl<M: TextEngine> Core<M> {
             commands: Vec::new(),
             focus_back: None,
             focus_origins: Vec::new(),
+            hot_updates: false,
+            hot_focus: None,
             pointer_focus_back: None,
             layout_animation: None,
             scoped_layout: Vec::new(),
             resized: Vec::new(),
             restructured: Vec::new(),
+            put_back: Vec::new(),
+            put_back_keys: Default::default(),
             env_styled: Default::default(),
             parent_cornered: Default::default(),
             env_scratch: Vec::new(),
@@ -188,6 +201,7 @@ impl<M: TextEngine> Core<M> {
             focus_scratch: Vec::new(),
             focus_moved: false,
             blur_held: false,
+            disabled_focus: false,
             blur_told: None,
             focus_within_changed: false,
             modality: None,
@@ -210,7 +224,7 @@ impl<M: TextEngine> Core<M> {
             ch_styled: Vec::new(),
             ch_readers: 0,
             color_changed: Vec::new(),
-            font_scale: 1.0,
+            font_scaling: crate::platform::FontScaling::NONE,
             ui_scale: 1.0,
             ui_scaled: Default::default(),
             default_font: None,
@@ -235,6 +249,12 @@ impl<M: TextEngine> Core<M> {
             overlays: Vec::new(),
             overlay_state: overlay::Overlays::default(),
             drag: drag::DragState::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            videos: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            audio_players: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            temp_session: None,
         }
     }
 
@@ -390,16 +410,19 @@ impl<M: TextEngine> Core<M> {
     /// Sets the user's preferred text size (1.0 is the default): text that
     /// allows font scaling is laid out again.
     pub fn set_font_scale(&mut self, scale: f32) {
-        let scale = if scale.is_finite() && scale > 0.0 {
-            scale
-        } else {
-            1.0
-        };
-        if scale == self.font_scale {
+        self.set_font_scaling(crate::platform::FontScaling::new(scale, None));
+    }
+
+    /// [`Self::set_font_scale`] where text of each size grows by its own
+    /// factor.
+    #[doc(hidden)]
+    pub fn set_font_scaling(&mut self, scaling: crate::platform::FontScaling) {
+        if scaling == self.font_scaling {
             return;
         }
-        self.font_scale = scale;
+        self.font_scaling = scaling;
         self.ch_changed(self.root);
+        self.font_sized_changed(self.root);
         self.relayout_text();
     }
 

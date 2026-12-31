@@ -2310,6 +2310,7 @@
 		"each",
 		"children",
 		"keyExtractor",
+		"estimatedItemSize",
 		"stickyHeaderIndices",
 		"initialScrollIndex",
 		"initialScrollAtEnd",
@@ -2319,6 +2320,8 @@
 		"onRefresh",
 		"onLoadMore",
 		"loadMoreThreshold",
+		"onLoadMoreAtStart",
+		"loadMoreAtStartThreshold",
 		"header",
 		"footer",
 		"empty"
@@ -2329,11 +2332,10 @@
 			"viewabilityConfig",
 			"refreshing",
 			"onRefresh",
-			"onLoadMore"
+			"onLoadMore",
+			"onLoadMoreAtStart"
 		].includes(k)),
 		"ref",
-		"estimatedItemSize",
-		"loadMoreAtStartThreshold",
 		"separator"
 	]);
 	const MAX_SOURCE_LENGTH = 4194304;
@@ -2495,7 +2497,7 @@
 				rt.prop(node, "count", len);
 			});
 			if (!live() || lists.get(id) !== state) return node;
-			const previous = /* @__PURE__ */ new Map();
+			const previous = /* @__PURE__ */ new Map(), bound = /* @__PURE__ */ new Set();
 			reactive.renderEffect(() => {
 				const keys = ["viewport", ...Object.keys(props).filter((k) => k !== "viewport" && !own.has(k))];
 				for (const key of previous.keys()) if (!keys.includes(key)) {
@@ -2503,6 +2505,10 @@
 					previous.delete(key);
 				}
 				for (const key of keys) {
+					if (dom.takesElement(key)) {
+						dom.bindElement(bound, node, key, props);
+						continue;
+					}
 					const value = props[key];
 					if (!previous.has(key) || previous.get(key) !== value) {
 						rt.prop(node, key, value);
@@ -3489,6 +3495,7 @@
 		};
 		const batch = (fn) => call(107, fn);
 		const untracked = (fn) => call(108, fn);
+		const sharedReads = (fn) => call(115, fn);
 		const root = (fn, tracked = false) => call(105, (handle) => fn(() => {
 			if (handle && live()) call(106, handle);
 		}), tracked);
@@ -3630,6 +3637,7 @@
 			Loading
 		};
 		Object.defineProperty(api, "holdLoading", { value: holdLoading });
+		Object.defineProperty(api, "sharedReads", { value: sharedReads });
 		Object.defineProperty(api, "listen", { value: listen });
 		return api;
 	}
@@ -3988,6 +3996,12 @@
 			wake();
 			return result;
 		};
+		const inputs = /* @__PURE__ */ new WeakSet();
+		const element = (tag) => {
+			const node = call(300, [tag]);
+			if (tag === "input") inputs.add(node);
+			return node;
+		};
 		const ref = (target, node, name) => {
 			if (values.signals.has(target)) {
 				target.set(node);
@@ -4001,7 +4015,7 @@
 			if (typeof name === "string") throw new TypeError(`ref={${name}}: binding cannot be assigned and is neither a signal nor a function`);
 			return false;
 		};
-		const prop = (node, name, value) => {
+		const prop = (node, name, value, bound = false) => {
 			if (name === "children") return;
 			const shadowed = platformKeys.get(node);
 			if (shadowed?.has(name)) shadowed.set(name, true);
@@ -4030,12 +4044,17 @@
 				]);
 				return;
 			}
-			if (name === "selectionMenu") return;
+			if (name === "contextMenu") return;
 			if (PLATFORM_PROPS.has(name)) {
 				platformProps(node, name, value);
 				return;
 			}
-			call(303, [
+			call(303, bound && name === "value" ? [
+				node,
+				name,
+				value,
+				true
+			] : [
 				node,
 				name,
 				value
@@ -4122,7 +4141,7 @@
 			]);
 			else insert(parent, child);
 		};
-		const bindProp = (node, name, read) => reactive.renderEffect(() => prop(node, name, read()));
+		const bindProp = (node, name, read) => reactive.renderEffect(() => prop(node, name, read(), true));
 		const template = (desc) => ({ desc });
 		const make = (desc) => {
 			if (typeof desc === "string") return call(301, [desc]);
@@ -4176,13 +4195,12 @@
 				]));
 			});
 		};
-		const given = (source) => {
-			const value = typeof source === "function" ? source() : source;
-			return typeof value === "object" && value !== null ? value : void 0;
-		};
+		const object = (value) => typeof value === "object" && value !== null ? value : void 0;
+		const given = (source) => object(typeof source === "function" ? source() : source);
+		const givenOne = (source) => object(typeof source === "function" ? reactive.sharedReads(source) : source);
 		const sourceOf = (sources, name) => {
 			for (let i = sources.length - 1; i >= 0; i--) {
-				const source = given(sources[i]);
+				const source = givenOne(sources[i]);
 				if (source !== void 0 && name in source) return source;
 			}
 		};
@@ -4191,7 +4209,7 @@
 			const props = new Proxy(assigned, {
 				get: (_, name) => sourceOf(sources, name)?.[name],
 				has: (_, name) => sourceOf(sources, name) !== void 0,
-				ownKeys: () => [...new Set(sources.flatMap((source) => Reflect.ownKeys(given(source) ?? {})))],
+				ownKeys: () => [...new Set(sources.flatMap((source) => Reflect.ownKeys(givenOne(source) ?? {})))],
 				getOwnPropertyDescriptor(_, name) {
 					const source = sourceOf(sources, name);
 					const property = source && Object.getOwnPropertyDescriptor(source, name);
@@ -4210,13 +4228,25 @@
 			});
 			return props;
 		};
+		const bindElement = (bound, node, name, props, read = () => props[name]) => {
+			if (bound.has(name) || !(name in props)) return;
+			bound.add(name);
+			reactive.runWithOwner(owners.get(node), () => bindProp(node, name, read));
+		};
 		const spread = (node, source, skip = {}) => {
 			let keys = [];
+			const bound = /* @__PURE__ */ new Set();
+			const apart = (props, key) => FOLLOWED.has(key) && (typeof source !== "function" || bound.has(key) || Object.getOwnPropertyDescriptor(props, key)?.get !== void 0);
 			reactive.renderEffect(() => {
 				const props = given(source) ?? {};
 				const next = Object.keys(props).filter((key) => !Object.hasOwn(skip, key));
-				for (const key of keys) if (!next.includes(key)) prop(node, key, void 0);
-				for (const key of next) if (key !== "children") prop(node, key, props[key]);
+				for (const key of keys) if (!next.includes(key) && !bound.has(key)) prop(node, key, void 0);
+				for (const key of next) {
+					if (key === "children") continue;
+					if (key === "value" && inputs.has(node)) bindProp(node, key, () => props[key]);
+					else if (apart(props, key)) bindElement(bound, node, key, props, () => given(source)?.[key]);
+					else prop(node, key, props[key]);
+				}
 				keys = next;
 			});
 		};
@@ -4250,8 +4280,10 @@
 					typeof value === "function"
 				]);
 			},
+			takesElement: (name) => FOLLOWED.has(name),
+			bindElement,
 			rt: {
-				element: (tag) => call(300, [tag]),
+				element,
 				text: (value) => call(301, [String(value)]),
 				prop,
 				bindProp,
@@ -4358,10 +4390,15 @@
 			const rt = dom.rt;
 			const node = rt.element("view");
 			rt.prop(node, "component", spec.name);
+			const owner = reactive.getOwner();
+			const previous = /* @__PURE__ */ new Map();
 			const state = {
+				spec,
 				node,
 				props,
-				owner: reactive.getOwner(),
+				owner,
+				sent: previous,
+				followed: /* @__PURE__ */ new Set(),
 				renders: /* @__PURE__ */ new Map(),
 				lazy: reactive.signal(false)
 			};
@@ -4403,7 +4440,7 @@
 				rt.append(node, holder);
 				anchor ??= holder;
 			}
-			const previous = /* @__PURE__ */ new Map();
+			const bound = /* @__PURE__ */ new Set();
 			reactive.renderEffect(() => {
 				let failed;
 				const update = (name, set) => {
@@ -4424,7 +4461,17 @@
 						prop.name,
 						value
 					]));
-					for (const name of spec.hostProps) update(name, (value) => rt.prop(node, name, value));
+					for (const name of spec.hostProps) {
+						if (!dom.takesElement(name)) {
+							update(name, (value) => rt.prop(node, name, value));
+							continue;
+						}
+						try {
+							dom.bindElement(bound, node, name, props);
+						} catch (error) {
+							failed ??= error;
+						}
+					}
 				} finally {
 					invoke(211, []);
 				}
@@ -4464,6 +4511,25 @@
 			},
 			children(id, wanted) {
 				state(id)?.lazy.set(wanted);
+			},
+			typed(id) {
+				const current = state(id);
+				if (!current) return;
+				const { spec, node, props, owner, sent, followed } = current;
+				reactive.runWithOwner(owner, () => {
+					for (const { name, kind } of spec.props) {
+						if (kind !== "value" || followed.has(name) || !["string", "number"].includes(typeof sent.get(name))) continue;
+						followed.add(name);
+						reactive.renderEffect(() => {
+							invoke(318, [
+								spec.id,
+								node,
+								name
+							]);
+							return props[name];
+						});
+					}
+				});
 			},
 			render(id, prop, key, value, spread, inline, func, call) {
 				const current = state(id);
@@ -6249,6 +6315,11 @@
 				setTheme(theme) {
 					write(406, [theme]);
 					tokens.update((value) => value + 1);
+				},
+				setSnapToWindowMargin(points) {
+					if (!Number.isFinite(points) || points < 0) throw new TypeError("setSnapToWindowMargin: expected a number of points, 0 or more");
+					dom.rootProp("snapToWindowMargin", points);
+					wake();
 				}
 			},
 			insets,
@@ -6821,7 +6892,7 @@
 
 //#endregion
 //#region ../nsh-platform-web/web/browser/hot.js
-	function createHot(reactive, report) {
+	function createHot(reactive, report, core) {
 		const factories = /* @__PURE__ */ new Map();
 		const fixed = /* @__PURE__ */ new Set();
 		const waits = /* @__PURE__ */ new Map();
@@ -7048,6 +7119,7 @@
 				start(id, namespaces) {
 					entry = String(id);
 					natives = namespaces ?? {};
+					core?.takeHotUpdates();
 					load(entry);
 					return modules.get(entry).ready ?? void 0;
 				},
@@ -7062,6 +7134,7 @@
 					const order = affected(changed);
 					if (!order) return false;
 					applied = true;
+					core?.hotUpdate();
 					rerun(order, 0, defined)?.catch(report);
 					return true;
 				},
@@ -7293,6 +7366,9 @@
 			displays: () => [],
 			Menu: {
 				setApplicationMenu() {},
+				setDockMenu() {},
+				setMenuBar() {},
+				perform() {},
 				popup: () => Promise.resolve()
 			},
 			Tray: { set() {} },
@@ -7302,6 +7378,12 @@
 				unregisterAll() {}
 			}
 		});
+		const childless = /* @__PURE__ */ new Set([
+			"webview",
+			"video",
+			"screeneffect",
+			"screentransition"
+		]);
 		for (const [name, tag] of Object.entries({
 			View: "view",
 			Text: "text",
@@ -7310,12 +7392,16 @@
 			Image: "image",
 			WebView: "webview",
 			Video: "video",
-			Shader: "shader"
+			Shader: "shader",
+			ShaderEffect: "shadereffect",
+			ShaderTransition: "shadertransition",
+			ScreenEffect: "screeneffect",
+			ScreenTransition: "screentransition"
 		})) {
 			const Component = (props) => {
 				const node = dom.rt.element(tag);
 				dom.rt.spread(node, props);
-				if ("children" in props) dom.rt.insert(node, () => props.children);
+				if ("children" in props && !childless.has(tag)) dom.rt.insert(node, () => props.children);
 				return node;
 			};
 			nsh[name] = Object.assign(Component, nsh[name]);
@@ -7366,6 +7452,14 @@
 		};
 		const mobile = modules.exports.get("nsh/mobile") ?? {};
 		mobile.InputAccessoryView = () => null;
+		mobile.Icon = (props) => {
+			const icon = {};
+			for (const key of ["svg", "symbol"]) {
+				const value = props?.[key];
+				if (typeof value === "string") icon[key] = value;
+			}
+			return icon;
+		};
 		modules.exports.set("nsh/mobile", mobile);
 		const base = modules.exports.get("nsh/base");
 		if (base) base.Input = (props) => {

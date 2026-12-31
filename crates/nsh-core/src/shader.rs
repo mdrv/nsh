@@ -382,6 +382,7 @@ pub struct TransitionShader(NavShaderSpec);
 impl TransitionShader {
     /// Runs `shader`, with no uniforms, for 350 ms.
     pub fn new(shader: Shader) -> Self {
+        link_compiler();
         Self(NavShaderSpec {
             source: shader.source().into(),
             uniforms: ShaderUniforms::default(),
@@ -428,6 +429,18 @@ pub const USE_MARKER: &str = "note_use";
 #[inline(never)]
 pub(crate) fn note_use() {
     std::hint::black_box(note_use as fn());
+}
+
+/// Gives this WebAssembly module its compiler ([`set_compile`]) before the
+/// core compiles a source for Rust code: a transition's own, or the default
+/// cross-fade. The page loads a Rust app's shader gate only once it is sent
+/// a layer, and these have none until their source compiles, so the
+/// compiler cannot come with the gate. A no-op elsewhere.
+pub(crate) fn link_compiler() {
+    // `black_box`: as in the gate, or LTO calls the compiler directly
+    // wherever a source compiles and links naga into every web runtime.
+    #[cfg(all(target_arch = "wasm32", feature = "shader"))]
+    set_compile(std::hint::black_box(Shader::compile as Compile));
 }
 
 /// The transitions' default program: a cross-fade from `sample_from` to
@@ -629,12 +642,32 @@ crate::pooled_thread_local! {
 }
 
 /// Sets the compiler of this WebAssembly module's shader sources: the web
-/// runtime's gate for shaders sets it, so naga is linked only into the
-/// runtimes of apps that use shaders. The native backends always have
-/// [`Shader::compile`].
+/// runtime's gate for shaders sets it, and so do the constructors that compile
+/// a source themselves, so naga is linked only into the runtimes of apps that
+/// use shaders. The native backends always have [`Shader::compile`].
 #[cfg(target_arch = "wasm32")]
 pub fn set_compile(compile: Compile) {
     COMPILE.with(|c| c.set(Some(compile)));
+}
+
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    feature = "shader",
+    feature = "shader-gate"
+))]
+static NATIVE_COMPILE: std::sync::OnceLock<Compile> = std::sync::OnceLock::new();
+
+/// Installs the native shader compiler for Link Kit builds (`shader-gate`),
+/// keeping `naga` behind the `nsh_feature_shader` gate so apps without shaders
+/// dead-strip the compiler at link time.
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    feature = "shader",
+    feature = "shader-gate"
+))]
+#[doc(hidden)]
+pub fn install_compile(compile: Compile) {
+    let _ = NATIVE_COMPILE.set(compile);
 }
 
 /// Compiles `source` with this module's compiler, if it has one.
@@ -650,7 +683,23 @@ pub(crate) fn compile_source(source: &str) -> Result<Shader, ShaderError> {
             )),
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(
+        not(target_arch = "wasm32"),
+        feature = "shader",
+        feature = "shader-gate"
+    ))]
+    {
+        match NATIVE_COMPILE.get() {
+            Some(compile) => compile(source),
+            None => Err(ShaderError::new(
+                "this build has no shader compiler (the NSH platform crate's feature `shader` is off)",
+            )),
+        }
+    }
+    #[cfg(all(
+        not(target_arch = "wasm32"),
+        not(all(feature = "shader", feature = "shader-gate"))
+    ))]
     Shader::compile(source)
 }
 

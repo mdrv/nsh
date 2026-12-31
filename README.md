@@ -9,6 +9,11 @@
 > a far better time with
 > [Longbridge's NSH](https://github.com/longbridge/nsh) ([nsh.dev](https://nsh.dev)).
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://nsh.dev/versions/main/brand/nsh-banner-dark.png">
+  <img width="1200" alt="Native Shell: Build once, native everywhere" src="https://nsh.dev/versions/main/brand/nsh-banner-light.png">
+</picture>
+
 ## What's in the fork
 
 See [MDRV.md](MDRV.md) for the full log. Highlights:

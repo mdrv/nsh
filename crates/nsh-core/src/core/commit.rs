@@ -6,7 +6,12 @@ impl<M: TextEngine> Core<M> {
     /// Finishes a turn: rebuilds text, runs layout, updates lists and
     /// returns the mount items, or `None` when nothing changed.
     pub fn commit(&mut self) -> Option<MountBatch> {
+        self.components.committing = true;
+        if !self.components.slots_waiting.is_empty() {
+            self.settle_slots();
+        }
         let batch = self.commit_items();
+        self.components.committing = false;
         // The hosts the children left have rendered: an entry left (a host
         // that made no element for the child) must not spare a later one.
         self.components.left_each.clear();
@@ -69,9 +74,13 @@ impl<M: TextEngine> Core<M> {
         self.measure_runs.clear();
         for _ in 0..MAX_VIRTUAL_ROUNDS {
             let watched = self.sync_watches();
+            // Stopping, texts have no height, and more rounds would only make
+            // the rows that seem to fit.
+            //
             // A built-in bar asked for while this round rendered (the app
             // set its theme) is made in this batch too.
-            settled = !self.bind_virtual_lists()
+            settled = self.text_engine.stopping()
+                || !self.bind_virtual_lists()
                 && !std::mem::take(&mut self.extent_changed)
                 && !watched
                 && !std::mem::take(&mut self.cull_made)
@@ -98,6 +107,10 @@ impl<M: TextEngine> Core<M> {
         if !self.outer_asked.is_empty() {
             self.send_outer_scrolls();
         }
+        // Once the rounds made the views of a hot update.
+        if self.hot_focus.is_some() && self.keep_hot_focus() {
+            self.commit_round(&mut commit_anchors);
+        }
         // What mounted in the rounds listens already.
         let quit = self.sync_quit_requests();
         self.lap(Phase::Lists);
@@ -114,6 +127,9 @@ impl<M: TextEngine> Core<M> {
                 self.flush_dirty();
             }
         }
+        // Before the shared elements pair: an old view that fades out on its
+        // way from such a cell does so with an animation of its own.
+        self.drop_left_rows();
         // The shared elements pair once the commit is laid out: the copies
         // of their content laid out at their other ends take the states
         // equal texts shared in its rounds.
@@ -130,13 +146,13 @@ impl<M: TextEngine> Core<M> {
             self.send_zoom_sources();
         }
         self.ready_focused();
+        if std::mem::take(&mut self.disabled_focus) {
+            self.blur_disabled_input();
+        }
         self.split_scoped_frames();
         self.mark_shader_inputs();
-        if !self.transition_starts.is_empty() {
-            // Before the changes they are about: the platform pictures what
-            // showed before them.
-            let starts = std::mem::take(&mut self.transition_starts);
-            self.mount.splice(0..0, starts);
+        if !self.transition_values.is_empty() {
+            self.start_transitions();
         }
         if std::mem::take(&mut self.tab_places_stale)
             && !self.overlay_state.shown_overlays.is_empty()
@@ -304,6 +320,9 @@ impl<M: TextEngine> Core<M> {
         // Platforms animate the frames, insertions and removals that follow
         // in the batch; ops may already have queued some.
         self.sync_env();
+        if !self.font_sized_pending.is_empty() {
+            self.sync_font_sized_canvases();
+        }
         if let Some(animation) = self.layout_animation.take() {
             self.note_list_motion(animation);
             self.mount.insert(0, MountItem::LayoutAnimation(animation));
@@ -316,7 +335,15 @@ impl<M: TextEngine> Core<M> {
         if !self.relators.is_empty() {
             self.sync_relations();
         }
+        if std::mem::take(&mut self.smooth_stale) {
+            self.sync_smooth_wheel();
+        }
         self.flush_dirty();
+        // The views of a text's attachments are put back as it is flushed.
+        if std::mem::take(&mut self.smooth_stale) {
+            self.sync_smooth_wheel();
+            self.flush_dirty();
+        }
         self.lap(Phase::Flush);
         let relayout = self.needs_layout;
         if relayout {
@@ -349,6 +376,14 @@ impl<M: TextEngine> Core<M> {
             self.layout_cells();
             for key in relaid {
                 self.emit_frames(key);
+                // The walk stops at the boundary, whose parent may not have
+                // been laid out again. The boundary's own area, if it
+                // changed, is the last item the walk mounts.
+                if let Some(MountItem::Overflow { id, .. }) = self.mount.last()
+                    && *id == self.nodes[key as usize].id
+                {
+                    self.queue_parent_overflow(key);
+                }
             }
             if !commit_anchors.is_empty() {
                 self.keep_resize_anchors(commit_anchors);
@@ -487,16 +522,13 @@ impl<M: TextEngine> Core<M> {
                 .position(|&(to, _)| to == id)
                 .map(|i| self.focus_origins.swap_remove(i).1);
             let from = from.and_then(|from| self.key(from).ok());
-            let moved_out = |to: NodeId| {
-                self.key(to)
-                    .is_ok_and(|key| from.is_none_or(|from| !self.is_ancestor(from, key)))
+            let takes = |key: Key| {
+                from.is_none_or(|from| !self.is_ancestor(from, key)) && !self.refuses_focus(key)
             };
+            let moved_out = |to: NodeId| self.key(to).is_ok_and(takes);
             let window = self.key(id).ok().map(|key| self.window_of(key));
-            let appears = |key: Key| {
-                from.is_none_or(|from| !self.is_ancestor(from, key))
-                    && self.takes_focus_now(key)
-                    && window == Some(self.window_of(key))
-            };
+            let appears =
+                |key: Key| takes(key) && self.shows_now(key) && window == Some(self.window_of(key));
             let moved = self.commands.iter().any(|(to, c)| {
                 matches!(c, Command::Focus | Command::FocusInPlace) && moved_out(*to)
             }) || self.mount.iter().enumerate().any(|(at, m)| match m {
@@ -567,9 +599,14 @@ impl<M: TextEngine> Core<M> {
             let node = &self.nodes[key as usize];
             if id != crate::ROOT_ID
                 && let Some(backend) = &self.window_backend
-                && let Command::Desktop(desktop) = &command
+                && let Command::Desktop(desktop) = &mut command
                 && desktop.is_window_command()
             {
+                // It does not leave with the batch, which is converted as a
+                // whole ([`Core::scale_mount`]).
+                if self.ui_scale != 1.0 {
+                    super::ui_scale::desktop_command(desktop, self.ui_scale);
+                }
                 backend.command(id, desktop);
                 continue;
             }
@@ -614,6 +651,13 @@ impl<M: TextEngine> Core<M> {
                 if id == crate::ROOT_ID {
                     self.remember_app_menu(desktop);
                 }
+            }
+            if let Command::Notification(crate::notifications::NotificationCommand::Show {
+                notification,
+                ..
+            }) = &mut command
+            {
+                self.resolve_notification_icon(notification);
             }
             // Lists resolved theirs in `update_lists`; a scroll view can
             // still scroll to its end.
@@ -661,7 +705,11 @@ impl<M: TextEngine> Core<M> {
                             clipboard.set_item(Some(item.clone()));
                             self.answer_clipboard_write(crate::element::ClipboardWrite::Written);
                         }
-                        Command::SetClipboardImage(_) => clipboard.set_item(None),
+                        Command::SetClipboardImage(uri) => {
+                            if let Some(image) = crate::platform::clipboard::kept_image(uri) {
+                                clipboard.set_image(image);
+                            }
+                        }
                         Command::ReadClipboard {
                             id: request,
                             has_only,
@@ -674,8 +722,20 @@ impl<M: TextEngine> Core<M> {
                             };
                             self.answer_clipboard(*request, answer);
                         }
-                        Command::ReadClipboardImage { id: request, .. }
-                        | Command::ReadClipboardFiles { id: request } => {
+                        Command::ReadClipboardImage {
+                            id: request,
+                            has_only,
+                        } => {
+                            let image = clipboard.image();
+                            let answer = crate::platform::clipboard::kept_image_answer(
+                                *request,
+                                image.as_ref(),
+                                *has_only,
+                            );
+                            let answer = components::ClipboardAnswer::from_payload(&answer);
+                            self.answer_clipboard(*request, answer);
+                        }
+                        Command::ReadClipboardFiles { id: request } => {
                             self.answer_clipboard(*request, components::ClipboardAnswer::default());
                         }
                         _ => {}
@@ -704,12 +764,17 @@ impl<M: TextEngine> Core<M> {
                     self.deny("trusted web view input is not granted: add `\"input\": true` to capabilities.webview in nsh.json".into());
                     continue;
                 }
+                Command::Load(load) if crate::access::is_script_address(&load.src) => {
+                    self.deny(SCRIPT_ADDRESS.into());
+                    continue;
+                }
                 // As a `src` the capability does not allow: the page is
                 // not loaded, so its headers go nowhere.
                 Command::Load(load)
                     if !self
                         .access
-                        .allows_webview_with(&load.src, self.web_origin(key)) =>
+                        .allows_webview_with(&load.src, self.web_origin(key))
+                        && !self.serves_web_url(key, &load.src) =>
                 {
                     self.deny(not_granted("the web page", &load.src, "webview.hosts"));
                     continue;
@@ -816,8 +881,12 @@ impl<M: TextEngine> Core<M> {
                         animated,
                     },
                 );
-                if let Some(scroll) = self.nodes[key as usize].scroll.as_mut() {
+                let node = &mut self.nodes[key as usize];
+                let ends = node.events.contains(EventKind::ScrollEnd);
+                if let Some(scroll) = node.scroll.as_mut() {
                     scroll.target = Some((scroll.issued, (x.0, y.0)));
+                    scroll.landing =
+                        ends.then(|| Box::new(parent_viewport::Landing::new(scroll.issued, to)));
                 }
             }
             self.mount.push(MountItem::Command { id, command });

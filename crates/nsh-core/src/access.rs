@@ -24,7 +24,7 @@
 //! ```
 //!
 //! `mediaLibrary` lets image, video and sound sources name Android
-//! MediaStore items (`content://media/…`), which the system grants by the
+//! MediaStore items (`content://media/â€¦`), which the system grants by the
 //! app's own media permission (`READ_MEDIA_*`) item by item; other
 //! `content://` providers stay refused, as they can be other apps' files.
 //! `share` lets the app show the system's share sheet (`Share` of
@@ -488,7 +488,7 @@ pub(crate) fn inside(path: &Path, root: &Path) -> Option<PathBuf> {
 }
 
 /// The rest of `path` in root `(expanded, canonical)`: under either form
-/// (`/var/…` and `/private/var/…` on macOS).
+/// (`/var/â€¦` and `/private/var/â€¦` on macOS).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn in_root(path: &Path, (expanded, canonical): &(PathBuf, PathBuf)) -> Option<PathBuf> {
     inside(path, canonical).or_else(|| inside(path, expanded))
@@ -496,7 +496,7 @@ pub(crate) fn in_root(path: &Path, (expanded, canonical): &(PathBuf, PathBuf)) -
 
 /// Whether apps have the native file system here that `capabilities.fs`
 /// grants (`fs/promises`, local media files, shared files): on every
-/// native OS (the desktops, iOS, Android — the capability confines each
+/// native OS (the desktops, iOS, Android â€” the capability confines each
 /// call to the roots the app declares, whatever the sandbox around
 /// them), never on the web, whose `fs/promises` works on the host's
 /// private virtual file system and whose pages name no local file.
@@ -513,8 +513,8 @@ pub fn native_files(os: crate::platform::Os) -> bool {
 #[non_exhaustive]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub struct MediaFiles {
-    /// The declared roots, expanded and canonical (`/var/…` and
-    /// `/private/var/…` on macOS).
+    /// The declared roots, expanded and canonical (`/var/â€¦` and
+    /// `/private/var/â€¦` on macOS).
     declared: Vec<(PathBuf, PathBuf)>,
     /// The host grant's, when it has one.
     granted: Option<Vec<(PathBuf, PathBuf)>>,
@@ -758,7 +758,7 @@ pub struct Capabilities {
     /// `nsh`).
     pub media_session: bool,
     /// Media sources may name Android MediaStore items
-    /// (`content://media/…`), which the system gates by the app's media
+    /// (`content://media/â€¦`), which the system gates by the app's media
     /// permission (`mediaLibrary`).
     pub media_library: bool,
     /// The app may act on the application as a whole: the main window, the
@@ -885,7 +885,7 @@ pub(crate) fn grant_advice(url: &str, capability: &str) -> String {
 
 /// [`grant_advice`] for a media source, read as [`Access::media_url`] reads
 /// it: a local file is the `fs` capability's; a protocol-relative source
-/// (`//host/…`) names the host it resolves to against `base`, the page's
+/// (`//host/â€¦`) names the host it resolves to against `base`, the page's
 /// address, and without one has no scheme to load with.
 pub(crate) fn media_grant_advice(uri: &str, base: Option<&str>) -> String {
     if native_relative(uri, base) {
@@ -933,7 +933,7 @@ pub(crate) fn media_capability(uri: &str, base: Option<&str>) -> &'static str {
 }
 
 /// [`media_grant_advice`] for a relative path in a native app.
-const RELATIVE_ADVICE: &str = "a relative path names no file in a native app: name a bundled file as `asset:/…`, or import it";
+const RELATIVE_ADVICE: &str = "a relative path names no file in a native app: name a bundled file as `asset:/â€¦`, or import it";
 
 /// [`media_grant_advice`] for a bundled file whose path leaves the app's
 /// files, which no grant covers.
@@ -944,7 +944,7 @@ const LOCAL_FILE_ADVICE: &str =
     "a local file is read under capabilities.fs.read in nsh.json: add a root that holds it";
 
 /// [`media_grant_advice`] for an Android MediaStore item.
-const MEDIA_STORE_ADVICE: &str = "a MediaStore item (content://media/…) is granted by \"mediaLibrary\": true in capabilities in nsh.json";
+const MEDIA_STORE_ADVICE: &str = "a MediaStore item (content://media/â€¦) is granted by \"mediaLibrary\": true in capabilities in nsh.json";
 
 /// [`media_grant_advice`] for a scheme no grant loads (`content:` of other
 /// providers, custom schemes): a host grant would not change it.
@@ -959,7 +959,7 @@ const NO_HOST_ADVICE: &str = "it names no host a grant could add: write it as an
 
 /// Whether media source `uri` is the app's own, which stays as written: a
 /// bundled file (`asset:`) or bytes it has (`data:`, `blob:`, an in-memory
-/// image's `data:…;nsh-key=` key).
+/// image's `data:â€¦;nsh-key=` key).
 fn is_own_media(uri: &str) -> bool {
     ["asset:", "data:", "blob:"]
         .iter()
@@ -1035,7 +1035,7 @@ fn native_relative(uri: &str, base: Option<&str>) -> bool {
 }
 
 /// `path` (starting with `/`) as a request sends it: WHATWG's serialization
-/// (`/my photos` → `/my%20photos`, `/über` → `/%C3%BCber`). `None` when a
+/// (`/my photos` â†’ `/my%20photos`, `/Ã¼ber` â†’ `/%C3%BCber`). `None` when a
 /// segment is `.` or `..`, encoded or not and as WHATWG splits it (at `\\`
 /// too, tabs and newlines dropped), which a request never sends.
 fn path_as_sent(path: &str) -> Option<String> {
@@ -1064,7 +1064,7 @@ fn starts_with_ignoring_case(text: &str, prefix: &str) -> bool {
 
 /// The local file media source `uri` names, if it names one: a `file:` URL's
 /// path (`Some(None)` when it names none), an absolute path, or a Windows
-/// drive path (`C:\…`, `C:/…`, which WHATWG's parser would take for a
+/// drive path (`C:\â€¦`, `C:/â€¦`, which WHATWG's parser would take for a
 /// one-letter scheme). A path starting with `//` or `/\` names a host.
 fn local_file(uri: &str) -> Option<Option<PathBuf>> {
     if starts_with_ignoring_case(uri, "file:") {
@@ -1116,6 +1116,14 @@ fn whatwg_stripped(uri: &str) -> Cow<'_, str> {
     }
 }
 
+/// Whether a browser reads `url` as a `javascript:` address, which runs code
+/// in the page shown now instead of loading one. Android's WebView also drops
+/// Unicode spaces before the scheme.
+pub(crate) fn is_script_address(url: &str) -> bool {
+    let url = url.trim_start_matches(|c: char| c <= ' ' || c.is_whitespace());
+    scheme_of(&whatwg_stripped(url)).is_some_and(|s| s.eq_ignore_ascii_case("javascript"))
+}
+
 /// The scheme `uri` starts with (`[A-Za-z][A-Za-z0-9+.-]*:`), if any.
 fn scheme_of(uri: &str) -> Option<&str> {
     let (scheme, _) = uri.split_once(':')?;
@@ -1136,7 +1144,7 @@ fn media_as_written(uri: &str, allows_http: impl Fn(&str) -> bool) -> bool {
         || allows_http(uri)
 }
 
-/// Whether `uri` is an Android MediaStore item (`content://media/…`). The
+/// Whether `uri` is an Android MediaStore item (`content://media/â€¦`). The
 /// OS gates it with the app's own media permission (`READ_MEDIA_*`), and
 /// `MediaPlayer` opens it through the provider (#4075). Other providers'
 /// `content://` URIs stay refused: they can be another app's files.
@@ -1281,7 +1289,7 @@ impl WebOrigin {
 
     /// Whether `url` is at this origin: its scheme, host and port (the
     /// scheme's default when it writes none). A `blob:` URL is at the
-    /// origin it embeds; an opaque one (`blob:null/…`) is at none.
+    /// origin it embeds; an opaque one (`blob:null/â€¦`) is at none.
     pub fn contains(&self, url: &str) -> bool {
         let url = blob_origin(url).unwrap_or(url);
         read_url(url).is_ok_and(|parts| {
@@ -1310,7 +1318,8 @@ impl std::fmt::Display for WebOrigin {
 /// granted by the app's capabilities, and an empty list refuses every web
 /// page. URLs of other schemes (`about:blank`, the app's own `file://`
 /// page and URL schemes) are left to the app's rules. The check runs where
-/// the platform decides a navigation, before its request is made.
+/// the platform decides a navigation, before its request is made (WebView2
+/// on Windows may have sent its `GET` by then).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WebHosts(Vec<HostPattern>);
 
@@ -1372,7 +1381,7 @@ fn default_port(scheme: &str) -> u16 {
 /// `URL.createObjectURL` writes it), when `url` is one. A blob's origin is
 /// its creator's: a browser only makes a blob URL in the origin of the
 /// document that made it, so checking the embedded origin checks the page.
-fn blob_origin(url: &str) -> Option<&str> {
+pub(crate) fn blob_origin(url: &str) -> Option<&str> {
     url.get(..5)
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("blob:"))
         .then(|| &url[5..])
@@ -2129,7 +2138,7 @@ fn valid_command(command: &str) -> bool {
             // directory on drive C).
             || (!command.contains(['/', '\\', ':']) && command != "." && command != "..")
             // A bundled file of the app's, run where the host put it
-            // (`process.run` of an `asset:/…` program resolves it there).
+            // (`process.run` of an `asset:/â€¦` program resolves it there).
             || command.starts_with("asset:/"))
 }
 
@@ -2183,8 +2192,8 @@ pub fn canonicalize(path: &Path) -> std::io::Result<PathBuf> {
     Ok(path)
 }
 
-/// The plain form of the Windows verbatim path `path` (`\\?\C:\a` →
-/// `C:\a`, `\\?\UNC\server\share\a` → `\\server\share\a`), when it
+/// The plain form of the Windows verbatim path `path` (`\\?\C:\a` â†’
+/// `C:\a`, `\\?\UNC\server\share\a` â†’ `\\server\share\a`), when it
 /// names the same file: under the legacy length limit, and no component
 /// that the plain form would read otherwise (empty, `.` or `..`, holding
 /// `/`, ending in a dot or space, or a device name such as `NUL` or
@@ -2696,7 +2705,7 @@ impl Access {
     /// and with none (a native app, whose players read it against the
     /// working directory) it loads nothing. A local
     /// file (a `file:` URL; with no base, as in native apps, an absolute
-    /// path; on the web `/…` is the page's) is read under `files`, the
+    /// path; on the web `/â€¦` is the page's) is read under `files`, the
     /// `capabilities.fs.read` roots ([`MediaFiles`]; `None`: none), and
     /// loads as its canonical path, in the form it was written. A source with a
     /// scheme, or one that starts with `//` (resolved against `base`, the
@@ -2809,7 +2818,7 @@ impl Access {
     /// whenever web views are granted. A `blob:` URL is the blob's
     /// creator's: it is granted when the origin it embeds is, so a page may
     /// show and download its own blobs, and a blob of a host it may not
-    /// show is not granted. An opaque blob (`blob:null/…`) names no origin
+    /// show is not granted. An opaque blob (`blob:null/â€¦`) names no origin
     /// and is not granted.
     pub fn allows_webview(&self, url: &str) -> bool {
         if url == "about:blank" {
@@ -3186,8 +3195,8 @@ mod tests {
         use super::without_verbatim_prefix as plain;
         assert_eq!(plain(r"\\?\C:\Users\a").as_deref(), Some(r"C:\Users\a"));
         assert_eq!(
-            plain(r"\\?\C:\Users\a李\data").as_deref(),
-            Some(r"C:\Users\a李\data")
+            plain(r"\\?\C:\Users\aæŽ\data").as_deref(),
+            Some(r"C:\Users\aæŽ\data")
         );
         assert_eq!(plain(r"\\?\d:\").as_deref(), Some(r"d:\"));
         assert_eq!(plain(r"\\?\C:\app\").as_deref(), Some(r"C:\app\"));
@@ -3989,7 +3998,7 @@ mod tests {
             "h:80",
             "http://",
             "http://h:99999",
-            "http://bücher.example",
+            "http://bÃ¼cher.example",
         ] {
             assert!(WebOrigin::parse(bad).is_err(), "{bad}");
         }
@@ -4763,7 +4772,7 @@ mod tests {
             declared: caps(
                 r#"{ "network": { "http": [
                     { "host": "cdn.example.com", "pathPrefix": "/my photos" },
-                    { "host": "cdn.example.com", "paths": ["/über.png", "/{id}.png"] }
+                    { "host": "cdn.example.com", "paths": ["/Ã¼ber.png", "/{id}.png"] }
                 ] } }"#,
             ),
             granted: None,
@@ -4771,7 +4780,7 @@ mod tests {
         for url in [
             "https://cdn.example.com/my photos/a.png",
             "https://cdn.example.com/my%20photos/a.png",
-            "https://cdn.example.com/über.png",
+            "https://cdn.example.com/Ã¼ber.png",
             "https://cdn.example.com/{id}.png",
         ] {
             assert!(a.allows_http("GET", url), "{url}");
@@ -5251,7 +5260,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// `capabilities.fs` roots gate the file system every native OS has —
+    /// `capabilities.fs` roots gate the file system every native OS has â€”
     /// the desktops', iOS's, Android's; the web has none to gate.
     #[test]
     fn every_native_os_has_the_files_the_capability_gates() {

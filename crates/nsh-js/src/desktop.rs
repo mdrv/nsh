@@ -51,12 +51,12 @@ pub(crate) enum Handlers {
     HeaderLeft,
     /// A screen's `ios.headerRightItems`.
     HeaderRight,
-    /// A view's `selectionMenu`.
-    SelectionMenu,
+    /// A view's `contextMenu`.
+    ContextMenu,
 }
 
 impl Handlers {
-    const ALL: [Self; 3] = [Self::HeaderLeft, Self::HeaderRight, Self::SelectionMenu];
+    const ALL: [Self; 3] = [Self::HeaderLeft, Self::HeaderRight, Self::ContextMenu];
 }
 
 pub(crate) struct MenuReleases {
@@ -492,7 +492,7 @@ impl Decoder {
 fn decode(cx: *mut JsContext, list: JsValue) -> Result<(Arc<[MenuItem]>, Functions), JsValue> {
     let mut decoder = Decoder {
         cx,
-        mac: os(cx) == Os::MacOs,
+        mac: nsh_core::keymap::apple_keys(os(cx), false),
         functions: Vec::new(),
         depth: 0,
         budget: dom::MAX_ARRAY_ITEMS,
@@ -580,7 +580,8 @@ unsafe extern "C" fn set_application_menu(
     argc: c_int,
     argv: *mut JsValue,
 ) -> JsValue {
-    if !os(cx).is_desktop() {
+    // iOS shows it on an iPad.
+    if !os(cx).is_desktop() && os(cx) != Os::Ios {
         return UNDEFINED;
     }
     let list = arg(argc, argv, 0);
@@ -1133,19 +1134,16 @@ pub(crate) fn set_header_items(
     )
 }
 
-/// Sets `selectionMenu` on view `id` from JS value `value`: assigns the
-/// items' ids and keeps their `onSelect` functions by the view's id (in
-/// the slot header items use), freed when the prop changes or the view
-/// goes.
-pub(crate) fn set_selection_menu(
-    cx: *mut JsContext,
-    id: u32,
-    value: JsValue,
-) -> Result<(), JsValue> {
+/// Sets `contextMenu` on view `id` from JS value `value`: nullish unsets it
+/// (the platform's own selection menu), and an array assigns the items' ids
+/// and keeps their `onSelect` functions by the view's id (in the slot header
+/// items use), freed when the prop changes or the view goes. An empty array
+/// replaces the menu with none.
+pub(crate) fn set_context_menu(cx: *mut JsContext, id: u32, value: JsValue) -> Result<(), JsValue> {
     listen(cx)?;
-    let items = if nullish(value) {
-        clear_header(cx, id, Handlers::SelectionMenu);
-        Vec::new()
+    let prop = if nullish(value) {
+        clear_header(cx, id, Handlers::ContextMenu);
+        Prop::ContextMenu(None)
     } else {
         let mut decoder = Decoder {
             cx,
@@ -1159,27 +1157,21 @@ pub(crate) fn set_selection_menu(
                 keep_header(
                     cx,
                     id,
-                    Handlers::SelectionMenu,
+                    Handlers::ContextMenu,
                     vec![HeaderBinding {
                         lifetime: None,
                         functions: std::mem::take(&mut decoder.functions),
                     }],
                 );
-                items
+                Prop::ContextMenu(Some(items))
             }
             Err(message) => {
                 decoder.free();
-                return Err(throw(cx, &format!("nsh: selectionMenu: {message}")));
+                return Err(throw(cx, &format!("nsh: contextMenu: {message}")));
             }
         }
     };
-    dom::push_op(
-        cx,
-        Op::SetProp {
-            id,
-            prop: Prop::SelectionMenu(items),
-        },
-    )
+    dom::push_op(cx, Op::SetProp { id, prop })
 }
 
 /// `Tray.set(options | null)`.
@@ -1821,7 +1813,7 @@ export type MenuItem =
        * the keystroke itself: keys that type, move the caret or delete,
        * and the editing shortcuts, as `nsh/keymap`'s bindings) or
        * `"notEditing"` (never). A key the item leaves goes to the field.
-       * On the GPUI backend. */
+       * On the GPUI backend and iPad. */
       when?: "always" | "auto" | "notEditing";
       /** It cannot be chosen: shown dimmed (default false). */
       disabled?: boolean;
@@ -1843,8 +1835,7 @@ export type MenuItem =
        * menu bar show their titles alone, and so do GPUI's native menus on
        * macOS. GTK's menus show no icon beside a label: GTK draws a menu
        * item's icon only when it has no text. A terminal shows no images.
-       * Android's own selection menu (`selectionMenu`) shows none either;
-       * some manufacturers' versions show them in its overflow.
+       * Android's selection menu shows them in its overflow.
        * For an SF Symbol name in iOS header menus and macOS menus, use
        * `symbol` instead. */
       icon?: ImageAsset | string;
@@ -1873,7 +1864,9 @@ export interface MenuModule {
    * its window roles act on the window whose bar or shortcut chose them. On
    * Linux it belongs to the hidden app host and is not shown in this
    * version (its shortcuts still work, and the app draws its own controls
-   * for the rest). Call it
+   * for the rest). On an iPad it is the app's main menu: the menu bar
+   * (iPadOS 26 and later), or the shortcuts listed while Command is held on
+   * a hardware keyboard. Call it
    * again to change it (in an `effect`, it follows the signals it reads);
    * `null` restores the platform's default menu. */
   setApplicationMenu(items: readonly (MenuItem | null | undefined | false)[] | null): void;
@@ -1912,7 +1905,7 @@ export interface TrayClickEvent {
   /** The icon's frame on the screen, in points, in the coordinates of
    * `displays()` and `setBounds` (from the primary display's top left,
    * `y` growing down): where to place a popup window beside it. `null`
-   * when the system does not say where the icon is (always on Linux). */
+   * when the system does not say where the icon is (Linux on Wayland). */
   bounds: Bounds | null;
 }
 

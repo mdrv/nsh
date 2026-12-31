@@ -31,7 +31,8 @@ colored with the theme's tokens; the app restyles each part over it.
   Markdown is read to a depth (32 levels of blocks and inline content): what lies deeper is its text, gathered without
   recursion, and markdown-rs's tree, as deep as the input nests, is dropped without it (`mdast_tree.rs`, which
   `RichEditor`'s Markdown format uses too), so a reply of thousands of nested quotes or lists cannot run the stack
-  out. Both read through `mdast_parse.rs`: markdown-rs ends a block left open in a list item (fenced code, math, an
+  out. Containers (`:::`) nest to the same depth, and a line of a tag that is text, whose rest is parsed again, goes
+  on from the depth it is at. Both read through `mdast_parse.rs`: markdown-rs ends a block left open in a list item (fenced code, math, an
   HTML comment) one line late and panics when a list of another kind starts there, so the text is split before that
   line and read in parts. Front matter that nothing closes, which makes markdown-rs lose or panic on the lists and
   quotes after it, is read as Markdown. A text it still panics on is shown as its source by `TextView` and an error of
@@ -100,7 +101,7 @@ colored with the theme's tokens; the app restyles each part over it.
   `math:2.0.1`, ...); content rendered for a key stays while the value is equal, so a streamed reply renders the app's
   code blocks again only while they are being written.
 - **Formulas are typeset** when the app gives no `renderMath` (`math.rs`): parsed and laid out by RaTeX (KaTeX's
-  parser and layout in Rust), drawn natively in the text's color; TeX it rejects shows as its source.
+  parser and layout in Rust), drawn natively in the text's size and color; TeX it rejects shows as its source.
 - **Links report presses**: `onLinkPress({ url })`; a heading's anchor is `#<slug>` (GitHub's slugs, `common.rs`), a
   footnote reference `#footnote-<label>`. By default nothing opens a URL: the app decides. `links="open"`
   (`TextViewLinks::Open`, opt-in) also opens a link with a scheme after reporting it (`nsh_core::element::open_url`,
@@ -396,7 +397,7 @@ browser builds. It walks the tree in block or inline context (runs of inline con
 paragraphs), collapses whitespace as a browser does except in `<pre>`, skips what a reader does not show (`DROPPED`:
 metadata, scripts, styles, form controls, embedded media; elements `hidden`, `aria-hidden="true"` or inline
 `display: none`, such as KaTeX's HTML beside its MathML), and reads GitHub's own markup back (alerts, task list
-checkboxes, `<math>` with a TeX annotation, `language-*` classes of code). Depth is bounded (256) and `colspan` too
+checkboxes, `<math>` with a TeX annotation or LaTeXML `alttext`, `language-*` classes of code). Depth is bounded (256) and `colspan` too
 (64): the input is untrusted. For the same reason a table's short row (Markdown's too) is filled up with 64 empty
 cells at most: one that misses more stays short, and shows the rest as one empty cell (`placed_cells`). Copied as
 Markdown, a short header is filled up: a header with fewer cells than the line under it is no table.
@@ -427,7 +428,7 @@ borrowing its column widths through `Memo::with`), their cells wrapping with the
 
 ## Accessibility
 
-Headings have role `header`, links (and footnote references) role `link` with their title as the hint, task markers
+Headings have role `header` and their level, links (and footnote references) role `link` with their title as the hint, task markers
 role `checkbox` with their checked state, a disclosure's summary role `button` with its `expanded` state, images role
 `image` with their alt text as the label. The texts are real texts, so screen readers read the document in order.
 
@@ -457,10 +458,14 @@ module, which has everything.
 - Rows are made again only when their value changes (`Each` with the position and kind as the key, the row's item as
   the value), and render functions only when their value changes.
 - A disclosure makes its content only while open.
+- Complete non-streaming Markdown documents without Rust plugins (`cache.rs`) share a bounded thread-local LRU parse cache (`nsh_core::pooled_thread_local!`, 256 entries / 8 MiB estimated retained-memory cap, 2 MiB per-entry cap, `Rc<Block>`-backed) keyed by `(source, options, extensions)`. Entries are stored when a `TextView` unmounts so live-editing a non-streaming document does not flush cached documents, growing non-streaming updates skip the lookup while appending, and `TextView.parse` reads from the cache on hits. Documents whose parsed AST exceeds the 2 MiB per-entry limit (for example ~20 KB of dense tables, very short paragraphs/list items, or heavy inline markup) bypass the cache rather than evicting other entries—trading reuse on those worst-case documents for bounded memory.
 - Typeset formulas (`math.rs`) cache RaTeX's em-space display lists (and rejected TeX fragments) in a bounded 512-entry LRU cache keyed by `(tex, display)`, so streaming chunks in an open paragraph or quote, recycled list rows, and theme or size changes skip re-parsing and re-laying out unchanged formulas.
-- Images default to their natural size (one `image_size` read each), at most the width of the text. An app's
-  `renderImage` element on its own (a paragraph or a cell of images) sits in a view as wide as the text, so its own
-  `w-full` fills the text's width and its `max-w-full` holds it there; in a line of text it keeps the size it asks for.
+- Images default to their natural size (one `image_size` read each), at most the width of the text, in a line as on
+  their own. One that is all of a paragraph or a cell is a block (`lone_image`); several are in the text's lines, side
+  by side, as in gpui-kit's text flow. An app's `renderImage` element on its own sits in a view as wide as the text, so
+  its own `w-full` fills the text's width and its `max-w-full` holds it there. In a line the view that takes its press
+  only wraps it (`Element::__pass_position`), so it is the app's element that counts there: it keeps the size it asks
+  for, its percentages are of the text's width and its `verticalAlign` places it (`text.md` "Inline attachments").
 
 ## From gpui-kit
 

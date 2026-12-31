@@ -648,7 +648,7 @@ impl TextEngine for SplitSensitiveEngine {
 
 #[test]
 fn split_sensitive_typewriter_remeasures_on_span_boundary_changes() {
-    let mut c = Core::new(SplitSensitiveEngine::default(), size_pt(320.0, 480.0));
+    let mut c = Core::any(SplitSensitiveEngine::default(), size_pt(320.0, 480.0));
     let word = "AVAVAVAV";
     let mut ops = vec![
         Op::Create {
@@ -723,7 +723,7 @@ fn split_sensitive_typewriter_remeasures_on_span_boundary_changes() {
 
 #[test]
 fn split_sensitive_static_texts_do_not_share_measure_cache_across_span_cuts() {
-    let mut c = Core::new(SplitSensitiveEngine::default(), size_pt(320.0, 480.0));
+    let mut c = Core::any(SplitSensitiveEngine::default(), size_pt(320.0, 480.0));
     apply(
         &mut c,
         vec![
@@ -817,7 +817,7 @@ fn split_sensitive_static_texts_do_not_share_measure_cache_across_span_cuts() {
 
 #[test]
 fn draws_colors_from_text_without_shapes_across_paint_spans_keeps_separate_cache_keys() {
-    let mut c = Core::new(
+    let mut c = Core::any(
         SplitSensitiveEngine {
             draws_colors_from_text: true,
             ..Default::default()
@@ -915,13 +915,16 @@ fn draws_colors_from_text_without_shapes_across_paint_spans_keeps_separate_cache
     assert_eq!(content_of(20).unwrap().size, size_pt(74.0, 16.0));
 
     // In-place color changes on one block still take the `same_but_colors` fast path.
-    let measures_before = c.text_engine.measures.get();
+    let measures_before = c.text_engine.get::<SplitSensitiveEngine>().measures.get();
     apply(
         &mut c,
         vec![style_op(10, &[("color", StyleValue::Str("#00ff00"))])],
     );
     c.commit().unwrap();
-    assert_eq!(c.text_engine.measures.get(), measures_before);
+    assert_eq!(
+        c.text_engine.get::<SplitSensitiveEngine>().measures.get(),
+        measures_before
+    );
 }
 
 /// A GPU view named from JS gets its registered renderer's source with its
@@ -1016,6 +1019,12 @@ fn a_gpu_view_of_an_unknown_renderer_draws_nothing() {
                 id: 2,
                 prop: Prop::Component("test/missing".into()),
             },
+            // gpuView sets the renderer name before spreading the view props.
+            Op::Listen {
+                id: 2,
+                event: EventKind::Error,
+                enabled: true,
+            },
             Op::Insert {
                 parent: ROOT_ID,
                 child: 2,
@@ -1031,6 +1040,42 @@ fn a_gpu_view_of_an_unknown_renderer_draws_nothing() {
             ..
         }
     )));
+    assert!(matches!(
+        &js_events(&mut c)[..],
+        [(2, EventKind::Error, EventPayload::Error { message })] if message.contains("test/missing")
+    ));
+
+    let named = |name: &str| Op::SetProp {
+        id: 2,
+        prop: Prop::Component(name.into()),
+    };
+    c.apply(named("test/missing")).unwrap();
+    c.apply(Op::SetProp {
+        id: 2,
+        prop: Prop::ComponentProp("exposure".into(), Some(serde_json::json!(2))),
+    })
+    .unwrap();
+    c.commit();
+    assert!(js_events(&mut c).is_empty());
+
+    // Replaced before commit: a working renderer supersedes the failure.
+    c.apply(named("test/other")).unwrap();
+    c.apply(Op::SetProp {
+        id: 2,
+        prop: Prop::GpuRenderer(Some(crate::gpu::GpuSource::new(1_u8))),
+    })
+    .unwrap();
+    c.commit();
+    assert!(js_events(&mut c).is_empty());
+
+    c.apply(named("test/missing")).unwrap();
+    c.apply(Op::Remove {
+        parent: ROOT_ID,
+        child: 2,
+    })
+    .unwrap();
+    c.commit();
+    assert!(js_events(&mut c).is_empty());
 }
 
 /// An inline child view inside a wrapping text is mounted as a real subview
@@ -2597,15 +2642,18 @@ fn disabled_views_are_disabled_for_screen_readers() {
     };
     let state_of = |batch: &MountBatch| {
         batch.items.iter().rev().find_map(|i| match i {
-            MountItem::ViewProps { id: 2, props } => Some(props.accessibility.state.disabled),
+            MountItem::ViewProps { id: 2, props } => {
+                Some((props.disabled, props.accessibility.state.disabled))
+            }
             _ => None,
         })
     };
     apply(&mut c, vec![disabled(true)]);
-    assert_eq!(state_of(&c.commit().unwrap()), Some(true));
+    assert_eq!(state_of(&c.commit().unwrap()), Some((true, true)));
     apply(&mut c, vec![disabled(false)]);
-    assert_eq!(state_of(&c.commit().unwrap()), Some(false));
-    // The app's own state stays when `disabled` is off.
+    assert_eq!(state_of(&c.commit().unwrap()), Some((false, false)));
+    // The app's own state stays when `disabled` is off, and disables
+    // nothing itself.
     apply(
         &mut c,
         vec![Op::SetProp {
@@ -2616,7 +2664,7 @@ fn disabled_views_are_disabled_for_screen_readers() {
             })),
         }],
     );
-    assert_eq!(state_of(&c.commit().unwrap()), Some(true));
+    assert_eq!(state_of(&c.commit().unwrap()), Some((false, true)));
 }
 
 /// The new accessibility props go with the view's props, and nothing is
@@ -3375,6 +3423,77 @@ fn overflowing_children_mount_their_area() {
     let batch = c.commit().unwrap();
     assert_eq!(overflow(&batch, 5), Some(None));
     assert_eq!(overflow(&batch, 2), Some(None));
+}
+
+/// A panel (4) that opens above a box of a fixed size (2), hung from a view
+/// of no height (3) as a composer's suggestions are, in a card (5). Only the
+/// box is laid out again, and Taffy counts no overflow for a view of no
+/// height, so the card's layout stands: its area still follows.
+#[test]
+fn a_view_opened_out_of_a_relayout_boundary_grows_the_areas_around() {
+    let mut c = core();
+    let create = |id| Op::Create { id, tag: Tag::View };
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let above = |id, height, bottom| {
+        style_op(
+            id,
+            &[
+                ("position", StyleValue::Str("absolute")),
+                ("left", StyleValue::Number(0.0)),
+                ("right", StyleValue::Number(0.0)),
+                ("bottom", StyleValue::Number(bottom)),
+                ("height", StyleValue::Number(height)),
+            ],
+        )
+    };
+    apply(
+        &mut c,
+        vec![
+            create(5),
+            create(2),
+            create(3),
+            style_op(
+                5,
+                &[
+                    ("height", StyleValue::Number(40.0)),
+                    ("marginTop", StyleValue::Number(100.0)),
+                ],
+            ),
+            style_op(
+                2,
+                &[
+                    ("flexGrow", StyleValue::Number(1.0)),
+                    ("flexShrink", StyleValue::Number(1.0)),
+                    ("flexBasis", StyleValue::Number(0.0)),
+                ],
+            ),
+            above(3, 0.0, 40.0),
+            insert(2, 3),
+            insert(5, 2),
+            insert(ROOT_ID, 5),
+        ],
+    );
+    c.commit().unwrap();
+    apply(&mut c, vec![create(4), above(4, 60.0, 0.0), insert(3, 4)]);
+    let batch = c.commit().unwrap();
+    let width = frame_of(&batch, 4).unwrap().size.width.0;
+    assert!(frame_of(&batch, 5).is_none());
+    let area = Some(Some(rect(0.0, -60.0, width, 100.0)));
+    assert_eq!(overflow(&batch, 2), area);
+    assert_eq!(overflow(&batch, 5), area);
+    // Closed, it leaves none behind.
+    c.apply(Op::Remove {
+        parent: 3,
+        child: 4,
+    })
+    .unwrap();
+    let batch = c.commit().unwrap();
+    assert_eq!(overflow(&batch, 2), Some(None));
+    assert_eq!(overflow(&batch, 5), Some(None));
 }
 
 /// A row (2) as tall as its 24pt button (4), whose hit slop of 10 reaches

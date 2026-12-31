@@ -1176,10 +1176,11 @@ pub fn set_quit_request_options(options: desktop::QuitRequestOptions) {
 /// (TS: `Application.cancelQuitRequest`). For an intercepted system
 /// request, this cancels logout or shutdown too (on Windows, the user can
 /// still end the session anyway). Call [`quit`] to approve instead.
+/// On macOS, a script that asked the app to quit waits for the same answer.
 /// Repeated requests share the pending confirmation until answered.
-/// System requests left unanswered are cancelled after 110 seconds (on
-/// macOS, before AppKit's logout timeout). Removing the last listener also
-/// cancels them.
+/// Requests of the system or a script left unanswered are cancelled after
+/// 110 seconds (on macOS, before AppKit's logout timeout). Removing the last
+/// listener also cancels them.
 /// Nothing happens without a pending request or on other platforms.
 pub fn cancel_quit_request() {
     super::desktop_command(DesktopCommand::CancelQuitRequest);
@@ -1316,9 +1317,10 @@ pub fn on_quit_request(f: impl Fn() + 'static) {
 }
 
 /// Runs `f` each time the OS asks the app to show itself (TS:
-/// `Application.on("reopen", …)`): a macOS Dock or Finder reopen, or a
-/// later launch on Windows and Linux. The app opens or focuses the window
-/// it wants; nothing shows implicitly. Removed with the current owner.
+/// `Application.on("reopen", …)`): a macOS Dock or Finder reopen, a later
+/// launch on Windows and Linux, or a notification press on Linux. The app
+/// opens or focuses the window it wants; nothing shows implicitly. Removed
+/// with the current owner.
 pub fn on_reopen(f: impl Fn() + 'static) {
     let owner = Owner::current();
     let listener: super::quit::ReopenListener = Rc::new(move || owner.run(&f));
@@ -1580,9 +1582,8 @@ impl MenuItem {
     /// the color of the menu's text; a bitmap keeps its colors. It loads
     /// off the main thread and shows once it has (one that fails to load
     /// leaves the item without an icon, with a warning). GTK's menus show
-    /// no icons beside labels, and a terminal shows no images. Android's own
-    /// selection menu (`selectionMenu`) shows none either; some
-    /// manufacturers' versions show them in its overflow. For an SF Symbol
+    /// no icons beside labels, and a terminal shows no images. Android's
+    /// selection menu shows them in its overflow. For an SF Symbol
     /// name for iOS header menus, use [`Self::symbol`] instead.
     pub fn icon(mut self, src: impl Into<ImageSrc>) -> Self {
         self.icon = Some(src.into());
@@ -1705,11 +1706,11 @@ fn decode(
         .collect()
 }
 
-/// Decodes the items of a selectable view's selection menu
-/// ([`super::Element::selection_menu`]), keeping their handlers under a
+/// Decodes the items of a selectable view's context menu
+/// ([`super::Element::context_menu`]), keeping their handlers under a
 /// generation that a cleanup drops when the binding is replaced or the
 /// owner goes. Shown on every OS, not the desktops alone.
-pub(crate) fn register_selection_menu(items: Vec<MenuItem>) -> Vec<desktop::MenuItem> {
+pub(crate) fn register_context_menu(items: Vec<MenuItem>) -> Vec<desktop::MenuItem> {
     let menus = super::view_menus();
     let owner = Owner::current();
     let mut handlers = Vec::new();
@@ -1736,13 +1737,16 @@ fn desktop_os() -> bool {
 /// bar of each normal [`window`], not shown while its title bar is hidden
 /// (its shortcuts still work: a title bar of the app's own shows its menus
 /// with [`popup_menu`]), whose window roles act on that window. Linux does
-/// not show it yet: it belongs to the hidden app host. Call it again to change it; in an [`effect`] it follows
+/// not show it yet: it belongs to the hidden app host. On an iPad it is the
+/// app's main menu: the menu bar (iPadOS 26 and later), or the shortcuts
+/// listed while Command is held on a hardware keyboard. Call it again to change it; in an [`effect`] it follows
 /// the signals it reads. The items' handlers run while the current owner
 /// lives: the menu stays after it, inert, until it is set again.
 ///
 /// [`effect`]: super::effect
 pub fn set_application_menu(items: impl Into<Option<Vec<MenuItem>>>) {
-    if !desktop_os() {
+    // iOS shows it on an iPad.
+    if !desktop_os() && super::os() != Os::Ios {
         return;
     }
     let menus = super::view_menus();
@@ -1759,7 +1763,7 @@ pub fn set_application_menu(items: impl Into<Option<Vec<MenuItem>>>) {
     let mut handlers = Vec::new();
     let items = desktop::MenuItem::with_inline_expanded(&decode(
         items,
-        super::os() == Os::MacOs,
+        crate::keymap::apple_keys(super::os(), false),
         &owner,
         &mut handlers,
     ));
@@ -1867,7 +1871,7 @@ pub struct TrayClickEvent {
     /// The icon's frame on the screen, in points, in the coordinates of
     /// [`displays`] and [`WindowRef::set_bounds`]: where to place a window
     /// beside it. `None` when the system does not say where the icon is
-    /// (always on Linux).
+    /// (Linux on Wayland).
     pub bounds: Option<Bounds<Points>>,
 }
 
