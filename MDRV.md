@@ -466,6 +466,25 @@ checkout as-is.
 
 ## Patches
 
+### website: the fork's docs as a section of upstream's site (2027-01-02)
+
+The fork documents itself where its readers already are: upstream's
+`website/` gains a `fork` content section (`docs-taxonomy.ts`,
+`content.config.ts`), and the site's agent machinery carries the new
+pages for free — each page keeps its Markdown twin (`/fork/<page>.md`,
+the section index at `/fork.md`) and its `llms.txt` entry. Addresses
+follow the build: `site.ts` reads `PUBLIC_FORK_SITE` and switches the
+site URL to `https://mdrv.github.io` and the repository to `mdrv/nsh`
+(`PUBLIC_SITE_BASE` already carried the `/nsh/` base into Astro and the
+remark plugins); `Home.astro` builds its structured-data URLs from the
+base instead of assuming the origin root, and wears the fork banner;
+`SiteFooter.astro` stamps a build line (`PUBLIC_SITE_STAMP`) naming the
+three sources. `.github/workflows/fork-site.yml` publishes the assembled
+site to mdrv.github.io/nsh — upstream's own `website.yml` publishes
+nothing, because nsh.dev belongs to native-shell/publisher. The section's
+engine and maintainer pages live in `website/fork/` here; the shell's and
+timer's pages live in their repositories and are copied in at build time.
+
 ### core + engine + linux: an overlay anchored to an element of another window (2026-12-03)
 
 _Why._ An overlay can follow an element beside itself, but a strip's

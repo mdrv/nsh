@@ -1,6 +1,6 @@
 ---
 import Logo from './Logo.astro';
-import { DISCORD_URL, REPO_URL, X_URL, url, type Lang } from '../lib/site';
+import { DISCORD_URL, REPO_URL, SITE_STAMP, X_URL, url, type Lang } from '../lib/site';
 import { label } from '../lib/locales';
 import { isLatestVersion } from '../lib/versions';
 import { SECTIONS, sectionHrefs } from '../lib/sections';
@@ -67,6 +67,7 @@ const groups: { title: string; links: [string, string][] }[] = [
   </nav>
   <div class="site-footer__legal">
     <p>{copy.license} <a href="https://longbridge.com" target="_blank" rel="noopener noreferrer">Longbridge</a>{copy.by}</p>
+    {SITE_STAMP && <p>{SITE_STAMP}</p>}
     <p>{copy.docs} <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="license noopener noreferrer">CC BY 4.0</a>{copy.docsAfter}</p>
   </div>
 </footer>

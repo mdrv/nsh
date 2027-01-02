@@ -9,6 +9,11 @@ import { url } from '../lib/site';
 
 <BaseLayout lang="en" alternates={homeAlternates()}>
   <Nav lang="en" currentPath={Astro.url.pathname} langHref={url('zh-CN')} languages={homeLanguages()} />
+  {import.meta.env.PUBLIC_FORK_SITE && (
+    <p style="max-width: 76rem; margin: 0 auto; padding: 1.1rem 1.5rem 0; font-size: 0.9rem; opacity: 0.85;">
+      This is <strong>mdrv's personal fork</strong> of Native Shell — not for general use. See what <a href={url('fork')}>the fork adds</a>, and the apps built on it.
+    </p>
+  )}
   <Home lang="en" />
   <SiteFooter lang="en" />
 </BaseLayout>

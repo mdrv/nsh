@@ -1,0 +1,92 @@
+name: Fork site
+
+# The fork's docs at mdrv.github.io/nsh: this repo's website/ built trimmed
+# (no wasm demos, no showcases — their gates degrade gracefully), with the
+# shell's and timer's docs assembled in at their latest releases.
+# Upstream's website.yml publishes nothing — nsh.dev belongs to
+# native-shell/publisher — so this workflow is the fork's own publisher.
+#
+# Consumer releases ask for a rebuild: their release.yml ends with a
+# `gh workflow run fork-site.yml -R mdrv/nsh` step carrying DOCS_DISPATCH.
+# A push that touches website/ rebuilds on its own.
+
+on:
+  push:
+    branches: [main]
+    paths: [website/**]
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: fork-site
+  cancel-in-progress: false
+
+jobs:
+  site:
+    name: Site
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - id: shell
+        name: Latest shell release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: echo "tag=$(gh api repos/mdrv-nsh-shell/releases/latest --jq .tag_name)" >> "$GITHUB_OUTPUT"
+
+      - id: timer
+        name: Latest timer release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: echo "tag=$(gh api repos/mdrv-timer/releases/latest --jq .tag_name)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v6
+        with:
+          repository: mdrv-nsh-shell
+          ref: ${{ steps.shell.outputs.tag }}
+          path: shell
+
+      - uses: actions/checkout@v6
+        with:
+          repository: mdrv-timer
+          ref: ${{ steps.timer.outputs.tag }}
+          path: timer
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.2
+
+      - name: Assemble the consumer pages
+        run: |
+          cp shell/docs/*.md website/fork/
+          cp timer/docs/*.md website/fork/
+
+      - name: Stamp the build
+        run: |
+          echo "PUBLIC_SITE_STAMP=Built from mdrv/nsh@$(git rev-parse --short HEAD), mdrv-nsh-shell@${{ steps.shell.outputs.tag }}, mdrv-timer@${{ steps.timer.outputs.tag }}." >> "$GITHUB_ENV"
+
+      - name: Build
+        working-directory: website
+        env:
+          PUBLIC_SITE_BASE: /nsh
+          PUBLIC_FORK_SITE: '1'
+        run: |
+          bun install
+          bunx --bun astro build
+          # The upstream CNAME would claim the path as a custom domain:
+          rm dist/CNAME
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: website/dist
+
+      - id: deployment
+        uses: actions/deploy-pages@v5

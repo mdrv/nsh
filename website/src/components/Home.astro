@@ -32,12 +32,12 @@ const link = (path: string) =>
 const jsonLd = JSON.stringify({
   '@context': 'https://schema.org',
   '@graph': [
-    { '@type': 'WebSite', name: SITE_TITLE, alternateName: 'NSH', url: `${SITE_URL}/`, inLanguage: locale },
+    { '@type': 'WebSite', name: SITE_TITLE, alternateName: 'NSH', url: `${SITE_URL}${url('/')}`, inLanguage: locale },
     {
       '@type': 'SoftwareApplication',
       name: SITE_TITLE,
       alternateName: 'NSH',
-      url: `${SITE_URL}/`,
+      url: `${SITE_URL}${url('/')}`,
       description: copy.description,
       applicationCategory: 'DeveloperApplication',
       operatingSystem: 'iOS, Android, macOS, Windows, Linux, Web',
